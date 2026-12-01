@@ -8,18 +8,20 @@ version = "0.2.0"
 description = "Apache-2.0 RDF/Oxigraph permission graph, Zanzibar-style access control, and boundary scanner for AI agents"
 readme = "README.md"
 requires-python = ">=3.12"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [
     {name = "Agent RAC Contributors"},
 ]
 keywords = ["ai-agents", "permissions", "access-control", "rdf", "oxigraph", "sparql", "zanzibar", "rac"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
 ]
 dependencies = [
     "pydantic>=2.0",
@@ -33,14 +35,29 @@ api = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
 ]
+otel = [
+    "opentelemetry-api>=1.25",
+]
+oidc = [
+    "cryptography>=42.0",
+]
 db = [
     "sqlalchemy[asyncio]>=2.0",
 ]
+all = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "opentelemetry-api>=1.25",
+    "cryptography>=42.0",
+    "sqlalchemy[asyncio]>=2.0",
+]
 dev = [
+    "build>=1.2",
     "fastapi>=0.115",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "ruff>=0.6",
+    "twine>=5.0",
     "uvicorn>=0.30",
 ]
 
@@ -49,7 +66,9 @@ rac = "agent_rac.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/purvapande/agent-rac"
+Documentation = "https://github.com/purvapande/agent-rac/blob/main/docs/GETTING_STARTED.md"
 Repository = "https://github.com/purvapande/agent-rac"
+Changelog = "https://github.com/purvapande/agent-rac/blob/main/CHANGELOG.md"
 Issues = "https://github.com/purvapande/agent-rac/issues"
 
 [tool.setuptools.packages.find]
@@ -57,7 +76,7 @@ where = ["src"]
 include = ["agent_rac*"]
 
 [tool.setuptools.package-data]
-agent_rac = ["*.ttl"]
+agent_rac = ["*.ttl", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

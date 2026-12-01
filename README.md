@@ -53,17 +53,23 @@ flowchart LR
 ### 1. Install the Python Library & `rac` CLI
 
 ```bash
-# Core library + CLI + embedded Oxigraph store + MCP proxy
-pip install "git+https://github.com/purvapande/agent-rac.git"
+# From PyPI (core library + CLI + embedded Oxigraph + MCP proxy)
+pip install agent-rac
 
-# Include the FastAPI Admin API server (uvicorn + fastapi)
+# With FastAPI Admin API (`rac serve`)
+pip install "agent-rac[api]"
+
+# With all optional extras (API, OpenTelemetry, OIDC ES256 cryptography, SQLAlchemy)
+pip install "agent-rac[all]"
+
+# Or directly from GitHub main
 pip install "agent-rac[api] @ git+https://github.com/purvapande/agent-rac.git"
 ```
 
 Using [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-uv pip install "agent-rac[api] @ git+https://github.com/purvapande/agent-rac.git"
+uv pip install "agent-rac[api]"
 ```
 
 Verify installation:
@@ -300,6 +306,101 @@ Ship the bundled [`skills/rac-scope-discovery`](skills/rac-scope-discovery/SKILL
   ```
 
 Then prompt your agent: *"Run `rac-scope-discovery` on this repository for `agent:billing-bot`."*
+
+---
+
+## First-Party Integrations (`agent_rac.integrations`)
+
+All Tier 1 integrations ship with zero heavyweight mandatory dependencies:
+
+### Agent Frameworks (LangChain / LangGraph, Google ADK, OpenAI Agents SDK, CrewAI, PydanticAI)
+
+```python
+from agent_rac import PermissionGraph, RacGuard
+from agent_rac.integrations import (
+    LangGraphToolGuard,
+    guard_tools,
+    make_adk_before_tool_callback,
+    make_openai_tool_guardrail,
+)
+
+graph = PermissionGraph(store_path="./perm-store")
+rac = RacGuard(graph, agent_id="support-agent")
+
+# Auto-wrap LangChain, CrewAI, OpenAI, or PydanticAI tools in one line
+safe_tools = guard_tools(my_tools, graph, agent_id="support-agent")
+
+# Google ADK before_tool_callback
+adk_callback = make_adk_before_tool_callback(rac)
+
+# OpenAI Agents SDK tool guardrail
+openai_guardrail = make_openai_tool_guardrail(rac)
+```
+
+### Slack & Microsoft Teams ChatOps Approvals
+
+```python
+from agent_rac.integrations import (
+    NotificationDispatcher,
+    SlackApprovalNotifier,
+    TeamsApprovalNotifier,
+    handle_slack_interaction,
+)
+
+dispatcher = NotificationDispatcher([
+    SlackApprovalNotifier(webhook_url="https://hooks.slack.com/services/...", dashboard_url="http://localhost:3002"),
+    TeamsApprovalNotifier(webhook_url="https://outlook.office.com/webhook/...", dashboard_url="http://localhost:3002"),
+])
+dispatcher.notify_proposal(proposal)
+```
+
+### Enterprise OIDC / JWKS SSO (Okta, Entra ID, Auth0, Google)
+
+```python
+from agent_rac.api.app import create_app
+from agent_rac.integrations import OidcJwksAuthAdapter
+
+app = create_app(
+    auth_adapter=OidcJwksAuthAdapter(
+        issuer="https://your-org.okta.com/oauth2/default",
+        audience="agent-rac-admin",
+        role_claim="groups",
+    )
+)
+```
+
+### OpenTelemetry & SIEM Audit Exporters
+
+```python
+from agent_rac import RacGuard
+from agent_rac.integrations import (
+    JsonlAuditSink,
+    MultiAuditSink,
+    OpenTelemetryAuditSink,
+    WebhookSiemSink,
+    make_guard_audit_hook,
+)
+
+sink = MultiAuditSink([
+    OpenTelemetryAuditSink(),
+    JsonlAuditSink("./rac-audit.jsonl"),
+    WebhookSiemSink("https://siem.example.com/ingest", bearer_token="..."),
+])
+rac = RacGuard(graph, agent_id="billing-bot", audit_hook=make_guard_audit_hook(sink))
+```
+
+### GitHub Action (`rac-scan`)
+
+Run automated permission discovery and PR risk comments on every pull request:
+
+```yaml
+- uses: purvapande/agent-rac/.github/actions/rac-scan@main
+  with:
+    scope: ./src
+    agent-id: billing-bot
+    fail-on-critical: "true"
+    post-pr-comment: "true"
+```
 
 ---
 
