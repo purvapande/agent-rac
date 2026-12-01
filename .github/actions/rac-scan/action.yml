@@ -1,0 +1,128 @@
+name: "Agent RAC Scope Scan"
+description: "Scan an AI agent codebase across Python, SQL, MCP, and secret surfaces, generate a risk report, optionally comment on PRs, and fail on critical findings."
+
+inputs:
+  scope:
+    description: "Directory or file path to scan."
+    required: false
+    default: "."
+  agent-id:
+    description: "Agent identifier to attribute discovered findings to."
+    required: true
+  policy-file:
+    description: "Path to declarative rac.yaml policy file."
+    required: false
+    default: "rac.yaml"
+  fail-on-critical:
+    description: "Fail the workflow if one or more critical findings are detected."
+    required: false
+    default: "true"
+  post-pr-comment:
+    description: "Post or update a pull request comment with the generated risk report."
+    required: false
+    default: "true"
+  python-version:
+    description: "Python version to install and use."
+    required: false
+    default: "3.12"
+
+outputs:
+  findings-count:
+    description: "Total number of discovered resource findings."
+    value: ${{ steps.scan.outputs.findings-count }}
+  critical-count:
+    description: "Number of critical-risk findings."
+    value: ${{ steps.scan.outputs.critical-count }}
+  lethal-trifecta:
+    description: "Whether a lethal trifecta (sensitive/secret access + external egress) was detected (true/false)."
+    value: ${{ steps.scan.outputs.lethal-trifecta }}
+  report-path:
+    description: "Path to the generated Markdown risk report."
+    value: ${{ steps.scan.outputs.report-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install agent-rac
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install agent-rac
+
+    - name: Run Agent RAC scope scan
+      id: scan
+      shell: bash
+      env:
+        SCOPE: ${{ inputs.scope }}
+        AGENT_ID: ${{ inputs.agent-id }}
+        POLICY_FILE: ${{ inputs.policy-file }}
+      run: |
+        rac scan "$SCOPE" \
+          --agent "$AGENT_ID" \
+          --yaml-out /tmp/rac-discovered.yaml \
+          --report-out /tmp/rac-risk-report.md \
+          --no-stage
+
+        python - <<'PY'
+        import os
+        from pathlib import Path
+        import yaml
+
+        yaml_path = Path("/tmp/rac-discovered.yaml")
+        report_path = Path("/tmp/rac-risk-report.md")
+
+        data = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        grants = data.get("grants") or []
+        findings_count = len(grants)
+        critical_count = sum(
+            1 for g in grants if str(g.get("risk_level", "")).strip().lower() == "critical"
+        )
+
+        report_text = report_path.read_text(encoding="utf-8") if report_path.exists() else ""
+        lethal_trifecta = "true" if "**Lethal Trifecta Detected:** YES" in report_text else "false"
+
+        github_output = os.environ.get("GITHUB_OUTPUT")
+        if github_output:
+            with open(github_output, "a", encoding="utf-8") as fh:
+                fh.write(f"findings-count={findings_count}\n")
+                fh.write(f"critical-count={critical_count}\n")
+                fh.write(f"lethal-trifecta={lethal_trifecta}\n")
+                fh.write(f"report-path={report_path}\n")
+
+        print(
+            f"Agent RAC scan summary: findings={findings_count}, "
+            f"critical={critical_count}, lethal_trifecta={lethal_trifecta}"
+        )
+        PY
+
+    - name: Post or update PR risk report comment
+      if: ${{ inputs.post-pr-comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPORT_PATH: ${{ steps.scan.outputs.report-path }}
+      run: |
+        if [ -n "${PR_NUMBER:-}" ] && [ -f "$REPORT_PATH" ]; then
+          gh pr comment "$PR_NUMBER" \
+            --body-file "$REPORT_PATH" \
+            --edit-last \
+            --create-if-none
+        fi
+
+    - name: Enforce fail-on-critical gate
+      if: ${{ inputs.fail-on-critical == 'true' }}
+      shell: bash
+      env:
+        CRITICAL_COUNT: ${{ steps.scan.outputs.critical-count }}
+        LETHAL_TRIFECTA: ${{ steps.scan.outputs.lethal-trifecta }}
+      run: |
+        if [ "${CRITICAL_COUNT:-0}" -gt 0 ]; then
+          echo "::error::Agent RAC scan detected ${CRITICAL_COUNT} critical finding(s) (lethal-trifecta=${LETHAL_TRIFECTA})."
+          exit 1
+        fi
