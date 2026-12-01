@@ -1,0 +1,344 @@
+"""Zero-dependency CLI (`rac`) for multi-surface discovery, policy checks, and governance."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from .grants import GrantNode
+from .graph import PermissionGraph
+from .policy_yaml import PolicyValidationError, export_graph_to_yaml, import_yaml_as_proposals
+from .scanner import scan_directory
+
+
+def _open_graph(store: str | None) -> PermissionGraph:
+    """Open a ``PermissionGraph``, honoring an explicit ``--store`` path when provided."""
+    if store:
+        PermissionGraph._store = None
+        return PermissionGraph(store_path=store)
+    return PermissionGraph()
+
+
+def _parse_iso_datetime(raw: str | None, *, flag_name: str) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError as exc:
+        msg = f"Invalid ISO-8601 timestamp for {flag_name}: {raw!r}"
+        raise ValueError(msg) from exc
+
+
+def _format_grant_line(grant: GrantNode) -> str:
+    eff_from = grant.effective_from.isoformat() if grant.effective_from else "-"
+    eff_until = grant.effective_until.isoformat() if grant.effective_until else "-"
+    approver = grant.approved_by or "-"
+    ev = grant.evidence or "-"
+    return (
+        f"{grant.grant_id}  status={grant.status.value:<8}  "
+        f"subject={grant.subject}  action={grant.action:<7}  "
+        f"resource={grant.resource}  risk={grant.risk_level.value:<8}  "
+        f"approved_by={approver}  from={eff_from}  until={eff_until}  evidence={ev}"
+    )
+
+
+# ── Subcommand handlers ────────────────────────────────────────────────────
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    try:
+        graph = _open_graph(args.store) if not args.no_stage else None
+        report = scan_directory(
+            args.scope,
+            args.agent,
+            graph=graph,
+            stage_proposals=not args.no_stage,
+            yaml_out=args.yaml_out,
+            report_out=args.report_out,
+        )
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"Scanned scope: {report.scope} (agent={report.agent_id})")
+    print(f"Findings: {len(report.findings)} | Staged proposals: {len(report.staged_grants)}")
+    if report.lethal_trifecta_detected:
+        print("WARNING: Lethal trifecta detected (sensitive/secret access + external egress)")
+    if report.dynamic_flags:
+        print(f"Dynamic flags: {len(report.dynamic_flags)}")
+        for flag in report.dynamic_flags:
+            print(f"  - {flag}")
+    for finding in report.findings:
+        print(
+            f"  [{finding.risk_level.value.upper():<8}] {finding.action:<7} "
+            f"{finding.resource} ({finding.evidence})"
+        )
+    if args.yaml_out:
+        print(f"Wrote YAML policy: {args.yaml_out}")
+    if args.report_out:
+        print(f"Wrote risk report: {args.report_out}")
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    try:
+        at_dt = _parse_iso_datetime(args.at, flag_name="--at")
+        graph = _open_graph(args.store)
+        allowed = graph.can_act(
+            args.agent,
+            args.action,
+            args.resource,
+            on_behalf_of=args.on_behalf_of,
+            at=at_dt,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    verdict = "ALLOW" if allowed else "DENY"
+    obo = f" on_behalf_of={args.on_behalf_of}" if args.on_behalf_of else ""
+    at_part = f" at={args.at}" if args.at else ""
+    print(f"{verdict}: agent={args.agent} action={args.action} resource={args.resource}{obo}{at_part}")
+    return 0 if allowed else 1
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    try:
+        as_of_dt = _parse_iso_datetime(args.as_of, flag_name="--as-of")
+        graph = _open_graph(args.store)
+        if args.grant_id:
+            grants = graph.get_supersedes_chain(args.grant_id)
+            if not grants:
+                print(f"Grant not found: {args.grant_id}", file=sys.stderr)
+                return 1
+        else:
+            grants = graph.list_grants(
+                subject=args.subject,
+                status=args.status,
+                as_of=as_of_dt,
+            )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if not grants:
+        print("No grants found.")
+        return 0
+
+    for grant in grants:
+        print(_format_grant_line(grant))
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    graph = _open_graph(args.store)
+    export_graph_to_yaml(
+        graph,
+        yaml_path=args.out,
+        include_history=args.include_history,
+    )
+    print(f"Exported policy YAML to {args.out}")
+    return 0
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    try:
+        graph = _open_graph(args.store)
+        staged = import_yaml_as_proposals(
+            graph,
+            args.yaml_path,
+            proposed_by=args.proposed_by,
+        )
+    except (FileNotFoundError, PolicyValidationError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"Staged {len(staged)} proposed grant(s) from {args.yaml_path}")
+    return 0
+
+
+def _cmd_mcp_proxy(args: argparse.Namespace) -> int:
+    upstream_cmd: list[str] = list(args.upstream_cmd or [])
+    if upstream_cmd and upstream_cmd[0] == "--":
+        upstream_cmd = upstream_cmd[1:]
+    if not upstream_cmd:
+        print("Error: upstream command is required after '--'", file=sys.stderr)
+        return 2
+
+    # Lazy import so cli.py works even when mcp_proxy.py is absent or built separately
+    try:
+        from .mcp_proxy import McpPolicyProxy, StdioMcpTransport
+    except ImportError as exc:
+        print(f"Error: MCP policy proxy is not available: {exc}", file=sys.stderr)
+        return 2
+
+    graph = _open_graph(args.store)
+    transport = StdioMcpTransport(upstream_cmd)
+    proxy: Any = McpPolicyProxy(
+        graph,
+        transport,
+        args.agent,
+        server_name=args.server,
+        mode=args.mode,
+        auto_propose=args.auto_propose,
+    )
+    try:
+        proxy.run_stdio()
+    finally:
+        proxy.close()
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    if args.store:
+        os.environ["OXIGRAPH_STORE_PATH"] = args.store
+        PermissionGraph._store = None
+
+    try:
+        import uvicorn  # type: ignore[import-not-found]
+        from .api.app import create_app
+    except ImportError as exc:
+        print(f"Error: server dependencies not installed: {exc}", file=sys.stderr)
+        return 2
+
+    uvicorn.run(create_app(), host=args.host, port=args.port)
+    return 0
+
+
+# ── Parser construction ────────────────────────────────────────────────────
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rac",
+        description="Agent RAC — multi-surface discovery, policy checks, and temporal governance CLI.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # rac scan
+    p_scan = subparsers.add_parser(
+        "scan",
+        help="Scan a directory/file across Python, SQL, MCP, and secret surfaces.",
+    )
+    p_scan.add_argument("scope", help="Path to directory or file to scan.")
+    p_scan.add_argument("--agent", required=True, help="Agent identifier to attribute findings to.")
+    p_scan.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_scan.add_argument("--yaml-out", default=None, help="Write discovered policy to rac.yaml.")
+    p_scan.add_argument("--report-out", default=None, help="Write Markdown risk report.")
+    p_scan.add_argument(
+        "--no-stage",
+        action="store_true",
+        help="Do not stage proposed grants into Oxigraph.",
+    )
+    p_scan.set_defaults(func=_cmd_scan)
+
+    # rac check
+    p_check = subparsers.add_parser(
+        "check",
+        help="Evaluate whether an agent can perform an action on a resource (exit 0=allow, 1=deny).",
+    )
+    p_check.add_argument("--agent", required=True, help="Agent identifier.")
+    p_check.add_argument("--action", required=True, help="Action to check (e.g. read, write, execute).")
+    p_check.add_argument("--resource", required=True, help="Canonical resource key (e.g. table/orders).")
+    p_check.add_argument("--on-behalf-of", default=None, help="Optional delegating user ID.")
+    p_check.add_argument("--at", default=None, help="Optional ISO-8601 timestamp for temporal check.")
+    p_check.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_check.set_defaults(func=_cmd_check)
+
+    # rac history
+    p_hist = subparsers.add_parser(
+        "history",
+        help="Inspect temporal grant history, point-in-time state, or supersedes lineage.",
+    )
+    p_hist.add_argument("--subject", default=None, help="Filter by subject (e.g. agent:bot or bot).")
+    p_hist.add_argument(
+        "--status",
+        default=None,
+        choices=["proposed", "approved", "rejected", "revoked"],
+        help="Filter by grant status.",
+    )
+    p_hist.add_argument("--as-of", default=None, help="ISO-8601 timestamp for point-in-time reconstruction.")
+    p_hist.add_argument("--grant-id", default=None, help="Show supersedes lineage chain for a grant ID.")
+    p_hist.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_hist.set_defaults(func=_cmd_history)
+
+    # rac export
+    p_export = subparsers.add_parser(
+        "export",
+        help="Export grants from Oxigraph to declarative rac.yaml.",
+    )
+    p_export.add_argument("--out", required=True, help="Destination rac.yaml file path.")
+    p_export.add_argument(
+        "--include-history",
+        action="store_true",
+        help="Include revoked and rejected grants in export.",
+    )
+    p_export.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_export.set_defaults(func=_cmd_export)
+
+    # rac import
+    p_import = subparsers.add_parser(
+        "import",
+        help="Import grants from rac.yaml as status='proposed' Grant Nodes.",
+    )
+    p_import.add_argument("yaml_path", help="Path to rac.yaml policy file.")
+    p_import.add_argument("--proposed-by", default="rac-cli", help="Proposer identity.")
+    p_import.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_import.set_defaults(func=_cmd_import)
+
+    # rac mcp-proxy
+    p_proxy = subparsers.add_parser(
+        "mcp-proxy",
+        help="Run the MCP stdio policy proxy wrapping an upstream MCP server command.",
+    )
+    p_proxy.add_argument("--agent", required=True, help="Agent identifier.")
+    p_proxy.add_argument("--server", required=True, help="Logical MCP server name.")
+    p_proxy.add_argument(
+        "--mode",
+        default="enforce",
+        choices=["enforce", "shadow"],
+        help="Proxy enforcement mode (default: enforce).",
+    )
+    p_proxy.add_argument(
+        "--auto-propose",
+        action="store_true",
+        help="Automatically stage proposed grants for denied tool calls.",
+    )
+    p_proxy.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_proxy.add_argument(
+        "upstream_cmd",
+        nargs=argparse.REMAINDER,
+        help="Upstream MCP server command (preceded by '--').",
+    )
+    p_proxy.set_defaults(func=_cmd_mcp_proxy)
+
+    # rac serve
+    p_serve = subparsers.add_parser(
+        "serve",
+        help="Start the Agent RAC FastAPI admin server.",
+    )
+    p_serve.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0).")
+    p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000).")
+    p_serve.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint returning an integer exit code."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    handler = getattr(args, "func", None)
+    if handler is None:
+        parser.print_help()
+        return 2
+    return int(handler(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

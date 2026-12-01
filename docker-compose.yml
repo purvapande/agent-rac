@@ -1,0 +1,40 @@
+services:
+  oxigraph:
+    image: ghcr.io/oxigraph/oxigraph:latest
+    command: ["serve", "--location", "/data", "--bind", "0.0.0.0:7878"]
+    ports:
+      - "7878:7878"
+    volumes:
+      - oxigraph_data:/data
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      PERMISSION_STORE_URL: http://oxigraph:7878
+      IRI_BASE_URL: urn:agent-rac
+      AGENT_RAC_CORS_ORIGINS: http://localhost:3002,http://localhost:3000
+    depends_on:
+      - oxigraph
+    restart: unless-stopped
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    ports:
+      - "3002:3002"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      API_BASE_URL: http://api:8000
+      AGENT_RAC_API_URL: http://api:8000
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  oxigraph_data:

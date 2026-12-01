@@ -1,0 +1,1189 @@
+"""Oxigraph-backed permission graph."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar
+
+import pyoxigraph
+
+from .audit import AuditEventType, write_audit_event
+from .invariants import (
+    _BASE,
+    GRAPH_IRI,
+    run_all_invariants,
+    sparql_ask_bool,
+)
+from .models import PermissionTriple
+from .sparql_store import HttpSparqlStore, SparqlStore
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
+
+# ── Validation regexes ─────────────────────────────────────────────────────
+
+_ID_RE = re.compile(r"^[a-zA-Z0-9_/@.-]+$")
+_ACTION_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+_MANAGED_BY_IRI = f"{_BASE}/permission/managedBy"
+
+# ── IRI builders ───────────────────────────────────────────────────────────
+
+
+def _agent_iri(agent_id: str) -> str:
+    if not _ID_RE.match(agent_id):
+        msg = f"Invalid agent_id: {agent_id!r}"
+        raise ValueError(msg)
+    return f"{_BASE}/agent/{agent_id}"
+
+
+def _user_iri(user_id: str) -> str:
+    if not _ID_RE.match(user_id):
+        msg = f"Invalid user_id: {user_id!r}"
+        raise ValueError(msg)
+    return f"{_BASE}/user/{user_id}"
+
+
+def _role_iri(role_name: str) -> str:
+    if not _ID_RE.match(role_name):
+        msg = f"Invalid role_name: {role_name!r}"
+        raise ValueError(msg)
+    return f"{_BASE}/role/{role_name}"
+
+
+def _group_iri(group_name: str) -> str:
+    """Resource group IRI.  group_name may contain hyphens."""
+    if not re.match(r"^[a-zA-Z0-9_-]+$", group_name):
+        msg = f"Invalid group_name: {group_name!r}"
+        raise ValueError(msg)
+    return f"{_BASE}/resource/group/{group_name}"
+
+
+def _subject_iri(subject: str) -> str:
+    """Dispatch on prefix: user:, role:, else treat as agent id."""
+    if subject.startswith("user:"):
+        return _user_iri(subject.removeprefix("user:"))
+    if subject.startswith("role:"):
+        return _role_iri(subject.removeprefix("role:"))
+    return _agent_iri(subject)
+
+
+def _action_iri(action: str) -> str:
+    if not _ACTION_RE.match(action):
+        msg = f"Invalid action: {action!r}"
+        raise ValueError(msg)
+    return f"{_BASE}/permission/{action}"
+
+
+def _resource_iri(resource: str) -> str:
+    """Map a short resource key to its full IRI.
+
+    Supported prefixes / shortcuts:
+      db.*             → dbwildcard
+      http.*           → httpwildcard
+      <category>/<id>  → resource/<category>/<id> (all 10 canonical categories + aliases + custom)
+      res:feature/<id> → resource/feature/<id>
+      <path with />    → resource/<path>/
+      <bare name>      → resource/module/<name>
+    """
+    from .vocabulary import VOCABULARY
+
+    if resource == "db.*":
+        return f"{_BASE}/resource/dbwildcard"
+    if resource == "http.*":
+        return f"{_BASE}/resource/httpwildcard"
+    if resource.startswith("res:feature/"):
+        tail = resource.removeprefix("res:feature/")
+        return f"{_BASE}/resource/feature/{tail}"
+    if "/" in resource:
+        prefix, tail = resource.split("/", 1)
+        low_prefix = prefix.lower()
+        # Preserve legacy path shapes for directory-like src/ prefixes (trailing slash)
+        if low_prefix == "src":
+            norm = resource.rstrip("/")
+            return f"{_BASE}/resource/{norm}/"
+        if VOCABULARY.is_known_prefix(low_prefix):
+            return f"{_BASE}/resource/{low_prefix}/{tail}"
+        norm = resource.rstrip("/")
+        return f"{_BASE}/resource/{norm}/"
+    return f"{_BASE}/resource/module/{resource}"
+
+
+def _resource_type(key: str) -> str:
+    """Infer the ResourceMemberType name from a resource key string.
+
+    Returns one of: "table", "database", "code_path", "script", "tool",
+    "feature", "group", or canonical category / "module" (fallback).
+    """
+    if key.startswith("table/"):
+        return "table"
+    if key.startswith("db/"):
+        return "database"
+    if key.startswith("script/"):
+        return "script"
+    if key.startswith("tool/") or key.startswith("mcp/"):
+        return "tool"
+    if key.startswith("feature/") or key.startswith("res:feature/"):
+        return "feature"
+    if key.startswith("group/"):
+        return "group"
+    if key.startswith("src/") or (key.endswith("/") and "/" in key):
+        return "code_path"
+    if "/" in key:
+        return "code_path"
+    return "module"
+
+
+def _strip_base(iri: str) -> str:
+    """Return the path portion after the configured IRI base."""
+    return iri.removeprefix(f"{_BASE}/")
+
+
+# ── Store helper ───────────────────────────────────────────────────────────
+
+def _named_graph_triple_count(store: pyoxigraph.Store) -> int:
+    q = f"""
+    SELECT (COUNT(*) AS ?c) WHERE {{
+      GRAPH <{GRAPH_IRI}> {{ ?s ?p ?o }}
+    }}
+    """
+    for row in store.query(q):
+        term = row["c"]
+        return int(term.value) if hasattr(term, "value") else int(str(term))
+    return 0
+
+
+def _term_value(term: Any) -> str:
+    """Extract the string value from a pyoxigraph term (IRI or Literal)."""
+    if hasattr(term, "value"):
+        return str(term.value)
+    return str(term)
+
+
+def _optional_term(row: Any, key: str) -> str | None:
+    """Return the string value of an OPTIONAL SPARQL binding, or None if unbound.
+
+    pyoxigraph raises KeyError for unbound OPTIONAL variables; this normalises
+    that to a ``None`` return value.
+    """
+    try:
+        term = row[key]
+        if term is None:
+            return None
+        return _term_value(term)
+    except (KeyError, AttributeError):
+        return None
+
+
+# ── PermissionGraph ────────────────────────────────────────────────────────
+
+
+class PermissionGraph:
+    """RDF permission store backed by Oxigraph with SPARQL checks."""
+
+    _store: ClassVar[SparqlStore | None] = None
+
+    def __init__(
+        self,
+        *,
+        store_path: str | Path | None = None,
+        store_url: str | None = None,
+        audit_model: type[Any] | None = None,
+    ) -> None:
+        self._store_path = store_path
+        self._store_url = store_url
+        self._audit_model = audit_model
+
+    def _ensure_store(self) -> None:
+        if PermissionGraph._store is not None:
+            return
+        # D-149. Precedence: explicit `store_path=` > PERMISSION_STORE_URL >
+        # OXIGRAPH_STORE_PATH. An explicit argument names one store on purpose
+        # (every permissions test fixture; the migration that must read the
+        # embedded store while a served one is configured). The URL is ambient
+        # deployment config and beats the ambient path — a deployment given a
+        # service must not fall back to a directory.
+        #
+        # Returning BEFORE the mkdir below is the point, not an optimisation:
+        # that mkdir is how the worker — which has no /data mount — silently
+        # got a fresh empty store in its container layer, seeded from the
+        # baseline TTL and discarded on every recreate.
+        store_url = self._store_url or os.getenv("PERMISSION_STORE_URL")
+        if self._store_path is None and store_url:
+            logger.info(
+                "Permission graph served over SPARQL HTTP at %s",
+                store_url,
+            )
+            PermissionGraph._store = HttpSparqlStore(store_url)
+            return
+        path_str = self._store_path or os.getenv("OXIGRAPH_STORE_PATH") or "/data/oxigraph"
+        path = Path(path_str)
+        path.mkdir(parents=True, exist_ok=True)
+        store = pyoxigraph.Store(path=str(path))
+        graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        has_data = _named_graph_triple_count(store) > 0
+        ttl_path = Path(__file__).resolve().parent / "initial_graph.ttl"
+        if not has_data and ttl_path.is_file():
+            data = ttl_path.read_text(encoding="utf-8")
+            if _BASE != "urn:agent-rac":
+                data = data.replace("urn:agent-rac", _BASE)
+            for triple in pyoxigraph.parse(data, format=pyoxigraph.RdfFormat.TURTLE):
+                store.add(
+                    pyoxigraph.Quad(
+                        triple.subject,
+                        triple.predicate,
+                        triple.object,
+                        graph,
+                    ),
+                )
+            logger.info("Loaded initial permission graph from %s", ttl_path)
+        PermissionGraph._store = store
+
+    @classmethod
+    def reset_store_for_tests(cls) -> None:
+        """Clear cached store (tests only)."""
+        cls._store = None
+
+    @property
+    def store(self) -> SparqlStore:
+        self._ensure_store()
+        assert PermissionGraph._store is not None
+        return PermissionGraph._store
+
+    # ── Permission checks ──────────────────────────────────────────────────
+
+    def can(self, subject: str, action: str, resource: str) -> bool:
+        """Check if *subject* can perform *action* on *resource*.
+
+        Supports two-hop role inheritance:
+            user:{id}  --has_role-->  role:{name}  --{action}-->  resource
+        """
+        s = _subject_iri(subject)
+        p = _action_iri(action)
+        o = _resource_iri(resource)
+        has_role_iri = _action_iri("has_role")
+        q = f"""
+        ASK WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            {{ <{s}> <{p}> <{o}> . }}
+            UNION
+            {{ <{s}> <{has_role_iri}> ?role .
+               ?role <{p}> <{o}> . }}
+          }}
+        }}
+        """
+        return sparql_ask_bool(self.store, q)
+
+    # ── Read helpers ───────────────────────────────────────────────────────
+
+    def get_permissions(self, subject: str) -> list[PermissionTriple]:
+        """Return direct permission triples for *subject* (no role inheritance)."""
+        s = _subject_iri(subject)
+        q = f"""
+        SELECT ?p ?o WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            <{s}> ?p ?o .
+            FILTER NOT EXISTS {{ <{s}> ?p ?o . FILTER(isLiteral(?o)) }}
+          }}
+        }}
+        """
+        out: list[PermissionTriple] = []
+        for row in self.store.query(q):
+            pred_iri = _term_value(row["p"])
+            obj_iri = _term_value(row["o"])
+            # Skip label triples and has_member triples (metadata, not permissions)
+            if "rdf-schema" in pred_iri or "has_member" in pred_iri:
+                continue
+            pred = pred_iri.rsplit("/", maxsplit=1)[-1]
+            obj = _strip_base(obj_iri).removeprefix("resource/")
+            out.append(PermissionTriple(subject=subject, predicate=pred, object=obj))
+        return out
+
+    def get_user_features(self, subject: str, action: str | None = None) -> list[dict[str, str]]:
+        """Return features accessible to *subject* (direct + via role).
+
+        Returns a list of dicts: {feature, label, action}.
+        If *action* is given only that action is returned; otherwise all actions.
+        """
+        s = _subject_iri(subject)
+        has_role_iri = _action_iri("has_role")
+        label_iri = "http://www.w3.org/2000/01/rdf-schema#label"
+        feature_prefix = f"{_BASE}/resource/feature/"
+        action_filter = f'FILTER(STR(?p) = "{_action_iri(action)}")' if action else ""
+        q = f"""
+        SELECT DISTINCT ?p ?feat ?lbl WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            {{
+              <{s}> ?p ?feat .
+            }}
+            UNION
+            {{
+              <{s}> <{has_role_iri}> ?role .
+              ?role ?p ?feat .
+            }}
+            FILTER(STRSTARTS(STR(?feat), "{feature_prefix}"))
+            {action_filter}
+            OPTIONAL {{ ?feat <{label_iri}> ?lbl }}
+          }}
+        }}
+        """
+        out: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for row in self.store.query(q):
+            p_val = _term_value(row["p"])
+            feat_val = _term_value(row["feat"])
+            lbl_val = _optional_term(row, "lbl") or ""
+            act = p_val.rsplit("/", maxsplit=1)[-1]
+            feat_name = feat_val.removeprefix(feature_prefix)
+            key = (act, feat_name)
+            if key not in seen:
+                seen.add(key)
+                out.append({"feature": feat_name, "label": lbl_val, "action": act})
+        return out
+
+    def list_all_subjects(self) -> list[dict[str, str]]:
+        """Return every distinct subject in the graph with its type."""
+        q = f"""
+        SELECT DISTINCT ?s WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            ?s ?p ?o .
+            FILTER(isIRI(?s))
+          }}
+        }}
+        """
+        agent_base = f"{_BASE}/agent/"
+        user_base = f"{_BASE}/user/"
+        role_base = f"{_BASE}/role/"
+        out: list[dict[str, str]] = []
+        for row in self.store.query(q):
+            iri = _term_value(row["s"])
+            if iri.startswith(agent_base):
+                subject_type = "agent"
+                name = iri.removeprefix(agent_base)
+            elif iri.startswith(user_base):
+                subject_type = "user"
+                name = iri.removeprefix(user_base)
+            elif iri.startswith(role_base):
+                subject_type = "role"
+                name = iri.removeprefix(role_base)
+            else:
+                continue
+            out.append({"iri": iri, "type": subject_type, "name": name})
+        return out
+
+    def list_user_types(self) -> list[dict[str, Any]]:
+        """Return all role nodes with their feature-action assignments.
+
+        Roles with no feature-action triples (e.g. role:user baseline) are
+        included via their rdfs:label triple so the admin always sees them.
+        """
+        role_base = f"{_BASE}/role/"
+        feature_prefix = f"{_BASE}/resource/feature/"
+        label_iri = "http://www.w3.org/2000/01/rdf-schema#label"
+        q = f"""
+        SELECT DISTINCT ?role ?lbl ?act ?feat ?flbl WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            ?role <{label_iri}> ?lbl .
+            FILTER(STRSTARTS(STR(?role), "{role_base}"))
+            OPTIONAL {{
+              ?role ?act ?feat .
+              FILTER(STRSTARTS(STR(?feat), "{feature_prefix}"))
+              OPTIONAL {{ ?feat <{label_iri}> ?flbl }}
+            }}
+          }}
+        }}
+        ORDER BY ?role ?feat
+        """
+        roles: dict[str, dict[str, Any]] = {}
+        for row in self.store.query(q):
+            role_iri = _term_value(row["role"])
+            role_name = role_iri.removeprefix(role_base)
+            label = _optional_term(row, "lbl") or role_name
+            if role_name not in roles:
+                roles[role_name] = {
+                    "name": role_name,
+                    "label": label,
+                    "features": {},
+                    "managed_by": self.managed_by(role_name),
+                }
+            feat_raw = _optional_term(row, "feat")
+            act_raw = _optional_term(row, "act")
+            if feat_raw and act_raw:
+                feat_name = feat_raw.removeprefix(feature_prefix)
+                feat_label = _optional_term(row, "flbl") or feat_name
+                act = act_raw.rsplit("/", maxsplit=1)[-1]
+                feats = roles[role_name]["features"]
+                if feat_name not in feats:
+                    feats[feat_name] = {"name": feat_name, "label": feat_label, "actions": []}
+                if act not in feats[feat_name]["actions"]:
+                    feats[feat_name]["actions"].append(act)
+        return list(roles.values())
+
+    def list_resource_groups(self) -> list[dict[str, Any]]:
+        """Return all resource group nodes with their members and agent permissions."""
+        group_prefix = f"{_BASE}/resource/group/"
+        label_iri = "http://www.w3.org/2000/01/rdf-schema#label"
+        has_member_iri = _action_iri("has_member")
+        agent_base = f"{_BASE}/agent/"
+        q_groups = f"""
+        SELECT DISTINCT ?grp ?lbl WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            ?grp ?p ?o .
+            FILTER(STRSTARTS(STR(?grp), "{group_prefix}"))
+            OPTIONAL {{ ?grp <{label_iri}> ?lbl }}
+          }}
+        }}
+        """
+        groups: dict[str, dict[str, Any]] = {}
+        for row in self.store.query(q_groups):
+            grp_iri = _term_value(row["grp"])
+            grp_name = grp_iri.removeprefix(group_prefix)
+            label = _optional_term(row, "lbl") or grp_name
+            groups[grp_name] = {"name": grp_name, "label": label, "members": [], "agents": []}
+
+        for grp_name, grp in groups.items():
+            grp_iri = f"{group_prefix}{grp_name}"
+            # Members
+            q_m = f"""
+            SELECT ?member WHERE {{
+              GRAPH <{GRAPH_IRI}> {{
+                <{grp_iri}> <{has_member_iri}> ?member .
+              }}
+            }}
+            """
+            for row in self.store.query(q_m):
+                member_iri = _term_value(row["member"])
+                key = _strip_base(member_iri).removeprefix("resource/")
+                # Strip trailing slash for keys that have one (code_path IRIs)
+                name = key.rstrip("/")
+                # Extract just the name portion after the prefix separator
+                if "/" in name:
+                    name = name.split("/", 1)[1]
+                grp["members"].append(
+                    {"type": _resource_type(key), "name": name, "key": key.rstrip("/")}
+                )
+            # Agent permissions
+            q_a = f"""
+            SELECT DISTINCT ?agent ?act WHERE {{
+              GRAPH <{GRAPH_IRI}> {{
+                ?agent ?act <{grp_iri}> .
+                FILTER(STRSTARTS(STR(?agent), "{agent_base}"))
+              }}
+            }}
+            """
+            agent_perms: dict[str, list[str]] = {}
+            for row in self.store.query(q_a):
+                agent_name = _term_value(row["agent"]).removeprefix(agent_base)
+                act = _term_value(row["act"]).rsplit("/", maxsplit=1)[-1]
+                if agent_name not in agent_perms:
+                    agent_perms[agent_name] = []
+                agent_perms[agent_name].append(act)
+            grp["agents"] = [{"agent": a, "actions": acts} for a, acts in agent_perms.items()]
+        return list(groups.values())
+
+    def list_agents(self) -> list[str]:
+        """Return slugs for all agent subjects present in the graph."""
+        agent_base = f"{_BASE}/agent/"
+        q = f"""
+        SELECT DISTINCT ?agent WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            ?agent ?p ?o .
+            FILTER(STRSTARTS(STR(?agent), "{agent_base}"))
+          }}
+        }}
+        """
+        out: list[str] = []
+        for row in self.store.query(q):
+            slug = _term_value(row["agent"]).removeprefix(agent_base)
+            if slug and slug not in out:
+                out.append(slug)
+        return sorted(out)
+
+    def list_agent_group_permissions(self, agent_id: str) -> list[dict[str, Any]]:
+        """Return all resource groups the agent has permissions on.
+
+        Returns a list of dicts: [{group, label, actions}].
+        """
+        agent_iri = _agent_iri(agent_id)
+        group_prefix = f"{_BASE}/resource/group/"
+        label_iri = "http://www.w3.org/2000/01/rdf-schema#label"
+        q = f"""
+        SELECT ?grp ?act ?lbl WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            <{agent_iri}> ?act ?grp .
+            FILTER(STRSTARTS(STR(?grp), "{group_prefix}"))
+            OPTIONAL {{ ?grp <{label_iri}> ?lbl }}
+          }}
+        }}
+        """
+        groups: dict[str, dict[str, Any]] = {}
+        for row in self.store.query(q):
+            grp_iri = _term_value(row["grp"])
+            grp_name = grp_iri.removeprefix(group_prefix)
+            act = _term_value(row["act"]).rsplit("/", maxsplit=1)[-1]
+            label = _optional_term(row, "lbl") or grp_name
+            if grp_name not in groups:
+                groups[grp_name] = {"group": grp_name, "label": label, "actions": []}
+            if act not in groups[grp_name]["actions"]:
+                groups[grp_name]["actions"].append(act)
+        return list(groups.values())
+
+    def list_group_members(self, group_name: str) -> list[str]:
+        """Return the resource key strings that are members of *group_name*."""
+        grp_iri = _group_iri(group_name)
+        has_member_iri = _action_iri("has_member")
+        q = f"""
+        SELECT ?member WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            <{grp_iri}> <{has_member_iri}> ?member .
+          }}
+        }}
+        """
+        out: list[str] = []
+        for row in self.store.query(q):
+            member_iri = _term_value(row["member"])
+            key = _strip_base(member_iri).removeprefix("resource/")
+            out.append(key.rstrip("/"))
+        return out
+
+    def get_user_type_assignments(self, user_id: str) -> list[str]:
+        """Return role names assigned to *user_id*."""
+        s = _user_iri(user_id)
+        has_role_iri = _action_iri("has_role")
+        role_base = f"{_BASE}/role/"
+        q = f"""
+        SELECT ?role WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            <{s}> <{has_role_iri}> ?role .
+          }}
+        }}
+        """
+        return [
+            _term_value(row["role"]).removeprefix(role_base)
+            for row in self.store.query(q)
+        ]
+
+    def count_users_for_role(self, role_name: str) -> int:
+        """Count distinct users that have *role_name* assigned."""
+        role_iri = _role_iri(role_name)
+        has_role_iri = _action_iri("has_role")
+        user_base = f"{_BASE}/user/"
+        q = f"""
+        SELECT (COUNT(DISTINCT ?user) AS ?c) WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            ?user <{has_role_iri}> <{role_iri}> .
+            FILTER(STRSTARTS(STR(?user), "{user_base}"))
+          }}
+        }}
+        """
+        for row in self.store.query(q):
+            return int(_term_value(row["c"]))
+        return 0
+
+    def managed_by(self, role_name: str) -> str | None:
+        """Return the perm:managedBy marker for a role ('seed'|'admin'|None)."""
+        role_iri = _role_iri(role_name)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        for quad in self.store.quads_for_pattern(
+            pyoxigraph.NamedNode(role_iri),
+            pyoxigraph.NamedNode(_MANAGED_BY_IRI),
+            None,
+            graph_node,
+        ):
+            return _term_value(quad.object)
+        return None
+
+    def set_managed_by(self, role_name: str, value: str) -> None:
+        """Set/replace the single perm:managedBy marker triple for a role."""
+        if value not in ("seed", "admin"):
+            raise ValueError(f"invalid managed_by value: {value!r}")
+        role_iri = _role_iri(role_name)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        for quad in list(
+            self.store.quads_for_pattern(
+                pyoxigraph.NamedNode(role_iri),
+                pyoxigraph.NamedNode(_MANAGED_BY_IRI),
+                None,
+                graph_node,
+            )
+        ):
+            self.store.remove(quad)
+        self.store.add(
+            pyoxigraph.Quad(
+                pyoxigraph.NamedNode(role_iri),
+                pyoxigraph.NamedNode(_MANAGED_BY_IRI),
+                pyoxigraph.Literal(value),
+                graph_node,
+            )
+        )
+
+    # ── Write helpers ──────────────────────────────────────────────────────
+
+    def _add_quad(self, s_iri: str, p_iri: str, o_iri: str) -> None:
+        """Add a triple to the named graph (IRI objects only)."""
+        graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        self.store.add(
+            pyoxigraph.Quad(
+                pyoxigraph.NamedNode(s_iri),
+                pyoxigraph.NamedNode(p_iri),
+                pyoxigraph.NamedNode(o_iri),
+                graph,
+            )
+        )
+
+    def _add_label(self, s_iri: str, label: str) -> None:
+        """Add an rdfs:label literal triple to the named graph."""
+        graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        self.store.add(
+            pyoxigraph.Quad(
+                pyoxigraph.NamedNode(s_iri),
+                pyoxigraph.NamedNode("http://www.w3.org/2000/01/rdf-schema#label"),
+                pyoxigraph.Literal(label),
+                graph,
+            )
+        )
+
+    async def write_triple(
+        self,
+        triple: PermissionTriple,
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Write a permission triple to the graph and emit an audit event.
+
+        The *subject* field supports ``user:``, ``role:``, and bare agent IDs.
+        """
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        s_iri = _subject_iri(triple.subject)
+        p_iri = _action_iri(triple.predicate)
+        o_iri = _resource_iri(triple.object)
+        self._add_quad(s_iri, p_iri, o_iri)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={"triple": triple.model_dump(), "approver_id": approver_id},
+                audit_model=self._audit_model,
+            )
+        run_all_invariants(self.store)
+
+    async def revoke_triple(
+        self,
+        triple: PermissionTriple,
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Remove a permission triple from the graph and emit an audit event."""
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        s_iri = _subject_iri(triple.subject)
+        p_iri = _action_iri(triple.predicate)
+        o_iri = _resource_iri(triple.object)
+        graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        self.store.remove(
+            pyoxigraph.Quad(
+                pyoxigraph.NamedNode(s_iri),
+                pyoxigraph.NamedNode(p_iri),
+                pyoxigraph.NamedNode(o_iri),
+                graph,
+            )
+        )
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "revoked",
+                    "triple": triple.model_dump(),
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+
+    async def assign_role(
+        self,
+        user_id: str,
+        role_name: str,
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Assign *role_name* to *user_id* via a has_role triple."""
+        # Write directly using IRI builders, bypassing _resource_iri (role IRI != resource IRI)
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        s_iri = _user_iri(user_id)
+        p_iri = _action_iri("has_role")
+        o_iri = _role_iri(role_name)
+        self._add_quad(s_iri, p_iri, o_iri)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "assign_role",
+                    "user_id": user_id,
+                    "role": role_name,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+
+    async def revoke_role(
+        self,
+        user_id: str,
+        role_name: str,
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Remove a has_role assignment from the graph."""
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        s_iri = _user_iri(user_id)
+        p_iri = _action_iri("has_role")
+        o_iri = _role_iri(role_name)
+        graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        self.store.remove(
+            pyoxigraph.Quad(
+                pyoxigraph.NamedNode(s_iri),
+                pyoxigraph.NamedNode(p_iri),
+                pyoxigraph.NamedNode(o_iri),
+                graph,
+            )
+        )
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "revoke_role",
+                    "user_id": user_id,
+                    "role": role_name,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+
+    async def create_user_type(
+        self,
+        role_name: str,
+        label: str,
+        feature_actions: dict[str, list[str]],
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Create a new user type with the given feature-action assignments."""
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        role_iri = _role_iri(role_name)
+        self._add_label(role_iri, label)
+        for feature_name, actions in feature_actions.items():
+            feat_iri = _resource_iri(f"feature/{feature_name}")
+            for action in actions:
+                p_iri = _action_iri(action)
+                self._add_quad(role_iri, p_iri, feat_iri)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "create_user_type",
+                    "role": role_name,
+                    "label": label,
+                    "feature_actions": feature_actions,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+        run_all_invariants(self.store)
+
+    async def update_user_type_features(
+        self,
+        role_name: str,
+        feature_actions: dict[str, list[str]],
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Replace all feature-action triples for *role_name* with the new set."""
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        role_iri = _role_iri(role_name)
+        feature_prefix = f"{_BASE}/resource/feature/"
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        # Remove existing feature-action triples for this role
+        existing = list(
+            self.store.quads_for_pattern(
+                pyoxigraph.NamedNode(role_iri),
+                None,
+                None,
+                graph_node,
+            )
+        )
+        for quad in existing:
+            obj_val = _term_value(quad.object)
+            pred_val = _term_value(quad.predicate)
+            if obj_val.startswith(feature_prefix) and "label" not in pred_val:
+                self.store.remove(quad)
+        # Add new triples
+        for feature_name, actions in feature_actions.items():
+            feat_iri = _resource_iri(f"feature/{feature_name}")
+            for action in actions:
+                p_iri = _action_iri(action)
+                self._add_quad(role_iri, p_iri, feat_iri)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "update_user_type",
+                    "role": role_name,
+                    "feature_actions": feature_actions,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+        run_all_invariants(self.store)
+
+    async def update_user_type(
+        self,
+        role_name: str,
+        *,
+        new_name: str | None,
+        new_label: str | None,
+        feature_actions: dict[str, list[str]],
+        session: AsyncSession,
+        approver_id: str,
+    ) -> str:
+        """Update role label/features and optionally rename role slug.
+
+        Returns the final role name after update.
+        """
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+
+        final_name = (new_name or role_name).strip()
+        old_role_iri = _role_iri(role_name)
+        new_role_iri = _role_iri(final_name)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+
+        if final_name != role_name:
+            # Move subject triples old_role -> new_role
+            old_subject_quads = list(
+                self.store.quads_for_pattern(
+                    pyoxigraph.NamedNode(old_role_iri),
+                    None,
+                    None,
+                    graph_node,
+                )
+            )
+            for quad in old_subject_quads:
+                self.store.remove(quad)
+                self.store.add(
+                    pyoxigraph.Quad(
+                        pyoxigraph.NamedNode(new_role_iri),
+                        quad.predicate,
+                        quad.object,
+                        graph_node,
+                    )
+                )
+
+            # Move user has_role references old_role -> new_role
+            has_role_node = pyoxigraph.NamedNode(_action_iri("has_role"))
+            old_object_quads = list(
+                self.store.quads_for_pattern(
+                    None,
+                    has_role_node,
+                    pyoxigraph.NamedNode(old_role_iri),
+                    graph_node,
+                )
+            )
+            for quad in old_object_quads:
+                self.store.remove(quad)
+                self.store.add(
+                    pyoxigraph.Quad(
+                        quad.subject,
+                        has_role_node,
+                        pyoxigraph.NamedNode(new_role_iri),
+                        graph_node,
+                    )
+                )
+
+        # Update label if provided
+        if new_label and new_label.strip():
+            label_iri = pyoxigraph.NamedNode("http://www.w3.org/2000/01/rdf-schema#label")
+            existing_labels = list(
+                self.store.quads_for_pattern(
+                    pyoxigraph.NamedNode(new_role_iri),
+                    label_iri,
+                    None,
+                    graph_node,
+                )
+            )
+            for quad in existing_labels:
+                self.store.remove(quad)
+            self._add_label(new_role_iri, new_label.strip())
+
+        await self.update_user_type_features(
+            final_name,
+            feature_actions,
+            session,
+            approver_id=approver_id,
+        )
+        return final_name
+
+    async def delete_user_type(
+        self,
+        role_name: str,
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Remove all triples where subject is *role_name*."""
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        role_iri = _role_iri(role_name)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        quads = list(
+            self.store.quads_for_pattern(
+                pyoxigraph.NamedNode(role_iri),
+                None,
+                None,
+                graph_node,
+            )
+        )
+        for quad in quads:
+            self.store.remove(quad)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "delete_user_type",
+                    "role": role_name,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+
+    async def create_resource_group(
+        self,
+        group_name: str,
+        label: str,
+        member_resources: list[str],
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Create a new resource group with member triples."""
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        grp_iri = _group_iri(group_name)
+        has_member_iri = _action_iri("has_member")
+        self._add_label(grp_iri, label)
+        for res_path in member_resources:
+            member_iri = _resource_iri(res_path)
+            self._add_quad(grp_iri, has_member_iri, member_iri)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "create_resource_group",
+                    "group": group_name,
+                    "label": label,
+                    "members": member_resources,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+
+    async def update_group_members(
+        self,
+        group_name: str,
+        member_resources: list[str],
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Replace the member set of *group_name*."""
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        grp_iri = _group_iri(group_name)
+        has_member_iri = _action_iri("has_member")
+        has_member_node = pyoxigraph.NamedNode(has_member_iri)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        existing = list(
+            self.store.quads_for_pattern(
+                pyoxigraph.NamedNode(grp_iri),
+                has_member_node,
+                None,
+                graph_node,
+            )
+        )
+        for quad in existing:
+            self.store.remove(quad)
+        for res_path in member_resources:
+            member_iri = _resource_iri(res_path)
+            self._add_quad(grp_iri, has_member_iri, member_iri)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "update_group_members",
+                    "group": group_name,
+                    "members": member_resources,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+
+    async def set_agent_group_permissions(
+        self,
+        group_name: str,
+        agent_permissions: list[dict[str, Any]],
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Set agent permissions on *group_name*.
+
+        *agent_permissions* is a list of {agent: str, actions: list[str]}.
+        Replaces existing agent-to-group triples for all mentioned agents.
+        """
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        grp_iri = _group_iri(group_name)
+        grp_node = pyoxigraph.NamedNode(grp_iri)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        # Remove existing agent permissions on this group for mentioned agents
+        for entry in agent_permissions:
+            agent_iri = _agent_iri(entry["agent"])
+            existing = list(
+                self.store.quads_for_pattern(
+                    pyoxigraph.NamedNode(agent_iri),
+                    None,
+                    grp_node,
+                    graph_node,
+                )
+            )
+            for quad in existing:
+                self.store.remove(quad)
+        # Add new permissions
+        for entry in agent_permissions:
+            agent_iri = _agent_iri(entry["agent"])
+            for action in entry.get("actions", []):
+                p_iri = _action_iri(action)
+                self._add_quad(agent_iri, p_iri, grp_iri)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "set_agent_group_permissions",
+                    "group": group_name,
+                    "agent_permissions": agent_permissions,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+        run_all_invariants(self.store)
+
+    async def delete_resource_group(
+        self,
+        group_name: str,
+        session: AsyncSession,
+        *,
+        approver_id: str,
+    ) -> None:
+        """Remove all triples where subject or object is *group_name*."""
+        if not approver_id:
+            msg = "approver_id is required"
+            raise ValueError(msg)
+        grp_iri = _group_iri(group_name)
+        grp_node = pyoxigraph.NamedNode(grp_iri)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        for quad in list(self.store.quads_for_pattern(grp_node, None, None, graph_node)):
+            self.store.remove(quad)
+        for quad in list(self.store.quads_for_pattern(None, None, grp_node, graph_node)):
+            self.store.remove(quad)
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "delete_resource_group",
+                    "group": group_name,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
+
+    # ── Reified Temporal Grants (v0.2) ─────────────────────────────────────
+
+    @property
+    def grant_store(self) -> Any:
+        from .grants import GrantStore
+
+        return GrantStore(self)
+
+    def propose_grant(self, *args: Any, **kwargs: Any) -> Any:
+        return self.grant_store.propose_grant(*args, **kwargs)
+
+    def approve_grant(self, *args: Any, **kwargs: Any) -> Any:
+        return self.grant_store.approve_grant(*args, **kwargs)
+
+    def reject_grant(self, *args: Any, **kwargs: Any) -> Any:
+        return self.grant_store.reject_grant(*args, **kwargs)
+
+    def revoke_grant(self, *args: Any, **kwargs: Any) -> Any:
+        return self.grant_store.revoke_grant(*args, **kwargs)
+
+    def edit_and_supersede_grant(self, *args: Any, **kwargs: Any) -> Any:
+        return self.grant_store.edit_and_supersede_grant(*args, **kwargs)
+
+    def can_act(self, *args: Any, **kwargs: Any) -> bool:
+        return self.grant_store.can_act(*args, **kwargs)
+
+    def get_grant(self, grant_id: str) -> Any:
+        return self.grant_store.get_grant(grant_id)
+
+    def list_grants(self, *args: Any, **kwargs: Any) -> list[Any]:
+        return self.grant_store.list_grants(*args, **kwargs)
+
+    def get_supersedes_chain(self, grant_id: str) -> list[Any]:
+        return self.grant_store.get_supersedes_chain(grant_id)
+

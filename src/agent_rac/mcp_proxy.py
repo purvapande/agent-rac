@@ -1,0 +1,1194 @@
+"""Drop-in MCP JSON-RPC 2.0 Policy Proxy for Agent RAC.
+
+Wraps any upstream Model Context Protocol (MCP) server transport (stdio
+subprocess, HTTP/SSE, or in-memory callable) and enforces Agent RAC
+authorization grants on:
+
+- ``tools/list``: hides tools the agent does not hold an active ``approved``
+  grant for (or records would-be hidden tools in ``shadow`` mode).
+- ``tools/call``: deterministically extracts ``(action, resource)`` pairs from
+  ``params.name`` and ``params.arguments`` (including derived SQL, HTTP, and
+  file resources or a custom ``tool_resource_mapper``), enforces
+  ``graph.can_act(...)``, optionally verifies ``_meta.rac_token`` Scoped
+  Capability Tokens, and blocks unauthorized calls with JSON-RPC error
+  ``-32003`` before they ever reach the upstream server.
+- ``resources/read``: maps ``params.uri`` to a canonical RAC resource
+  (``code/...``, ``api/...``, or ``doc/...``) and enforces ``read`` access.
+- Transparently passes through all other MCP methods (``initialize``, ``ping``,
+  ``prompts/list``, notifications, etc.).
+- Optional ``auto_propose=True`` stages deduplicated ``status="proposed"``
+  Grant Nodes in Oxigraph whenever a call is denied or shadow-denied.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import posixpath
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol, Self, TextIO, runtime_checkable
+from urllib.parse import unquote, urlparse
+
+import httpx
+from pydantic import BaseModel, Field
+
+from .guard import extract_file_resource, extract_http_resource, extract_sql_resource
+from .tokens import CapabilityTokenError, verify_capability_token
+from .vocabulary import normalize_action
+
+logger = logging.getLogger(__name__)
+
+ACCESS_DENIED_ERROR_CODE = -32003
+PARSE_ERROR_CODE = -32700
+
+ProxyMode = Literal["enforce", "shadow"]
+ProxyOutcome = Literal[
+    "allow",
+    "deny",
+    "shadow_deny",
+    "token_invalid",
+    "tools_filtered",
+    "shadow_tools_filtered",
+]
+ToolResourceMapper = Callable[..., tuple[str, str] | Sequence[tuple[str, str]]]
+ResourceUriMapper = Callable[[str], str]
+
+
+class McpProxyEvent(BaseModel):
+    """Structured audit/observation record for an intercepted MCP JSON-RPC call."""
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    method: str
+    agent_id: str
+    server_name: str
+    mode: ProxyMode
+    outcome: ProxyOutcome
+    allowed: bool
+    action: str | None = None
+    resource: str | None = None
+    tool_name: str | None = None
+    uri: str | None = None
+    on_behalf_of: str | None = None
+    proposed_grant_id: str | None = None
+    hidden_tools: list[str] = Field(default_factory=list)
+    reason: str | None = None
+
+
+# ── Transports ─────────────────────────────────────────────────────────────
+
+
+@runtime_checkable
+class McpTransport(Protocol):
+    """Protocol for upstream MCP JSON-RPC 2.0 transports."""
+
+    def send(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Send a JSON-RPC message synchronously and return the response (or None for notifications)."""
+        ...
+
+    async def send_async(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Send a JSON-RPC message asynchronously and return the response (or None for notifications)."""
+        ...
+
+    def close(self) -> None:
+        """Release any underlying resources."""
+        ...
+
+
+class InMemoryMcpTransport:
+    """In-memory transport wrapping a sync or async callable for testing and embedding."""
+
+    def __init__(self, handler: Callable[[dict[str, Any]], Any]) -> None:
+        if not callable(handler):
+            msg = "handler must be callable"
+            raise TypeError(msg)
+        self._handler = handler
+        self.sent_messages: list[dict[str, Any]] = []
+
+    def send(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        self.sent_messages.append(message)
+        result = self._handler(message)
+        if inspect.isawaitable(result):
+            msg = "Async handler used with synchronous send(); call handle_message_async() instead"
+            raise RuntimeError(msg)
+        return result
+
+    async def send_async(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        self.sent_messages.append(message)
+        result = self._handler(message)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        self.close()
+
+
+class StdioMcpTransport:
+    """Transport spawning an upstream MCP server over newline-delimited JSON-RPC stdio."""
+
+    def __init__(
+        self,
+        command: Sequence[str] | str,
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = 30.0,
+    ) -> None:
+        if isinstance(command, str):
+            self._command: list[str] = [command]
+        else:
+            self._command = list(command)
+        if not self._command:
+            msg = "command must not be empty"
+            raise ValueError(msg)
+        self._cwd = cwd
+        self._env = dict(env) if env is not None else None
+        self._timeout = timeout
+        self._process: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_started(self) -> subprocess.Popen[str]:
+        if self._process is None or self._process.poll() is not None:
+            self._process = subprocess.Popen(
+                self._command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=self._cwd,
+                env=self._env,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+            )
+        return self._process
+
+    def send(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            proc = self._ensure_started()
+            assert proc.stdin is not None and proc.stdout is not None
+            payload = json.dumps(message, separators=(",", ":")) + "\n"
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+
+            # JSON-RPC 2.0 notifications omit "id" and expect no response.
+            if "id" not in message:
+                return None
+
+            while True:
+                line = proc.stdout.readline()
+                if line == "":
+                    stderr_text = ""
+                    if proc.stderr is not None:
+                        try:
+                            stderr_text = proc.stderr.read().strip()
+                        except OSError:
+                            stderr_text = ""
+                    msg = (
+                        f"Upstream MCP stdio process exited before responding "
+                        f"(returncode={proc.poll()}, stderr={stderr_text!r})"
+                    )
+                    raise RuntimeError(msg)
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                return json.loads(stripped)
+
+    async def send_async(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.send, message)
+
+    def close(self) -> None:
+        with self._lock:
+            proc = self._process
+            self._process = None
+            if proc is None:
+                return
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream and not stream.closed:
+                        stream.close()
+                except OSError:
+                    pass
+
+    def __enter__(self) -> Self:
+        self._ensure_started()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        self._ensure_started()
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        self.close()
+
+
+def _parse_sse_jsonrpc(body: str) -> dict[str, Any] | None:
+    """Extract the last JSON-RPC object from a text/event-stream payload."""
+    last_obj: dict[str, Any] | None = None
+    data_lines: list[str] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if data_lines:
+                joined = "\n".join(data_lines)
+                data_lines.clear()
+                try:
+                    parsed = json.loads(joined)
+                    if isinstance(parsed, dict):
+                        last_obj = parsed
+                except json.JSONDecodeError:
+                    pass
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].strip())
+    if data_lines:
+        joined = "\n".join(data_lines)
+        try:
+            parsed = json.loads(joined)
+            if isinstance(parsed, dict):
+                last_obj = parsed
+        except json.JSONDecodeError:
+            pass
+    return last_obj
+
+
+class HttpMcpTransport:
+    """Transport forwarding JSON-RPC POST requests to an HTTP/SSE MCP server via httpx."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = 30.0,
+        client: httpx.Client | None = None,
+        async_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if not url or not url.strip():
+            msg = "url must not be empty"
+            raise ValueError(msg)
+        self.url = url.strip()
+        self._headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            **(dict(headers) if headers else {}),
+        }
+        self._timeout = timeout
+        self._client = client
+        self._owns_client = client is None
+        self._async_client = async_client
+        self._owns_async_client = async_client is None
+
+    def _get_client(self) -> httpx.Client:
+        if self._client is None:
+            self._client = httpx.Client(timeout=self._timeout)
+        return self._client
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        if self._async_client is None:
+            self._async_client = httpx.AsyncClient(timeout=self._timeout)
+        return self._async_client
+
+    @staticmethod
+    def _decode_response(response: httpx.Response) -> dict[str, Any] | None:
+        response.raise_for_status()
+        if response.status_code in (202, 204) or not response.content.strip():
+            return None
+        content_type = response.headers.get("content-type", "").lower()
+        if "text/event-stream" in content_type:
+            return _parse_sse_jsonrpc(response.text)
+        return response.json()
+
+    def send(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        resp = self._get_client().post(self.url, json=message, headers=self._headers)
+        if "id" not in message and resp.status_code in (202, 204):
+            return None
+        return self._decode_response(resp)
+
+    async def send_async(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        resp = await self._get_async_client().post(self.url, json=message, headers=self._headers)
+        if "id" not in message and resp.status_code in (202, 204):
+            return None
+        return self._decode_response(resp)
+
+    def close(self) -> None:
+        if self._client is not None and self._owns_client:
+            self._client.close()
+            self._client = None
+
+    async def aclose(self) -> None:
+        self.close()
+        if self._async_client is not None and self._owns_async_client:
+            await self._async_client.aclose()
+            self._async_client = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
+
+
+# ── Resource Derivation Helpers ────────────────────────────────────────────
+
+
+_SQL_ARG_KEYS = ("query", "sql", "statement")
+_URL_ARG_KEYS = ("url", "endpoint", "href")
+_FILE_ARG_KEYS = ("path", "file_path", "filepath", "filename", "file")
+
+_HTTP_METHOD_TO_ACTION: dict[str, str] = {
+    "GET": "read",
+    "HEAD": "read",
+    "OPTIONS": "read",
+    "POST": "write",
+    "PUT": "write",
+    "PATCH": "write",
+    "DELETE": "delete",
+}
+
+
+def map_resource_uri(uri: str) -> str:
+    """Map an MCP ``resources/read`` URI to a canonical Agent RAC resource key.
+
+    - ``file:///...`` -> ``code/<normalized_path>``
+    - ``http(s)://host/...`` -> ``api/<host>``
+    - anything else -> ``doc/<uri>``
+    """
+    cleaned = (uri or "").strip()
+    if not cleaned:
+        msg = "Resource URI must not be empty"
+        raise ValueError(msg)
+
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme == "file":
+        raw_path = unquote(parsed.path or "")
+        if parsed.netloc and parsed.netloc != "localhost":
+            raw_path = f"{parsed.netloc}/{raw_path.lstrip('/')}"
+        normalized = posixpath.normpath(raw_path.replace("\\", "/")).lstrip("/")
+        if not normalized or normalized == ".":
+            msg = f"Invalid file URI: {uri!r}"
+            raise ValueError(msg)
+        return f"code/{normalized}"
+
+    if scheme in ("http", "https"):
+        host = parsed.hostname
+        if not host:
+            msg = f"Could not extract host from URI: {uri!r}"
+            raise ValueError(msg)
+        return f"api/{host.lower()}"
+
+    return f"doc/{cleaned}"
+
+
+def _infer_file_action(tool_name: str, arguments: dict[str, Any]) -> str:
+    lower_name = tool_name.lower()
+    if any(tok in lower_name for tok in ("delete", "remove", "unlink", "rm", "purge")):
+        return "delete"
+    if any(
+        tok in lower_name
+        for tok in ("write", "edit", "create", "update", "save", "append", "patch", "put", "mkdir")
+    ):
+        return "write"
+    mode_arg = str(arguments.get("mode", "")).lower()
+    if any(ch in mode_arg for ch in ("w", "a", "+")):
+        return "write"
+    return "read"
+
+
+def _infer_http_action(tool_name: str, arguments: dict[str, Any]) -> str:
+    method = str(arguments.get("method", "")).strip().upper()
+    if method in _HTTP_METHOD_TO_ACTION:
+        return _HTTP_METHOD_TO_ACTION[method]
+    lower_name = tool_name.lower()
+    if any(tok in lower_name for tok in ("delete", "remove")):
+        return "delete"
+    if any(tok in lower_name for tok in ("post", "put", "patch", "write", "create", "update")):
+        return "write"
+    if any(tok in lower_name for tok in ("get", "fetch", "read", "list", "search")):
+        return "read"
+    return "execute"
+
+
+def derive_argument_resources(
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> list[tuple[str, str]]:
+    """Deterministically derive ``(action, resource)`` checks from MCP tool arguments."""
+    derived: list[tuple[str, str]] = []
+    if not isinstance(arguments, dict):
+        return derived
+
+    # 1. SQL queries -> (read|write|delete, table/<name>)
+    for key in _SQL_ARG_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            try:
+                derived.append(extract_sql_resource(key)((), {key: val}))
+            except ValueError:
+                pass
+
+    # 2. HTTP(S) URLs -> (action, api/<host>)
+    for key in _URL_ARG_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip().lower().startswith(("http://", "https://")):
+            action = _infer_http_action(tool_name, arguments)
+            try:
+                derived.append(extract_http_resource(key, action=action)((), {key: val}))
+            except ValueError:
+                pass
+
+    # 3. File paths -> (read|write|delete, code/<normalized>)
+    for key in _FILE_ARG_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            action = _infer_file_action(tool_name, arguments)
+            try:
+                derived.append(extract_file_resource(key, action=action)((), {key: val}))
+            except (ValueError, TypeError):
+                pass
+
+    return derived
+
+
+def _norm_action_str(action: str) -> str:
+    try:
+        return normalize_action(action).value
+    except ValueError:
+        return action.strip().lower()
+
+
+def _normalize_subject(subject: str) -> str:
+    s = subject.strip()
+    return s if ":" in s else f"agent:{s}"
+
+
+def _jsonrpc_error(
+    request_id: Any,
+    *,
+    code: int,
+    message: str,
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": request_id, "error": err}
+
+
+# ── McpPolicyProxy ─────────────────────────────────────────────────────────
+
+
+class McpPolicyProxy:
+    """Drop-in MCP JSON-RPC 2.0 Policy Proxy backed by Agent RAC."""
+
+    def __init__(
+        self,
+        graph: Any,
+        transport: McpTransport | Callable[[dict[str, Any]], Any],
+        agent_id: str,
+        *,
+        server_name: str = "default",
+        mode: ProxyMode = "enforce",
+        auto_propose: bool = False,
+        on_behalf_of: str | None = None,
+        secret: str | bytes | None = None,
+        require_token: bool = False,
+        check_derived_resources: bool = True,
+        tool_resource_mapper: ToolResourceMapper | None = None,
+        resource_uri_mapper: ResourceUriMapper | None = None,
+        audit_hook: Callable[[McpProxyEvent], Any] | None = None,
+    ) -> None:
+        if mode not in ("enforce", "shadow"):
+            msg = f"Invalid proxy mode: {mode!r} (expected 'enforce' or 'shadow')"
+            raise ValueError(msg)
+        if not agent_id or not agent_id.strip():
+            msg = "agent_id must not be empty"
+            raise ValueError(msg)
+        if not server_name or not server_name.strip():
+            msg = "server_name must not be empty"
+            raise ValueError(msg)
+
+        self._graph = graph
+        self._transport: McpTransport = (
+            transport if isinstance(transport, McpTransport) else InMemoryMcpTransport(transport)
+        )
+        self.agent_id = agent_id.strip()
+        self.server_name = server_name.strip()
+        self.mode: ProxyMode = mode
+        self.auto_propose = auto_propose
+        self.on_behalf_of = on_behalf_of
+        self._secret = secret
+        self._require_token = require_token
+        self._check_derived_resources = check_derived_resources
+        self._tool_resource_mapper = tool_resource_mapper
+        self._resource_uri_mapper = resource_uri_mapper or map_resource_uri
+        self._audit_hook = audit_hook
+
+        self.observed_calls: list[McpProxyEvent] = []
+        self.shadow_denials: list[McpProxyEvent] = []
+
+    # ── Internal Policy Helpers ────────────────────────────────────────────
+
+    def _emit_event(self, event: McpProxyEvent) -> None:
+        self.observed_calls.append(event)
+        if event.mode == "shadow" and not event.allowed:
+            self.shadow_denials.append(event)
+        if self._audit_hook is not None:
+            self._audit_hook(event)
+
+    def _can_act(
+        self,
+        action: str,
+        resource: str,
+        *,
+        on_behalf_of: str | None = None,
+    ) -> bool:
+        if hasattr(self._graph, "can_act"):
+            return bool(
+                self._graph.can_act(
+                    self.agent_id,
+                    action,
+                    resource,
+                    on_behalf_of=on_behalf_of,
+                )
+            )
+        if hasattr(self._graph, "can"):
+            return bool(self._graph.can(self.agent_id, action, resource))
+        msg = "graph must implement can_act() or can()"
+        raise TypeError(msg)
+
+    def _can_execute_tool(
+        self,
+        tool_name: str,
+        *,
+        on_behalf_of: str | None = None,
+    ) -> bool:
+        """Check whether the agent holds an active approved grant for an MCP tool.
+
+        Matches ``mcp/{server_name}/{tool_name}`` (including ``mcp/{server_name}/*``
+        and ``mcp/*`` via ``GrantStore`` wildcard matching) or ``mcp/{tool_name}``.
+        """
+        server_res = f"mcp/{self.server_name}/{tool_name}"
+        short_res = f"mcp/{tool_name}"
+        return self._can_act("execute", server_res, on_behalf_of=on_behalf_of) or self._can_act(
+            "execute", short_res, on_behalf_of=on_behalf_of
+        )
+
+    def _maybe_propose_grant(
+        self,
+        action: str,
+        resource: str,
+        *,
+        evidence: str,
+        reasoning: str,
+    ) -> str | None:
+        """Stage a deduplicated ``status='proposed'`` Grant Node if ``auto_propose=True``."""
+        if not self.auto_propose or not hasattr(self._graph, "propose_grant"):
+            return None
+
+        norm_action = _norm_action_str(action)
+        norm_subject = _normalize_subject(self.agent_id)
+        norm_resource = resource.strip()
+
+        if hasattr(self._graph, "list_grants"):
+            existing = self._graph.list_grants(status="proposed", subject=self.agent_id)
+            for grant in existing:
+                if (
+                    grant.subject == norm_subject
+                    and _norm_action_str(grant.action) == norm_action
+                    and grant.resource.strip() == norm_resource
+                ):
+                    return grant.grant_id
+
+        created = self._graph.propose_grant(
+            self.agent_id,
+            norm_action,
+            norm_resource,
+            proposed_by="mcp-proxy",
+            evidence=evidence,
+            reasoning=reasoning,
+        )
+        return getattr(created, "grant_id", None)
+
+    @staticmethod
+    def _extract_meta(msg: dict[str, Any]) -> dict[str, Any]:
+        params = msg.get("params")
+        if isinstance(params, dict) and isinstance(params.get("_meta"), dict):
+            return params["_meta"]
+        if isinstance(msg.get("_meta"), dict):
+            return msg["_meta"]
+        return {}
+
+    def _resolve_on_behalf_of(self, meta: dict[str, Any]) -> str | None:
+        obo = meta.get("on_behalf_of")
+        if isinstance(obo, str) and obo.strip():
+            return obo.strip()
+        return self.on_behalf_of
+
+    def _verify_token_if_needed(
+        self,
+        meta: dict[str, Any],
+        *,
+        action: str,
+        accepted_resources: Sequence[str],
+        kwargs: dict[str, Any],
+        on_behalf_of: str | None,
+    ) -> str | None:
+        """Verify ``_meta.rac_token`` when supplied (or required). Returns error reason or None."""
+        token = meta.get("rac_token")
+        if token is None:
+            if self._require_token:
+                return "Missing required Scoped Capability Token (_meta.rac_token)"
+            return None
+        if not isinstance(token, str) or not token.strip():
+            return "Malformed Scoped Capability Token (_meta.rac_token)"
+        if self._secret is None:
+            return "Capability token supplied but proxy has no verification secret configured"
+
+        last_err: str | None = None
+        for res in accepted_resources:
+            try:
+                verify_capability_token(
+                    token,
+                    secret=self._secret,
+                    expected_agent_id=self.agent_id,
+                    expected_action=action,
+                    expected_resource=res,
+                    expected_on_behalf_of=on_behalf_of,
+                    kwargs=kwargs,
+                )
+                return None
+            except CapabilityTokenError as exc:
+                last_err = str(exc)
+        return last_err or "Capability token verification failed"
+
+    def _call_custom_mapper(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> list[tuple[str, str]]:
+        assert self._tool_resource_mapper is not None
+        sig = inspect.signature(self._tool_resource_mapper)
+        if len(sig.parameters) >= 3:
+            raw = self._tool_resource_mapper(tool_name, arguments, self.server_name)
+        else:
+            raw = self._tool_resource_mapper(tool_name, arguments)
+
+        if (
+            isinstance(raw, tuple)
+            and len(raw) == 2
+            and isinstance(raw[0], str)
+            and isinstance(raw[1], str)
+        ):
+            return [(raw[0], raw[1])]
+        return [(str(a), str(r)) for a, r in raw]
+
+    # ── Method-Specific Evaluation ─────────────────────────────────────────
+
+    def _filter_tools_list_response(
+        self,
+        response: dict[str, Any] | None,
+        *,
+        on_behalf_of: str | None,
+    ) -> dict[str, Any] | None:
+        if not isinstance(response, dict):
+            return response
+        result = response.get("result")
+        if not isinstance(result, dict):
+            return response
+        tools = result.get("tools")
+        if not isinstance(tools, list):
+            return response
+
+        allowed_tools: list[Any] = []
+        hidden_names: list[str] = []
+        for tool in tools:
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                allowed_tools.append(tool)
+                continue
+            name = tool["name"]
+            if self._can_execute_tool(name, on_behalf_of=on_behalf_of):
+                allowed_tools.append(tool)
+            else:
+                hidden_names.append(name)
+
+        if self.mode == "shadow":
+            self._emit_event(
+                McpProxyEvent(
+                    method="tools/list",
+                    agent_id=self.agent_id,
+                    server_name=self.server_name,
+                    mode="shadow",
+                    outcome="shadow_tools_filtered" if hidden_names else "allow",
+                    allowed=not hidden_names,
+                    action="execute",
+                    resource=f"mcp/{self.server_name}/*",
+                    on_behalf_of=on_behalf_of,
+                    hidden_tools=hidden_names,
+                    reason=(
+                        f"Shadow mode: would hide {len(hidden_names)} unauthorized tool(s): "
+                        + ", ".join(hidden_names)
+                        if hidden_names
+                        else None
+                    ),
+                )
+            )
+            return response
+
+        self._emit_event(
+            McpProxyEvent(
+                method="tools/list",
+                agent_id=self.agent_id,
+                server_name=self.server_name,
+                mode="enforce",
+                outcome="tools_filtered" if hidden_names else "allow",
+                allowed=True,
+                action="execute",
+                resource=f"mcp/{self.server_name}/*",
+                on_behalf_of=on_behalf_of,
+                hidden_tools=hidden_names,
+                reason=(
+                    f"Filtered {len(hidden_names)} unauthorized tool(s)" if hidden_names else None
+                ),
+            )
+        )
+        new_result = dict(result)
+        new_result["tools"] = allowed_tools
+        new_response = dict(response)
+        new_response["result"] = new_result
+        return new_response
+
+    def _evaluate_tools_call(
+        self,
+        msg: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Evaluate ``tools/call`` policy. Returns JSON-RPC error dict to block, or None to forward."""
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        tool_name = str(params.get("name", "")).strip()
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        meta = self._extract_meta(msg)
+        obo = self._resolve_on_behalf_of(meta)
+
+        if not tool_name:
+            return _jsonrpc_error(
+                msg.get("id"),
+                code=ACCESS_DENIED_ERROR_CODE,
+                message="Access denied by Agent RAC",
+                data={
+                    "agent": self.agent_id,
+                    "action": "execute",
+                    "resource": f"mcp/{self.server_name}/",
+                    "reason": "Missing tool name in tools/call params",
+                },
+            )
+
+        primary_resource = f"mcp/{self.server_name}/{tool_name}"
+        short_resource = f"mcp/{tool_name}"
+
+        # Determine checks to run
+        if self._tool_resource_mapper is not None:
+            checks = self._call_custom_mapper(tool_name, arguments)
+            primary_action, primary_res = checks[0] if checks else ("execute", primary_resource)
+            token_resources: list[str] = [primary_res]
+        else:
+            primary_action = "execute"
+            primary_res = primary_resource
+            checks = []
+            token_resources = [primary_resource, short_resource]
+
+        # 1. Optional Scoped Capability Token verification
+        token_error = self._verify_token_if_needed(
+            meta,
+            action=primary_action,
+            accepted_resources=token_resources,
+            kwargs=arguments,
+            on_behalf_of=obo,
+        )
+        if token_error is not None:
+            event = McpProxyEvent(
+                method="tools/call",
+                agent_id=self.agent_id,
+                server_name=self.server_name,
+                mode=self.mode,
+                outcome="token_invalid" if self.mode == "enforce" else "shadow_deny",
+                allowed=False,
+                action=primary_action,
+                resource=primary_res,
+                tool_name=tool_name,
+                on_behalf_of=obo,
+                reason=token_error,
+            )
+            self._emit_event(event)
+            logger.warning("RAC MCP token check failed for %s: %s", self.agent_id, token_error)
+            if self.mode == "enforce":
+                return _jsonrpc_error(
+                    msg.get("id"),
+                    code=ACCESS_DENIED_ERROR_CODE,
+                    message="Access denied by Agent RAC",
+                    data={
+                        "agent": self.agent_id,
+                        "action": primary_action,
+                        "resource": primary_res,
+                        "reason": token_error,
+                    },
+                )
+            return None
+
+        # 2. Policy graph evaluation
+        denied_pair: tuple[str, str] | None = None
+        if self._tool_resource_mapper is not None:
+            for req_action, req_resource in checks:
+                if not self._can_act(req_action, req_resource, on_behalf_of=obo):
+                    denied_pair = (_norm_action_str(req_action), req_resource)
+                    break
+        else:
+            if not self._can_execute_tool(tool_name, on_behalf_of=obo):
+                denied_pair = ("execute", primary_resource)
+            elif self._check_derived_resources:
+                for req_action, req_resource in derive_argument_resources(tool_name, arguments):
+                    if not self._can_act(req_action, req_resource, on_behalf_of=obo):
+                        denied_pair = (_norm_action_str(req_action), req_resource)
+                        break
+
+        if denied_pair is None:
+            self._emit_event(
+                McpProxyEvent(
+                    method="tools/call",
+                    agent_id=self.agent_id,
+                    server_name=self.server_name,
+                    mode=self.mode,
+                    outcome="allow",
+                    allowed=True,
+                    action=primary_action,
+                    resource=primary_res,
+                    tool_name=tool_name,
+                    on_behalf_of=obo,
+                )
+            )
+            return None
+
+        denied_action, denied_resource = denied_pair
+        proposed_id = self._maybe_propose_grant(
+            denied_action,
+            denied_resource,
+            evidence=f"mcp:{tool_name}",
+            reasoning=(
+                f"Auto-proposed by MCP policy proxy for tools/call '{tool_name}' "
+                f"on server '{self.server_name}'"
+            ),
+        )
+        reason = (
+            f"Agent {self.agent_id!r} denied {denied_action!r} on {denied_resource!r} "
+            f"(tool={tool_name!r})"
+        )
+        event = McpProxyEvent(
+            method="tools/call",
+            agent_id=self.agent_id,
+            server_name=self.server_name,
+            mode=self.mode,
+            outcome="shadow_deny" if self.mode == "shadow" else "deny",
+            allowed=False,
+            action=denied_action,
+            resource=denied_resource,
+            tool_name=tool_name,
+            on_behalf_of=obo,
+            proposed_grant_id=proposed_id,
+            reason=reason,
+        )
+        self._emit_event(event)
+        logger.warning("RAC MCP %s: %s", event.outcome, reason)
+
+        if self.mode == "shadow":
+            return None
+
+        err_data: dict[str, Any] = {
+            "agent": self.agent_id,
+            "action": denied_action,
+            "resource": denied_resource,
+        }
+        if proposed_id is not None:
+            err_data["proposed_grant_id"] = proposed_id
+        return _jsonrpc_error(
+            msg.get("id"),
+            code=ACCESS_DENIED_ERROR_CODE,
+            message="Access denied by Agent RAC",
+            data=err_data,
+        )
+
+    def _evaluate_resources_read(
+        self,
+        msg: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Evaluate ``resources/read`` policy. Returns JSON-RPC error dict to block, or None to forward."""
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        uri = str(params.get("uri", "")).strip()
+        meta = self._extract_meta(msg)
+        obo = self._resolve_on_behalf_of(meta)
+
+        try:
+            canonical_resource = self._resource_uri_mapper(uri)
+        except ValueError as exc:
+            return _jsonrpc_error(
+                msg.get("id"),
+                code=ACCESS_DENIED_ERROR_CODE,
+                message="Access denied by Agent RAC",
+                data={
+                    "agent": self.agent_id,
+                    "action": "read",
+                    "resource": uri,
+                    "reason": str(exc),
+                },
+            )
+
+        # 1. Optional Scoped Capability Token verification
+        token_error = self._verify_token_if_needed(
+            meta,
+            action="read",
+            accepted_resources=[canonical_resource],
+            kwargs={"uri": uri},
+            on_behalf_of=obo,
+        )
+        if token_error is not None:
+            event = McpProxyEvent(
+                method="resources/read",
+                agent_id=self.agent_id,
+                server_name=self.server_name,
+                mode=self.mode,
+                outcome="token_invalid" if self.mode == "enforce" else "shadow_deny",
+                allowed=False,
+                action="read",
+                resource=canonical_resource,
+                uri=uri,
+                on_behalf_of=obo,
+                reason=token_error,
+            )
+            self._emit_event(event)
+            if self.mode == "enforce":
+                return _jsonrpc_error(
+                    msg.get("id"),
+                    code=ACCESS_DENIED_ERROR_CODE,
+                    message="Access denied by Agent RAC",
+                    data={
+                        "agent": self.agent_id,
+                        "action": "read",
+                        "resource": canonical_resource,
+                        "reason": token_error,
+                    },
+                )
+            return None
+
+        # 2. Policy graph evaluation
+        if self._can_act("read", canonical_resource, on_behalf_of=obo):
+            self._emit_event(
+                McpProxyEvent(
+                    method="resources/read",
+                    agent_id=self.agent_id,
+                    server_name=self.server_name,
+                    mode=self.mode,
+                    outcome="allow",
+                    allowed=True,
+                    action="read",
+                    resource=canonical_resource,
+                    uri=uri,
+                    on_behalf_of=obo,
+                )
+            )
+            return None
+
+        proposed_id = self._maybe_propose_grant(
+            "read",
+            canonical_resource,
+            evidence=f"mcp:resources/read:{uri}",
+            reasoning=(
+                f"Auto-proposed by MCP policy proxy for resources/read '{uri}' "
+                f"on server '{self.server_name}'"
+            ),
+        )
+        reason = f"Agent {self.agent_id!r} denied 'read' on {canonical_resource!r} (uri={uri!r})"
+        event = McpProxyEvent(
+            method="resources/read",
+            agent_id=self.agent_id,
+            server_name=self.server_name,
+            mode=self.mode,
+            outcome="shadow_deny" if self.mode == "shadow" else "deny",
+            allowed=False,
+            action="read",
+            resource=canonical_resource,
+            uri=uri,
+            on_behalf_of=obo,
+            proposed_grant_id=proposed_id,
+            reason=reason,
+        )
+        self._emit_event(event)
+        logger.warning("RAC MCP %s: %s", event.outcome, reason)
+
+        if self.mode == "shadow":
+            return None
+
+        err_data: dict[str, Any] = {
+            "agent": self.agent_id,
+            "action": "read",
+            "resource": canonical_resource,
+        }
+        if proposed_id is not None:
+            err_data["proposed_grant_id"] = proposed_id
+        return _jsonrpc_error(
+            msg.get("id"),
+            code=ACCESS_DENIED_ERROR_CODE,
+            message="Access denied by Agent RAC",
+            data=err_data,
+        )
+
+    # ── Public JSON-RPC Interception API ───────────────────────────────────
+
+    def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Intercept and enforce policy on a single MCP JSON-RPC 2.0 message synchronously."""
+        method = msg.get("method")
+
+        if method == "tools/list":
+            obo = self._resolve_on_behalf_of(self._extract_meta(msg))
+            upstream = self._transport.send(msg)
+            return self._filter_tools_list_response(upstream, on_behalf_of=obo)
+
+        if method == "tools/call":
+            blocked = self._evaluate_tools_call(msg)
+            if blocked is not None:
+                return blocked
+            return self._transport.send(msg)
+
+        if method == "resources/read":
+            blocked = self._evaluate_resources_read(msg)
+            if blocked is not None:
+                return blocked
+            return self._transport.send(msg)
+
+        # Transparent passthrough for initialize, ping, prompts/list, notifications, etc.
+        return self._transport.send(msg)
+
+    async def handle_message_async(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Intercept and enforce policy on a single MCP JSON-RPC 2.0 message asynchronously."""
+        method = msg.get("method")
+
+        if method == "tools/list":
+            obo = self._resolve_on_behalf_of(self._extract_meta(msg))
+            upstream = await self._transport.send_async(msg)
+            return self._filter_tools_list_response(upstream, on_behalf_of=obo)
+
+        if method == "tools/call":
+            blocked = self._evaluate_tools_call(msg)
+            if blocked is not None:
+                return blocked
+            return await self._transport.send_async(msg)
+
+        if method == "resources/read":
+            blocked = self._evaluate_resources_read(msg)
+            if blocked is not None:
+                return blocked
+            return await self._transport.send_async(msg)
+
+        return await self._transport.send_async(msg)
+
+    def run_stdio(
+        self,
+        *,
+        stdin: TextIO | None = None,
+        stdout: TextIO | None = None,
+    ) -> None:
+        """Run a newline-delimited JSON-RPC 2.0 stdio proxy loop until EOF."""
+        in_stream = stdin if stdin is not None else sys.stdin
+        out_stream = stdout if stdout is not None else sys.stdout
+
+        for raw_line in in_stream:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                msg = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                err = _jsonrpc_error(
+                    None,
+                    code=PARSE_ERROR_CODE,
+                    message=f"Parse error: {exc}",
+                )
+                out_stream.write(json.dumps(err, separators=(",", ":")) + "\n")
+                out_stream.flush()
+                continue
+
+            response = self.handle_message(msg)
+            if response is not None:
+                out_stream.write(json.dumps(response, separators=(",", ":")) + "\n")
+                out_stream.flush()
+
+    def close(self) -> None:
+        self._transport.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        if hasattr(self._transport, "aclose"):
+            await self._transport.aclose()  # type: ignore[attr-defined]
+        else:
+            self.close()
+
+
+__all__ = [
+    "ACCESS_DENIED_ERROR_CODE",
+    "HttpMcpTransport",
+    "InMemoryMcpTransport",
+    "McpPolicyProxy",
+    "McpProxyEvent",
+    "McpTransport",
+    "ProxyMode",
+    "ProxyOutcome",
+    "ResourceUriMapper",
+    "StdioMcpTransport",
+    "ToolResourceMapper",
+    "derive_argument_resources",
+    "map_resource_uri",
+]
