@@ -26,96 +26,31 @@ def _create_sample_agent_dir(base: Path) -> Path:
 
     # 1. Python file: imports, open, Path, subprocess, os.system, httpx, requests, os.getenv, os.environ, FastMCP
     (agent_dir / "agent.py").write_text(
-        "\n".join(
-            [
-                "import os",
-                "import subprocess",
-                "from pathlib import Path",
-                "import httpx",
-                "import requests",
-                "",
-                "STRIPE_KEY = os.getenv('STRIPE_API_KEY')",
-                "DB_PASS = os.environ['DB_PASSWORD']",
-                "",
-                "def run_agent(dynamic_path: str, target_url: str):",
-                "    cfg = open('config/settings.json', 'r').read()",
-                "    dyn = open(dynamic_path, 'w').write('x')",
-                "    Path('notes/out.txt').write_text('hello')",
-                "    Path('notes/tmp.txt').unlink()",
-                "    subprocess.run(['git', 'status'])",
-                "    os.system('uptime')",
-                "    httpx.post('https://api.stripe.com/v1/charges')",
-                "    requests.get(target_url)",
-                "    return cfg, dyn",
-                "",
-                "@mcp.tool",
-                "def search_docs(query: str) -> str:",
-                "    return query",
-                "",
-                "@server.tool(name='create_ticket')",
-                "async def make_ticket(title: str) -> str:",
-                "    return title",
-            ]
-        ),
+        "import os\nimport subprocess\nfrom pathlib import Path\nimport httpx\nimport requests\n\nSTRIPE_KEY = os.getenv('STRIPE_API_KEY')\nDB_PASS = os.environ['DB_PASSWORD']\n\ndef run_agent(dynamic_path: str, target_url: str):\n    cfg = open('config/settings.json', 'r').read()\n    dyn = open(dynamic_path, 'w').write('x')\n    Path('notes/out.txt').write_text('hello')\n    Path('notes/tmp.txt').unlink()\n    subprocess.run(['git', 'status'])\n    os.system('uptime')\n    httpx.post('https://api.stripe.com/v1/charges')\n    requests.get(target_url)\n    return cfg, dyn\n\n@mcp.tool\ndef search_docs(query: str) -> str:\n    return query\n\n@server.tool(name='create_ticket')\nasync def make_ticket(title: str) -> str:\n    return title",
         encoding="utf-8",
     )
 
     # 2. SQLAlchemy + Alembic Python file
     (agent_dir / "models.py").write_text(
-        "\n".join(
-            [
-                "import sqlalchemy as sa",
-                "from alembic import op",
-                "",
-                "invoices_tbl = sa.Table('invoices', sa.MetaData())",
-                "",
-                "class Customer:",
-                "    __tablename__ = 'customers'",
-                "",
-                "def upgrade():",
-                "    op.create_table('audit_events')",
-            ]
-        ),
+        "import sqlalchemy as sa\nfrom alembic import op\n\ninvoices_tbl = sa.Table('invoices', sa.MetaData())\n\nclass Customer:\n    __tablename__ = 'customers'\n\ndef upgrade():\n    op.create_table('audit_events')",
         encoding="utf-8",
     )
 
     # 3. Raw SQL file
     (agent_dir / "queries.sql").write_text(
-        "\n".join(
-            [
-                "SELECT id, total FROM orders WHERE status = 'open';",
-                "INSERT INTO shipments (order_id) VALUES (1);",
-                "DELETE FROM temp_sessions WHERE expired = 1;",
-                "DROP TABLE legacy_cache;",
-            ]
-        ),
+        "SELECT id, total FROM orders WHERE status = 'open';\nINSERT INTO shipments (order_id) VALUES (1);\nDELETE FROM temp_sessions WHERE expired = 1;\nDROP TABLE legacy_cache;",
         encoding="utf-8",
     )
 
     # 4. MCP config file
     (agent_dir / "mcp.json").write_text(
-        "\n".join(
-            [
-                "{",
-                '  "mcpServers": {',
-                '    "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]},',
-                '    "postgres": {"command": "uvx", "args": ["mcp-server-postgres"]}',
-                "  }",
-                "}",
-            ]
-        ),
+        '{\n  "mcpServers": {\n    "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]},\n    "postgres": {"command": "uvx", "args": ["mcp-server-postgres"]}\n  }\n}',
         encoding="utf-8",
     )
 
     # 5. .env file
     (agent_dir / ".env").write_text(
-        "\n".join(
-            [
-                "# Sample secrets",
-                "OPENAI_API_KEY=sk-test-123",
-                "export SLACK_BOT_TOKEN=xoxb-456",
-            ]
-        ),
+        "# Sample secrets\nOPENAI_API_KEY=sk-test-123\nexport SLACK_BOT_TOKEN=xoxb-456",
         encoding="utf-8",
     )
 

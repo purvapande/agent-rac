@@ -10,6 +10,7 @@ panel 403s on both routes.
 from __future__ import annotations
 
 import pytest
+
 from agent_rac import PermissionGraph
 from agent_rac.seeder import backfill_user_management_actions
 

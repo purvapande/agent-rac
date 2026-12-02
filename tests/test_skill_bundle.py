@@ -126,22 +126,7 @@ def test_end_to_end_discovery_workflow(tmp_path: Path) -> None:
 
     # Step 1: Sample agent project spanning Python, SQL, MCP, and .env surfaces
     (project_dir / "worker.py").write_text(
-        "\n".join(
-            [
-                "import os",
-                "import httpx",
-                "",
-                'API_KEY = os.getenv("STRIPE_API_KEY")',
-                'SQL = "SELECT id, total FROM orders WHERE status = \'open\'"',
-                "",
-                "def read_prompt():",
-                '    with open("prompts/system.txt", "r") as f:',
-                "        return f.read()",
-                "",
-                "def notify_billing(payload):",
-                '    return httpx.post("https://api.stripe.com/v1/charges", json=payload)',
-            ]
-        )
+        "import os\nimport httpx\n\nAPI_KEY = os.getenv(\"STRIPE_API_KEY\")\nSQL = \"SELECT id, total FROM orders WHERE status = 'open'\"\n\ndef read_prompt():\n    with open(\"prompts/system.txt\", \"r\") as f:\n        return f.read()\n\ndef notify_billing(payload):\n    return httpx.post(\"https://api.stripe.com/v1/charges\", json=payload)"
         + "\n",
         encoding="utf-8",
     )

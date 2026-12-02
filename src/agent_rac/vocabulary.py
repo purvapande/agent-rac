@@ -433,14 +433,14 @@ def classify_resource(resource: str) -> CategorySpec:
 
 
 __all__ = [
-    "ActionTier",
     "BUILTIN_CATEGORIES",
-    "CategorySpec",
     "DEFAULT_ACTION_ALIASES",
     "DEFAULT_IRI_BASE",
+    "VOCABULARY",
+    "ActionTier",
+    "CategorySpec",
     "ResourceCategory",
     "SensitivityLevel",
-    "VOCABULARY",
     "VocabularyRegistry",
     "action_satisfies",
     "classify_resource",

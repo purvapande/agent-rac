@@ -102,7 +102,7 @@ async def seed_all_users(
     """
     if user_model is None:
         return 0
-    from sqlalchemy import select  # noqa: PLC0415
+    from sqlalchemy import select
 
     rows = (await session.execute(select(user_model.id, user_model.organisation_id))).all()
     added = sum(

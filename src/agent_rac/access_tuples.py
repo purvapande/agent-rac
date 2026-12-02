@@ -34,7 +34,7 @@ def _quad(subject: str, predicate: str, obj: str) -> pyoxigraph.Quad:
 def _store(store: Any | None) -> Any:
     if store is not None:
         return store
-    from .graph import PermissionGraph  # noqa: PLC0415
+    from .graph import PermissionGraph
 
     return PermissionGraph().store
 
@@ -174,7 +174,7 @@ async def _is_organisation(
         organisation_id = uuid.UUID(access_id)
     except (ValueError, AttributeError, TypeError):
         return False
-    from sqlalchemy import select  # noqa: PLC0415
+    from sqlalchemy import select
 
     row = await session.execute(
         select(organisation_model.id).where(organisation_model.id == organisation_id)

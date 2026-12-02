@@ -12,6 +12,7 @@ from __future__ import annotations
 import uuid
 
 import pyoxigraph
+
 from agent_rac import team_registry as tr
 from agent_rac.access_check import has_access
 from agent_rac.invariants import GRAPH_IRI

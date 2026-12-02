@@ -47,7 +47,7 @@ def _relation_values(required: Relation) -> str:
 def _store(store: Any | None) -> Any:
     if store is not None:
         return store
-    from .graph import PermissionGraph  # noqa: PLC0415
+    from .graph import PermissionGraph
 
     return PermissionGraph().store
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+
 from agent_rac import access_tuples, iri
 from agent_rac.graph import PermissionGraph
 from agent_rac.relations import Relation
@@ -20,6 +21,7 @@ def store(tmp_path):
 
 def _member_of(store, user_id, org_id) -> None:
     import pyoxigraph
+
     from agent_rac.invariants import GRAPH_IRI
 
     store.add(

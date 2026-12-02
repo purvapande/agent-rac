@@ -93,17 +93,15 @@ class BoundaryScanner:
                     )
                 continue
 
-            if _SQL_RE.match(added):
-                if not graph.can(agent_id, "select", "db.*"):
-                    violations.append(
-                        f"{agent_id} does not have select permission on database access",
-                    )
+            if _SQL_RE.match(added) and not graph.can(agent_id, "select", "db.*"):
+                violations.append(
+                    f"{agent_id} does not have select permission on database access",
+                )
 
-            if _HTTP_RE.match(added):
-                if not graph.can(agent_id, "call", "http.*"):
-                    violations.append(
-                        f"{agent_id} does not have call permission for HTTP clients",
-                    )
+            if _HTTP_RE.match(added) and not graph.can(agent_id, "call", "http.*"):
+                violations.append(
+                    f"{agent_id} does not have call permission for HTTP clients",
+                )
 
             if _OPEN_DYN_RE.search(added):
                 dynamic_flags.append(
@@ -1265,11 +1263,11 @@ def render_risk_report_markdown(report: DiscoveryReport) -> str:
         f"- **Scope:** `{report.scope}`",
         f"- **Total Findings:** {len(report.findings)}",
         f"- **Staged Proposed Grants:** {len(report.staged_grants)}",
-        f"- **Risk Breakdown:** "
+        (f"- **Risk Breakdown:** "
         f"CRITICAL={counts[RiskLevel.CRITICAL]}, "
         f"HIGH={counts[RiskLevel.HIGH]}, "
         f"MEDIUM={counts[RiskLevel.MEDIUM]}, "
-        f"LOW={counts[RiskLevel.LOW]}",
+        f"LOW={counts[RiskLevel.LOW]}"),
         f"- **Lethal Trifecta Detected:** {'YES' if report.lethal_trifecta_detected else 'NO'}",
         "",
     ]
@@ -1277,9 +1275,9 @@ def render_risk_report_markdown(report: DiscoveryReport) -> str:
     if report.lethal_trifecta_detected:
         lines.extend(
             [
-                "> **WARNING — LETHAL TRIFECTA DETECTED:** This agent accesses sensitive/secret "
+                ("> **WARNING — LETHAL TRIFECTA DETECTED:** This agent accesses sensitive/secret "
                 "resources AND performs external API/queue egress. All participating findings have "
-                "been elevated to **CRITICAL** risk and require strict human review.",
+                "been elevated to **CRITICAL** risk and require strict human review."),
                 "",
             ]
         )

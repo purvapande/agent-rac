@@ -200,6 +200,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     try:
         import uvicorn  # type: ignore[import-not-found]
+
         from .api.app import create_app
     except ImportError as exc:
         print(f"Error: server dependencies not installed: {exc}", file=sys.stderr)

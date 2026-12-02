@@ -71,6 +71,7 @@ async def test_grant_then_check_round_trips(tmp_path) -> None:
 async def test_set_parent_writes_the_inheritance_edge(tmp_path) -> None:
     """``perm:parent`` is written by the same gate, not by a bespoke helper."""
     import pyoxigraph
+
     from agent_rac import access_tuples, iri
     from agent_rac.graph import PermissionGraph
     from agent_rac.invariants import GRAPH_IRI

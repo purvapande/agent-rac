@@ -4,6 +4,7 @@ import uuid
 
 import pyoxigraph
 import pytest
+
 from agent_rac import team_registry as tr
 from agent_rac.access_check import has_access
 from agent_rac.iri import corpus_iri, team_iri

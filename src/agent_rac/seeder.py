@@ -239,10 +239,11 @@ def seed_missing_triples(
     user_admin = f"{_BASE}/user/admin"
     has_role_iri = f"{_BASE}/permission/has_role"
     role_superadmin = f"{_BASE}/role/superadmin"
-    if not _exists(store, user_admin, has_role_iri, role_superadmin):
-        if _add(store, user_admin, has_role_iri, role_superadmin):
-            added += 1
-            logger.info("Seeded missing has_role(superadmin) for default API-key admin user.")
+    if not _exists(store, user_admin, has_role_iri, role_superadmin) and _add(
+        store, user_admin, has_role_iri, role_superadmin
+    ):
+        added += 1
+        logger.info("Seeded missing has_role(superadmin) for default API-key admin user.")
 
     # 1. Feature definitions
     for name, label in (feature_registry or {}).items():
@@ -320,9 +321,9 @@ def backfill_user_management_actions(store: pyoxigraph.Store) -> int:
 
 async def seed_user_types_from_defaults(
     store: pyoxigraph.Store,
-    session,  # noqa: ANN001
+    session,
     *,
-    pg=None,  # noqa: ANN001
+    pg=None,
     default_user_types: dict[str, object] | None = None,
     feature_registry: dict[str, str] | None = None,
     feature_allowed_actions: dict[str, set[str] | tuple[str, ...] | list[str]] | None = None,
@@ -344,7 +345,7 @@ async def seed_user_types_from_defaults(
     if not default_user_types:
         return 0
 
-    from .graph import PermissionGraph  # noqa: PLC0415
+    from .graph import PermissionGraph
 
     if feature_registry is not None:
         for name, default in default_user_types.items():

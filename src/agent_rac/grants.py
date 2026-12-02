@@ -119,9 +119,7 @@ class GrantNode(BaseModel):
         start = _ensure_utc(self.effective_from or self.approved_at)
         if t < start:
             return False
-        if self.effective_until is not None and t >= _ensure_utc(self.effective_until):
-            return False
-        return True
+        return not (self.effective_until is not None and t >= _ensure_utc(self.effective_until))
 
 
 def _utcnow() -> datetime:
@@ -197,17 +195,15 @@ def _resource_matches(granted: str, requested: str) -> bool:
     r = requested.strip()
     if g == r or g == "*":
         return True
-    if g == "db.*" and (r.startswith("table/") or r.startswith("db/")):
+    if g == "db.*" and (r.startswith(("table/", "db/"))):
         return True
-    if g == "http.*" and (r.startswith("api/") or r.startswith("http/")):
+    if g == "http.*" and (r.startswith(("api/", "http/"))):
         return True
     if g.endswith("/*"):
         prefix = g[:-1]  # keep trailing slash
         if r.startswith(prefix):
             return True
-    if g.endswith("/") and r.startswith(g):
-        return True
-    return False
+    return bool(g.endswith("/") and r.startswith(g))
 
 
 class GrantStore:
@@ -897,15 +893,10 @@ class GrantStore:
         if self._subject_has_grant_at(user_subj, req_action, resource, t):
             return True
         # Fall back to role/direct triples in PermissionGraph (e.g. role:superadmin)
-        if self._graph.can(user_subj, req_action.value, resource):
-            return True
-        return False
+        return bool(self._graph.can(user_subj, req_action.value, resource))
 
 
 __all__ = [
-    "GrantNode",
-    "GrantStatus",
-    "GrantStore",
     "P_ACTION",
     "P_APPROVED_AT",
     "P_APPROVED_BY",
@@ -927,5 +918,8 @@ __all__ = [
     "P_SUBJECT",
     "P_SUPERSEDED_BY",
     "P_SUPERSEDES",
+    "GrantNode",
+    "GrantStatus",
+    "GrantStore",
     "RiskLevel",
 ]

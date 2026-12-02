@@ -17,6 +17,7 @@ from typing import Any
 
 import pyoxigraph
 import pytest
+
 from agent_rac import membership_sync
 from agent_rac import team_registry as tr
 

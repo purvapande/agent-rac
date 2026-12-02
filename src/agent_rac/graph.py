@@ -126,9 +126,9 @@ def _resource_type(key: str) -> str:
         return "database"
     if key.startswith("script/"):
         return "script"
-    if key.startswith("tool/") or key.startswith("mcp/"):
+    if key.startswith(("tool/", "mcp/")):
         return "tool"
-    if key.startswith("feature/") or key.startswith("res:feature/"):
+    if key.startswith(("feature/", "res:feature/")):
         return "feature"
     if key.startswith("group/"):
         return "group"

@@ -77,7 +77,7 @@ class SparqlStore(Protocol):
         self,
         subject: Any = None,
         predicate: Any = None,
-        object: Any = None,  # noqa: A002 — pyoxigraph's positional name
+        object: Any = None,
         graph_name: Any = None,
     ) -> Iterator[pyoxigraph.Quad]: ...
 
@@ -296,7 +296,7 @@ class HttpSparqlStore:
         self,
         subject: Any = None,
         predicate: Any = None,
-        object: Any = None,  # noqa: A002 — pyoxigraph's positional name
+        object: Any = None,
         graph_name: Any = None,
     ) -> Iterator[pyoxigraph.Quad]:
         """Bound positions are inlined as terms, unbound ones become variables.

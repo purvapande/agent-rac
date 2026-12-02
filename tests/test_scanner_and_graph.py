@@ -55,16 +55,7 @@ def test_boundary_scanner_detects_violations_and_dynamic_access(
 ) -> None:
     pg = PermissionGraph()
     scanner = BoundaryScanner(graph=pg)
-    diff = "\n".join(
-        [
-            "--- a/src/example.py",
-            "+++ b/src/example.py",
-            "@@ -1,0 +1,4 @@",
-            "+import unauthorized_pkg",
-            "+def f(path):",
-            "+    return open(path).read()",
-        ]
-    )
+    diff = "--- a/src/example.py\n+++ b/src/example.py\n@@ -1,0 +1,4 @@\n+import unauthorized_pkg\n+def f(path):\n+    return open(path).read()"
     result = scanner.scan(patch=diff, agent_id="agent1")
     assert result.permitted is False
     assert any("unauthorized_pkg" in v for v in result.violations)
