@@ -59,11 +59,14 @@ pip install agent-rac
 # With FastAPI Admin API (`rac serve`)
 pip install "agent-rac[api]"
 
-# With all optional extras (API, OpenTelemetry, OIDC ES256 cryptography, SQLAlchemy)
+# With Polyglot Tree-sitter AST scanning (TypeScript/JS, Go, Java, Bash, C#, Rust, HCL/Terraform, SQL)
+pip install "agent-rac[polyglot]"
+
+# With all optional extras (API, Polyglot Tree-sitter, OpenTelemetry, OIDC ES256 cryptography, SQLAlchemy)
 pip install "agent-rac[all]"
 
 # Or directly from GitHub main
-pip install "agent-rac[api] @ git+https://github.com/purvapande/agent-rac.git"
+pip install "agent-rac[all] @ git+https://github.com/purvapande/agent-rac.git"
 ```
 
 Using [`uv`](https://docs.astral.sh/uv/):

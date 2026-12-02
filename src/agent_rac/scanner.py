@@ -15,6 +15,12 @@ from pydantic import BaseModel, Field
 from .grants import GrantNode, GrantStatus, RiskLevel
 from .graph import PermissionGraph
 from .models import BoundaryScanResult
+from .polyglot_scanner import (
+    EXTENSION_TO_LANGUAGE,
+    SUPPORTED_POLYGLOT_LANGUAGES,
+    is_polyglot_available,
+    scan_polyglot_file,
+)
 from .vocabulary import (
     VOCABULARY,
     ActionTier,
@@ -1144,22 +1150,36 @@ class MultiSurfaceScanner:
         raw_findings: list[DiscoveredResource] = []
         dynamic_flags: list[str] = []
 
+        def _emit_finding(**kwargs: Any) -> None:
+            raw_findings.append(self._make_finding(**kwargs))
+
+        def _scan_sql_cb(sql_text: str, rel_path: str, lineno: int) -> None:
+            self._scan_sql_text(sql_text, rel_path, lineno, raw_findings)
+
         for file_path in self._iter_files(root):
             name = file_path.name
             suffix = file_path.suffix.lower()
             if suffix == ".py":
                 self._scan_python_file(file_path, scope_base, raw_findings, dynamic_flags)
-            elif suffix == ".sql":
-                rel_path = _clean_rel_path(file_path, scope_base)
-                try:
-                    sql_text = file_path.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    continue
-                self._scan_sql_text(sql_text, rel_path, 1, raw_findings)
             elif name == "mcp.json" or name == ".mcp.json" or (suffix == ".json" and "mcp" in name.lower()):
                 self._scan_mcp_json(file_path, scope_base, raw_findings)
             elif name == ".env" or name.startswith(".env."):
                 self._scan_env_file(file_path, scope_base, raw_findings)
+            elif suffix in EXTENSION_TO_LANGUAGE:
+                rel_path = _clean_rel_path(file_path, scope_base)
+                handled = scan_polyglot_file(
+                    file_path,
+                    rel_path,
+                    emit=_emit_finding,
+                    dynamic_flags=dynamic_flags,
+                    scan_sql_fn=_scan_sql_cb,
+                )
+                if not handled and suffix == ".sql":
+                    try:
+                        sql_text = file_path.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    self._scan_sql_text(sql_text, rel_path, 1, raw_findings)
 
         deduped = self._deduplicate_findings(raw_findings)
         findings, lethal_trifecta = self._apply_lethal_trifecta(deduped)
@@ -1322,10 +1342,12 @@ def scan_directory(
 
 
 __all__ = [
+    "SUPPORTED_POLYGLOT_LANGUAGES",
     "BoundaryScanner",
     "DiscoveredResource",
     "DiscoveryReport",
     "MultiSurfaceScanner",
+    "is_polyglot_available",
     "render_risk_report_markdown",
     "scan_directory",
     "scan_source_for_resources",
