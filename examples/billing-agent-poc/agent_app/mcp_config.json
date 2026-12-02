@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "postgres-billing": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres", "${DATABASE_URL}"]
+    },
+    "stripe": {
+      "command": "npx",
+      "args": ["-y", "@stripe/mcp", "--tools=all"]
+    }
+  }
+}

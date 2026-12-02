@@ -16,3 +16,4 @@ htmlcov/
 node_modules/
 .next/
 out/
+.demo-output/
