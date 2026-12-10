@@ -86,7 +86,7 @@ def test_c1_compiler_ignores_require_human_approval_grants(
     )
 
     ddl = compile_postgres_grants(pg, "agent:pay")
-    assert "ON TABLE" not in ddl.split("-- Defense-in-depth")[0]
+    assert "GRANT SELECT" not in ddl and "GRANT INSERT" not in ddl  # layout changed in E7: revoke loops mention ON TABLE
     assert '"payments"' not in ddl
 
     egress = compile_egress_allowlist(pg, "agent:pay")
@@ -229,7 +229,8 @@ def test_c6_c7_c11_postgres_cross_schema_revoke_catalog_block_role_hash_and_comm
 
     # C11: newline in agent_id cannot break out of SQL comment
     ddl_nl = compile_postgres_grants(pg, "agent:bot\nDROP TABLE users;--")
-    first_line = ddl_nl.splitlines()[0]
+    assert ddl_nl.splitlines()[0] == "\\set ON_ERROR_STOP on"  # E2: first line
+    first_line = ddl_nl.splitlines()[1]
     assert first_line.startswith("-- Compiled by Agent RAC for ")
     assert "\nDROP TABLE" not in ddl_nl
 

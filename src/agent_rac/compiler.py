@@ -15,13 +15,15 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .grants import ExecutionMode, GrantNode, _ensure_utc, _normalize_subject
-from .vocabulary import VOCABULARY, ActionTier, normalize_action
+from .hierarchy import resource_sensitivity
+from .vocabulary import VOCABULARY, ActionTier, SensitivityLevel, normalize_action
 
 _SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_$]*$")
 _SAFE_MOUNT_REL_RE = re.compile(r"^[a-zA-Z0-9_./-]+$")
@@ -29,6 +31,9 @@ _VALID_HOSTNAME_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
 _BLOCKED_PG_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
+# A mount path segment: letters, digits, underscore, dot, hyphen; never all dots.
+_MOUNT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_ROLE_DIGEST_HEX_CHARS = 16
 
 
 def _sanitize_sql_comment(text: str) -> str:
@@ -51,18 +56,40 @@ def _quote_pg_ident(ident: str) -> str:
 
 
 def _is_blocked_pg_schema(schema_name: str) -> bool:
-    low = schema_name.strip().lower()
+    low = schema_name.strip().strip("\"'`[]").strip().lower()
     return low in _BLOCKED_PG_SCHEMAS or low.startswith("pg_")
+
+
+def _parse_pg_table_name(table_name: str) -> tuple[str | None, str] | None:
+    """Strictly parse ``table`` or ``schema.table``; return None (deny) for anything else (E2).
+
+    Rejects more than two dot-separated parts (``db.pg_catalog.pg_authid``), empty parts,
+    quoted parts, non-identifier characters, and ANY part that names a system schema
+    (pg_*, information_schema, pg_toast), compared case-insensitively.
+    """
+    if not table_name or table_name != table_name.strip():
+        return None
+    parts = table_name.split(".")
+    if len(parts) > 2:
+        return None
+    for part in parts:
+        if not part or any(_is_blocked_pg_schema(variant) for variant in (part, part.strip("\"'`[]"))):
+            return None
+        if not _SAFE_SQL_IDENT_RE.match(part):
+            return None
+    if len(parts) == 1:
+        return None, parts[0]
+    return parts[0], parts[1]
 
 
 def _default_pg_role(agent_id: str) -> str:
     """Derive a collision-free PostgreSQL role name <= 63 bytes (C7)."""
     norm = _normalize_subject(agent_id)
-    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:_ROLE_DIGEST_HEX_CHARS]
     slug = norm.removeprefix("agent:").strip().lower()
     clean = re.sub(r"[^a-z0-9_]", "_", slug).strip("_") or "agent"
-    # Keep total length <= 63 bytes: "rac_" (4) + clean (<=50) + "_" (1) + digest (8) = 63
-    return f"rac_{clean[:50]}_{digest}"
+    # E10: 64-bit digest. Keep total <= 63 bytes: "rac_" (4) + clean (<=42) + "_" (1) + digest (16) = 63
+    return f"rac_{clean[:42]}_{digest}"
 
 
 def _is_valid_egress_host(host: str) -> bool:
@@ -171,12 +198,12 @@ def compile_postgres_grants(
         table_name = res.split("/", 1)[1] if "/" in res else res
         if not table_name or "auditlog" in re.sub(r"[^a-z0-9]", "", table_name.lower()):
             continue
-        # C6: Block PostgreSQL system catalogs (pg_catalog.*, information_schema.*, etc.)
-        if "." in table_name:
-            tbl_schema = table_name.split(".", 1)[0]
-            if _is_blocked_pg_schema(tbl_schema):
-                continue
-            schemas_used.add(tbl_schema)
+        # C6/E2: strict parse; system schemas in ANY part and 3+ part names are denied
+        parsed = _parse_pg_table_name(table_name)
+        if parsed is None:
+            continue
+        if parsed[0] is not None:
+            schemas_used.add(parsed[0])
         tier = normalize_action(g.action)
         privs = table_privs.setdefault(table_name, set())
         if tier.rank >= ActionTier.READ.rank:
@@ -188,17 +215,39 @@ def compile_postgres_grants(
 
     safe_agent_comment = _sanitize_sql_comment(agent_id)
     lines = [
+        "\\set ON_ERROR_STOP on",
         f"-- Compiled by Agent RAC for {safe_agent_comment} (default-deny PostgreSQL role)",
         f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN",
         f"  CREATE ROLE {q_role} NOLOGIN;",
         "END IF; END $$;",
-        # C6: Revoke privileges across ALL non-system schemas, not only --schema
+        # C6/E7: Revoke across ALL non-system schemas. NOT LIKE 'pg_%' is wrong because
+        # '_' is a wildcard (it would skip e.g. 'pgdata'), so compare the literal prefix.
         "DO $$ DECLARE s record; BEGIN",
         (
             "  FOR s IN SELECT nspname FROM pg_namespace "
-            "WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema' LOOP"
+            "WHERE left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema' LOOP"
         ),
         f"    EXECUTE format('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I FROM {q_role}', s.nspname);",
+        f"    EXECUTE format('REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA %I FROM {q_role}', s.nspname);",
+        f"    EXECUTE format('REVOKE ALL PRIVILEGES ON ALL ROUTINES IN SCHEMA %I FROM {q_role}', s.nspname);",
+        f"    EXECUTE format('REVOKE ALL PRIVILEGES ON SCHEMA %I FROM {q_role}', s.nspname);",
+        "  END LOOP;",
+        "END $$;",
+        # E7: column-level grants are not removed by table-level REVOKE
+        "DO $$ DECLARE c record; BEGIN",
+        (
+            "  FOR c IN SELECT n.nspname AS nsp, t.relname AS rel, a.attname AS col "
+            "FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL "
+            "AND left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema' "
+            "AND EXISTS (SELECT 1 FROM aclexplode(a.attacl) x JOIN pg_roles r ON r.oid = x.grantee "
+            f"WHERE r.rolname = '{role}') LOOP"
+        ),
+        (
+            f"    EXECUTE format('REVOKE ALL PRIVILEGES (%I) ON TABLE %I.%I FROM {q_role}', "
+            "c.col, c.nsp, c.rel);"
+        ),
         "  END LOOP;",
         "END $$;",
     ]
@@ -269,6 +318,51 @@ def _has_symlink_in_path(root: Path, rel: str) -> bool:
     return False
 
 
+def _parse_code_resource(resource: str) -> str | None:
+    """Return the workspace-relative path for a strict ``code/<path>`` resource, else None (E6).
+
+    Allowlist: exact lowercase ``code/`` category, then one or more non-empty segments of
+    ``[A-Za-z0-9_.-]``, none consisting only of dots. A single trailing ``/*`` is accepted.
+    Everything else (empty/'.'/'..' segments, backslashes, absolute paths, control chars,
+    trailing slash, percent-encoding, other categories or no category) is denied.
+    """
+    if not isinstance(resource, str) or not resource.startswith("code/"):
+        return None
+    rel = resource[len("code/"):]
+    rel = rel.removesuffix("/*")
+    if not rel:
+        return None
+    segments = rel.split("/")
+    for seg in segments:
+        if not seg or set(seg) == {"."} or not _MOUNT_SEGMENT_RE.match(seg):
+            return None
+    return rel
+
+
+def _refuse_if_sensitive(root: Path, rel: str) -> None:
+    """Raise ValueError if mounting *rel* would expose a sensitive file or directory (E5)."""
+    restricted = SensitivityLevel.RESTRICTED.rank
+    hint = (
+        "Mount sensitive material separately: use file-level mounts for the safe files, "
+        "or an overlay/tmpfs that hides the sensitive paths."
+    )
+    if resource_sensitivity(f"code/{rel}").rank >= restricted:
+        msg = f"Refusing to mount sensitive path 'code/{rel}'. {hint}"
+        raise ValueError(msg)
+    base = root / rel
+    if not base.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        here = Path(dirpath).relative_to(root).as_posix()
+        for name in (*dirnames, *filenames):
+            if resource_sensitivity(f"code/{here}/{name}").rank >= restricted:
+                msg = (
+                    f"Refusing to mount directory 'code/{rel}': it contains sensitive path "
+                    f"'code/{here}/{name}'. {hint}"
+                )
+                raise ValueError(msg)
+
+
 def compile_docker_mounts(
     graph: Any,
     agent_id: str,
@@ -291,16 +385,8 @@ def compile_docker_mounts(
     path_modes: dict[str, bool] = {}  # rel_path -> is_rw
 
     for g in grants:
-        cat = VOCABULARY.classify_resource(g.resource).name
-        if cat != "code":
-            continue
-        res = g.resource.strip()
-        rel = res.split("/", 1)[1] if "/" in res else res
-        rel = rel.removesuffix("/*").lstrip("/")
-        if not rel or ".." in rel.split("/"):
-            continue
-        # C5: Strict safe-character allowlist (no commas, spaces, quotes, shell metachars)
-        if not _SAFE_MOUNT_REL_RE.match(rel) or "," in rel:
+        rel = _parse_code_resource(g.resource)
+        if rel is None:
             continue
         tier = normalize_action(g.action)
         is_rw = tier.rank >= ActionTier.WRITE.rank
@@ -314,6 +400,7 @@ def compile_docker_mounts(
         src = (root / rel).resolve()
         if not src.is_relative_to(root):
             continue
+        _refuse_if_sensitive(root, rel)
         dst = f"{c_root}/{rel}"
         mode = "" if path_modes[rel] else ",readonly"
         mounts.append(f"--mount type=bind,source={src},target={dst}{mode}")

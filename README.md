@@ -287,6 +287,8 @@ rac compile --agent billing-bot --target egress --store ./perm-store --require-s
 rac compile --agent billing-bot --target docker-mounts --workspace-root . --store ./perm-store
 ```
 
+**Docker mount limitations.** A bind mount exposes everything inside the mounted directory, so `docker-mounts` refuses (exit code 2) to mount any directory that contains a sensitive file (for example `.env` or `.ssh/id_rsa`) and any sensitive file itself. Mount the safe files individually (`code/src/main.py`) or hide the sensitive paths with an overlay/tmpfs. Only resources of the form `code/<path>` (lowercase, no `.`/`..`/empty segments, no trailing slash) are compiled; everything else is ignored. PostgreSQL table grants accept only `table` or `schema.table`; names with three or more parts or any system schema (`pg_*`, `information_schema`) are never compiled, and the generated DDL starts with `\set ON_ERROR_STOP on` so run it with `psql`.
+
 ### 5. Installing the `rac-scope-discovery` Agent Skill
 
 Ship the bundled [`skills/rac-scope-discovery`](skills/rac-scope-discovery/SKILL.md) skill to your coding agent so it can automatically scan repos, flag lethal-trifecta risks, stage `proposed` grants, and wire `@rac.guard` / `rac mcp-proxy`:
