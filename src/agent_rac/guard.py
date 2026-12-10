@@ -25,10 +25,16 @@ import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
-from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
+from .netsafety import (
+    UnsafeHostError,
+    check_host,
+    file_uri_to_path,
+    is_unc_or_device_path,
+    parse_http_url,
+)
 from .vocabulary import normalize_action
 
 logger = logging.getLogger(__name__)
@@ -151,12 +157,13 @@ def extract_file_resource(
         if "\x00" in path_str:
             msg = f"NUL byte not allowed in path for {arg_name!r}"
             raise ValueError(msg)
-        # D6: Handle file:// URIs directly in extract_file_resource
+        # D6 / F4: Handle file:// URIs directly; remote hosts and UNC forms fail closed
         if path_str.lower().startswith("file:"):
-            from urllib.parse import unquote
-
-            parsed_file = urlparse(path_str)
-            path_str = unquote(parsed_file.path or "")
+            path_str = file_uri_to_path(path_str)
+        # F4: UNC (\\server\share, //server/share) and device paths (\\?\, \\.\) fail closed
+        if is_unc_or_device_path(path_str):
+            msg = f"UNC / device path not allowed for {arg_name!r} (fail-closed): {raw!r}"
+            raise ValueError(msg)
         # D6: Expand ~ home directory prefixes before normalization
         if path_str.startswith("~"):
             path_str = os.path.expanduser(path_str)
@@ -179,24 +186,18 @@ def extract_file_resource(
     return _extractor
 
 
-def _validate_extracted_host(host: str, raw: str) -> str:
-    """Reject non-ASCII homoglyphs and obfuscated decimal/hex/octal IP hosts (D5)."""
-    h = host.strip().lower().rstrip(".")
-    if not h or not h.isascii():
-        msg = f"Non-ASCII or empty host in URL (fail-closed): {raw!r}"
-        raise ValueError(msg)
-    # Reject single-integer decimal/hex IP encodings (e.g. 2130706433, 0x7f000001)
-    if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", h):
-        msg = f"Numeric/hex IP host encoding not allowed: {raw!r}"
-        raise ValueError(msg)
-    # Reject octal/hex dotted IP labels (e.g. 0177.0.0.1, 0x7f.0.0.1)
-    labels = h.split(".")
-    if all(re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", lbl) for lbl in labels) and any(
-        lbl.startswith(("0x", "0")) and len(lbl) > 1 for lbl in labels
-    ):
-        msg = f"Obfuscated octal/hex IP host not allowed: {raw!r}"
-        raise ValueError(msg)
-    return h
+def _validate_extracted_host(host: str, raw: str, *, allow_internal: bool = False) -> str:
+    """Canonicalise *host* or raise ``ValueError`` (D5, E9/F2).
+
+    Rejects non-ASCII homoglyphs, every alternative IPv4/IPv6 encoding (inet_aton short
+    forms, octal, hex, integer, mapped/translated IPv6), wildcard DNS services and, unless
+    *allow_internal* is set, non-global IPs and internal-only DNS suffixes.
+    """
+    try:
+        return check_host(host, allow_internal=allow_internal)
+    except UnsafeHostError as exc:
+        msg = f"Unsafe or obfuscated host in URL (fail-closed): {raw!r}: {exc}"
+        raise ValueError(msg) from None
 
 
 def extract_http_resource(
@@ -204,8 +205,16 @@ def extract_http_resource(
     action: str = "execute",
     *,
     arg_index: int = 0,
+    allow_internal_hosts: bool = False,
 ) -> ResourceExtractor:
-    """Return a deterministic extractor mapping an HTTP URL to ``(action, 'api/<host>')``."""
+    """Return a deterministic extractor mapping an HTTP URL to ``(action, 'api/<host>')``.
+
+    URLs are parsed strictly (E13): backslashes, userinfo, whitespace or control
+    characters, percent-encoded hosts, non-http(s) schemes and invalid ports fail closed.
+    Hosts that are private, loopback, link-local or otherwise non-global, internal DNS
+    suffixes (``.local``, ``.svc``, ...) and wildcard DNS services (``nip.io``, ...) fail
+    closed unless ``allow_internal_hosts=True`` (wildcard DNS services are always denied).
+    """
     norm_action = _norm_action(action)
 
     def _extractor(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[str, str]:
@@ -213,17 +222,13 @@ def extract_http_resource(
         if not isinstance(raw, str) or not raw.strip():
             msg = f"Expected non-empty URL string for {arg_name!r}"
             raise ValueError(msg)
-        cleaned = raw.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
-        if cleaned.startswith("//"):
-            cleaned = f"https:{cleaned}"
-        parsed = urlparse(cleaned)
-        host = parsed.hostname
-        if not host and "://" not in cleaned:
-            host = urlparse(f"https://{cleaned}").hostname
-        if not host:
-            msg = f"Could not extract host from URL: {raw!r}"
-            raise ValueError(msg)
-        safe_host = _validate_extracted_host(host, raw)
+        try:
+            _scheme, safe_host, _port = parse_http_url(
+                raw, allow_scheme_less=True, allow_internal=allow_internal_hosts
+            )
+        except ValueError as exc:
+            msg = f"Could not safely extract host from URL (fail-closed): {raw!r}: {exc}"
+            raise ValueError(msg) from None
         return norm_action, f"api/{safe_host}"
 
     return _extractor

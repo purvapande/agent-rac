@@ -27,13 +27,13 @@ import inspect
 import json
 import logging
 import posixpath
+import re
 import subprocess
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, Self, TextIO, runtime_checkable
-from urllib.parse import unquote, urlparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -43,6 +43,13 @@ from .guard import (
     extract_http_resource,
     looks_like_sql,
     parse_sql_resources,
+)
+from .netsafety import (
+    NETWORK_SCHEMES,
+    file_uri_to_path,
+    is_unc_or_device_path,
+    looks_like_network_uri,
+    parse_http_url,
 )
 from .tokens import CapabilityTokenError, TokenReplayCache, verify_capability_token
 from .vocabulary import normalize_action
@@ -408,21 +415,27 @@ _HTTP_METHOD_TO_ACTION: dict[str, str] = {
 def map_resource_uri(uri: str) -> str:
     """Map an MCP ``resources/read`` URI to a canonical Agent RAC resource key.
 
-    - ``file:///...`` -> ``code/<normalized_path>``
-    - ``http(s)://host/...`` -> ``api/<host>``
+    - ``file:///...`` (empty or ``localhost`` authority) -> ``code/<normalized_path>``
+    - ``http(s)://host/...`` -> ``api/<host>`` (strict parse, public hosts only)
     - anything else -> ``doc/<uri>``
+
+    Fails closed (``ValueError``) for ``file:`` URIs with a remote host, UNC / device
+    paths, other network schemes (ftp, ws, ...), and unsafe or ambiguous http(s) URLs
+    (backslashes, userinfo, obfuscated or internal hosts) (E13, F2, F4).
     """
     cleaned = (uri or "").strip()
     if not cleaned:
         msg = "Resource URI must not be empty"
         raise ValueError(msg)
 
-    parsed = urlparse(cleaned)
-    scheme = parsed.scheme.lower()
+    if is_unc_or_device_path(cleaned):
+        msg = f"UNC / network-path resource URI not allowed (fail-closed): {uri!r}"
+        raise ValueError(msg)
+
+    scheme_match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", cleaned)
+    scheme = scheme_match.group(1).lower() if scheme_match else ""
     if scheme == "file":
-        raw_path = unquote(parsed.path or "")
-        if parsed.netloc and parsed.netloc != "localhost":
-            raw_path = f"{parsed.netloc}/{raw_path.lstrip('/')}"
+        raw_path = file_uri_to_path(cleaned)
         normalized = posixpath.normpath(raw_path.replace("\\", "/")).lstrip("/")
         if not normalized or normalized == ".":
             msg = f"Invalid file URI: {uri!r}"
@@ -430,11 +443,12 @@ def map_resource_uri(uri: str) -> str:
         return f"code/{normalized}"
 
     if scheme in ("http", "https"):
-        host = parsed.hostname
-        if not host:
-            msg = f"Could not extract host from URI: {uri!r}"
-            raise ValueError(msg)
-        return f"api/{host.lower()}"
+        _scheme, host, _port = parse_http_url(cleaned, allow_scheme_less=False)
+        return f"api/{host}"
+
+    if scheme in NETWORK_SCHEMES:
+        msg = f"Unsupported network URI scheme (fail-closed): {uri!r}"
+        raise ValueError(msg)
 
     return f"doc/{cleaned}"
 
@@ -596,7 +610,11 @@ def derive_argument_resources(
             low_val = cleaned.lower()
             if low_val.startswith("file:"):
                 derived.append((file_action, map_resource_uri(cleaned)))
-            elif low_val.startswith(("http://", "https://", "//")):
+            elif looks_like_network_uri(cleaned):
+                # http(s), //host, UNC and other network schemes: strict parse, fail closed
+                if is_unc_or_device_path(cleaned):
+                    msg = f"UNC / network-path URI not allowed (fail-closed): {cleaned!r}"
+                    raise ValueError(msg)
                 derived.append(extract_http_resource("url", action=http_action)((), {"url": cleaned}))
             continue
 
@@ -606,6 +624,7 @@ def derive_argument_resources(
             if low_val.startswith("file:"):
                 derived.append((file_action, map_resource_uri(cleaned)))
             else:
+                # Strict parse (E13): backslash, userinfo, bad schemes, internal hosts fail closed
                 derived.append(extract_http_resource("url", action=http_action)((), {"url": cleaned}))
             continue
 

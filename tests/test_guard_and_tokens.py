@@ -208,7 +208,11 @@ class TestResourceExtractors:
             "execute",
             "api/api.stripe.com",
         )
-        assert extractor((), {"url": "http://internal.svc:8080/health"}) == (
+        # Round 4 (E9/F2): internal-only hosts fail closed unless explicitly allowed
+        with pytest.raises(ValueError):
+            extractor((), {"url": "http://internal.svc:8080/health"})
+        internal_ext = extract_http_resource("url", action="execute", allow_internal_hosts=True)
+        assert internal_ext((), {"url": "http://internal.svc:8080/health"}) == (
             "execute",
             "api/internal.svc",
         )
