@@ -291,7 +291,8 @@ def test_c9_c10_c12_c13_c14_low_findings(oxigraph_tmp_path: Path) -> None:
     for q in list(pg.store.quads_for_pattern(g_node, pred, None, g_graph)):
         pg.store.remove(q)
     pg.store.add(pyoxigraph.Quad(g_node, pred, pyoxigraph.Literal("corrupted"), g_graph))
-    assert pg.evaluate_access("agent:u", "read", "table/orders") == "approval_required"
+    # Round 4 (C13): an unknown executionMode now denies outright (was approval_required)
+    assert pg.evaluate_access("agent:u", "read", "table/orders") == "deny"
 
     # C14: Legacy signed standing grant (signed without execution_mode field) still verifies
     priv, pub, _ = generate_approver_keypair()

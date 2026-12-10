@@ -114,7 +114,7 @@ def test_security_approver_id_in_body_is_ignored_and_never_spoofable(
     # Attempt to spoof approver_id in body on approve and revoke
     r_app = client.post(
         f"/api/grants/{grant_id}/approve",
-        json={"approver_id": "human:spoofed-boss"},
+        json={"approver_id": "human:spoofed-boss", "execution_mode": "standing"},
     )
     assert r_app.status_code == 200
     assert r_app.json()["approved_by"] == "human:alice"
@@ -170,7 +170,7 @@ def test_security_cookie_bootstrap_csrf_and_origin_host_checks(
         # Cookie POST WITH valid X-RAC-CSRF and same-origin succeeds
         r_ok = browser.post(
             f"/api/grants/{proposal.grant_id}/approve",
-            json={},
+            json={"execution_mode": "standing"},
             headers={"X-RAC-CSRF": csrf, "Origin": base_url},
         )
         assert r_ok.status_code == 200
@@ -208,7 +208,7 @@ def test_ui_grant_lifecycle_and_time_travel_simulation(
     assert r_sim_before.status_code == 200
     assert r_sim_before.json()["allowed"] is False
 
-    r_app = client.post(f"/api/grants/{grant_id}/approve", json={"ttl_seconds": 3600})
+    r_app = client.post(f"/api/grants/{grant_id}/approve", json={"ttl_seconds": 3600, "execution_mode": "standing"})
     assert r_app.status_code == 200
     assert r_app.json()["status"] == "approved"
     assert r_app.json()["approved_by"] == "human:alice"
@@ -292,8 +292,9 @@ def test_ui_sample_agent_and_lethal_trifecta_block(
     secret_g = next(g for g in grants if g["resource"] == "secret/STRIPE_API_KEY")
     egress_g = next(g for g in grants if g["resource"] == "api/hooks.partner.example/notify")
 
-    assert client.post(f"/api/grants/{secret_g['grant_id']}/approve", json={}).status_code == 200
-    r_blocked = client.post(f"/api/grants/{egress_g['grant_id']}/approve", json={})
+    standing = {"execution_mode": "standing"}
+    assert client.post(f"/api/grants/{secret_g['grant_id']}/approve", json=standing).status_code == 200
+    r_blocked = client.post(f"/api/grants/{egress_g['grant_id']}/approve", json=standing)
     assert r_blocked.status_code == 409
     assert "no-lethal-trifecta" in r_blocked.json()["detail"]
 

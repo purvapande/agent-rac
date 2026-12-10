@@ -203,11 +203,11 @@ def test_end_to_end_discovery_workflow(tmp_path: Path) -> None:
             g for g in proposed if g.resource == "table/orders" and g.action == "read"
         )
         with pytest.raises(ValueError, match="Agents cannot approve grants"):
-            graph.approve_grant(orders_grant.grant_id, approver_id=f"agent:{agent_id}")
+            graph.approve_grant(orders_grant.grant_id, approver_id=f"agent:{agent_id}", execution_mode="standing")
         assert graph.can_act(agent_id, "read", "table/orders") is False
 
         # Step 4: Human administrator approves the table/orders read proposal -> access granted
-        approved = graph.approve_grant(orders_grant.grant_id, approver_id="human:alice")
+        approved = graph.approve_grant(orders_grant.grant_id, approver_id="human:alice", execution_mode="standing")
         assert approved.status == GrantStatus.APPROVED
         assert approved.approved_by == "human:alice"
         assert graph.can_act(agent_id, "read", "table/orders") is True

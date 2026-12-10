@@ -34,11 +34,11 @@ def test_approve_rejects_empty_or_agent_approver(oxigraph_tmp_path: Path) -> Non
     g = pg.propose_grant("triage-bot", "read", "table/orders", proposed_by="scanner")
 
     with pytest.raises(ValueError, match="approver_id"):
-        pg.approve_grant(g.grant_id, "")
+        pg.approve_grant(g.grant_id, "", execution_mode="standing")
     with pytest.raises(ValueError, match="Agents cannot approve"):
-        pg.approve_grant(g.grant_id, "agent:triage-bot")
+        pg.approve_grant(g.grant_id, "agent:triage-bot", execution_mode="standing")
     with pytest.raises(ValueError, match="Agents cannot approve"):
-        pg.approve_grant(g.grant_id, "AGENT:other-bot")
+        pg.approve_grant(g.grant_id, "AGENT:other-bot", execution_mode="standing")
 
     assert pg.can_act("triage-bot", "read", "table/orders") is False
 
@@ -46,7 +46,7 @@ def test_approve_rejects_empty_or_agent_approver(oxigraph_tmp_path: Path) -> Non
 def test_approve_indefinite_and_action_lattice(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     g = pg.propose_grant("billing-bot", "write", "table/invoices", proposed_by="scanner")
-    approved = pg.approve_grant(g.grant_id, "human:alice")
+    approved = pg.approve_grant(g.grant_id, "human:alice", execution_mode="standing")
 
     assert approved.status == GrantStatus.APPROVED
     assert approved.approved_by == "human:alice"
@@ -69,7 +69,7 @@ def test_ttl_expiration_and_time_travel(oxigraph_tmp_path: Path) -> None:
     t3 = t0 + timedelta(hours=2)
 
     g = pg.propose_grant("ops-bot", "execute", "infra/restart.sh", proposed_by="dev", proposed_at=t0)
-    approved = pg.approve_grant(g.grant_id, "admin:bob", effective_from=t0, ttl_seconds=3600, approved_at=t0)
+    approved = pg.approve_grant(g.grant_id, "human:bob", effective_from=t0, ttl_seconds=3600, approved_at=t0, execution_mode="standing")
     assert approved.effective_until == t2
 
     assert pg.can_act("ops-bot", "execute", "infra/restart.sh", at=t0 - timedelta(seconds=1)) is False
@@ -82,7 +82,7 @@ def test_ttl_expiration_and_time_travel(oxigraph_tmp_path: Path) -> None:
 def test_reject_grant_evaluates_false(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     g = pg.propose_grant("risk-bot", "delete", "table/users", proposed_by="scanner")
-    rejected = pg.reject_grant(g.grant_id, "admin:sec", reason="Too broad")
+    rejected = pg.reject_grant(g.grant_id, "human:sec", reason="Too broad")
     assert rejected.status == GrantStatus.REJECTED
     assert rejected.rejection_reason == "Too broad"
     assert pg.can_act("risk-bot", "delete", "table/users") is False
@@ -96,16 +96,16 @@ def test_revoke_preserves_historical_triples_and_time_travel(oxigraph_tmp_path: 
     t3 = datetime(2026, 6, 1, 13, 0, 0, tzinfo=UTC)
 
     g = pg.propose_grant("doc-bot", "read", "doc/handbook", proposed_by="scanner", proposed_at=t0)
-    pg.approve_grant(g.grant_id, "admin:alice", effective_from=t0, approved_at=t0)
+    pg.approve_grant(g.grant_id, "human:alice", effective_from=t0, approved_at=t0, execution_mode="standing")
     triple_count_before = len(list(pg.store.quads_for_pattern(None, None, None, None)))
 
-    revoked = pg.revoke_grant(g.grant_id, "admin:bob", reason="Rotated", revoked_at=t2)
+    revoked = pg.revoke_grant(g.grant_id, "human:bob", reason="Rotated", revoked_at=t2)
     triple_count_after = len(list(pg.store.quads_for_pattern(None, None, None, None)))
 
     # Append-only: triples were only added, never deleted
     assert triple_count_after > triple_count_before
     assert revoked.status == GrantStatus.REVOKED
-    assert revoked.revoked_by == "admin:bob"
+    assert revoked.revoked_by == "human:bob"
     assert revoked.effective_until == t2
 
     # Time-travel checks
@@ -130,16 +130,17 @@ def test_edit_and_supersede_preserves_chain_and_history(oxigraph_tmp_path: Path)
     t2 = datetime(2026, 6, 1, 11, 0, 0, tzinfo=UTC)
 
     g1 = pg.propose_grant("sql-bot", "write", "table/orders", proposed_by="scanner", proposed_at=t0)
-    pg.approve_grant(g1.grant_id, "admin:alice", effective_from=t0, approved_at=t0)
+    pg.approve_grant(g1.grant_id, "human:alice", effective_from=t0, approved_at=t0, execution_mode="standing")
     quads_before = len(list(pg.store.quads_for_pattern(None, None, None, None)))
 
     # Narrow from write -> read at t1
     g2 = pg.edit_and_supersede_grant(
         g1.grant_id,
-        "admin:bob",
+        "human:bob",
         action="read",
         reasoning="Narrowed to read-only",
         at=t1,
+        execution_mode="standing",
     )
     quads_after = len(list(pg.store.quads_for_pattern(None, None, None, None)))
     assert quads_after > quads_before
@@ -162,10 +163,10 @@ def test_edit_and_supersede_preserves_chain_and_history(oxigraph_tmp_path: Path)
 def test_on_behalf_of_delegation_intersection(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     g_agent = pg.propose_grant("rag-bot", "read", "doc/payroll", proposed_by="scanner")
-    pg.approve_grant(g_agent.grant_id, "admin:sec")
+    pg.approve_grant(g_agent.grant_id, "human:sec", execution_mode="standing")
 
     g_user = pg.propose_grant("user:alice", "read", "doc/payroll", proposed_by="hr")
-    pg.approve_grant(g_user.grant_id, "admin:sec")
+    pg.approve_grant(g_user.grant_id, "human:sec", execution_mode="standing")
 
     assert pg.can_act("rag-bot", "read", "doc/payroll", on_behalf_of="alice") is True
     assert pg.can_act("rag-bot", "read", "doc/payroll", on_behalf_of="bob") is False

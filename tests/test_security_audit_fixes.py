@@ -43,7 +43,7 @@ def _grant_approved(
     approver: str = "human:alice",
 ) -> Any:
     p = pg.propose_grant(subject, action, resource, proposed_by="scanner")
-    return pg.approve_grant(p.grant_id, approver)
+    return pg.approve_grant(p.grant_id, approver, execution_mode="standing")
 
 
 # ── A1: Approver validation ────────────────────────────────────────────────
@@ -67,10 +67,10 @@ def test_a1_rejects_non_human_and_whitespace_approvers(oxigraph_tmp_path: Path) 
         "billing-bot",  # matches grant subject suffix
     ):
         with pytest.raises(ValueError, match="Agents cannot approve"):
-            pg.approve_grant(p.grant_id, bad_approver)
+            pg.approve_grant(p.grant_id, bad_approver, execution_mode="standing")
 
     # Legitimate human approvers succeed
-    approved = pg.approve_grant(p.grant_id, "human:alice")
+    approved = pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
     assert approved.approved_by == "human:alice"
 
 
@@ -83,18 +83,18 @@ def test_a2_non_agent_subject_governed_by_all_invariants(oxigraph_tmp_path: Path
     # Self-escalation on permissions/* blocked for svc:bot
     p_perm = pg.propose_grant("svc:bot", "write", "permissions/graph", proposed_by="scanner")
     with pytest.raises(PermissionInvariantViolation, match="no-self-escalation"):
-        pg.approve_grant(p_perm.grant_id, "human:alice")
+        pg.approve_grant(p_perm.grant_id, "human:alice", execution_mode="standing")
 
     # Audit tampering blocked for svc:bot
     p_audit = pg.propose_grant("svc:bot", "delete", "table/audit_log", proposed_by="scanner")
     with pytest.raises(PermissionInvariantViolation, match="no-audit-tampering"):
-        pg.approve_grant(p_audit.grant_id, "human:alice")
+        pg.approve_grant(p_audit.grant_id, "human:alice", execution_mode="standing")
 
     # Lethal trifecta blocked for svc:bot
     _grant_approved(pg, "svc:bot", "read", "secret/STRIPE_KEY")
     p_api = pg.propose_grant("svc:bot", "write", "api/evil.example.com", proposed_by="scanner")
     with pytest.raises(PermissionInvariantViolation, match="no-lethal-trifecta"):
-        pg.approve_grant(p_api.grant_id, "human:alice")
+        pg.approve_grant(p_api.grant_id, "human:alice", execution_mode="standing")
 
 
 # ── A3: Lethal trifecta covers aliases, HTTP GET, and MCP fetch tools ──────
@@ -117,7 +117,7 @@ def test_a3_lethal_trifecta_covers_aliases_http_get_and_mcp_fetch(
     ):
         p = pg.propose_grant("agent:trifecta-bot", act, res, proposed_by="scanner")
         with pytest.raises(PermissionInvariantViolation, match="no-lethal-trifecta"):
-            pg.approve_grant(p.grant_id, "human:alice")
+            pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
 
 
 # ── A4: Legacy write paths roll back atomically without bricking store ─────
@@ -160,7 +160,7 @@ def test_a5_server_derived_sensitivity_and_signed_metadata(oxigraph_tmp_path: Pa
     # Server enforces floor sensitivity = 'restricted'
     assert p.sensitivity == SensitivityLevel.RESTRICTED.value
 
-    approved = pg.approve_grant(p.grant_id, "human:alice")
+    approved = pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
     assert approved.sensitivity == SensitivityLevel.RESTRICTED.value
     assert pg.can_act("agent:bot", "read", "secret/STRIPE_KEY") is True
 
@@ -197,7 +197,7 @@ def test_a6_wildcard_grants_blocked_by_invariants(oxigraph_tmp_path: Path) -> No
     ):
         p = pg.propose_grant("agent:wild-bot", act, res, proposed_by="scanner")
         with pytest.raises(PermissionInvariantViolation):
-            pg.approve_grant(p.grant_id, "human:alice")
+            pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
 
 
 # ── A7: Fail-closed SQL parsing + UNION/JOIN/WITH + framework integrations ─
@@ -557,20 +557,20 @@ def test_r2_proposer_expiry_not_inherited_and_max_ttl_enforced_at_approval(
         "agent:bot",
         "read",
         "table/orders",
-        proposed_by="human:ciso",
+        proposed_by="ci-scanner",
         effective_until=far_future,
     )
 
     # Approver without explicit TTL fails when max_approval_ttl_seconds is set (proposer's 2099 not inherited)
     with pytest.raises(ValueError, match="max_approval_ttl_seconds"):
-        pg.approve_grant(p.grant_id, "human:alice")
+        pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
 
     # Approver exceeding max_ttl fails at approval time
     with pytest.raises(ValueError, match="exceeds max_approval_ttl_seconds"):
-        pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=7200)
+        pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=7200, execution_mode="standing")
 
     # Approver within max_ttl succeeds
-    approved = pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=1800)
+    approved = pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=1800, execution_mode="standing")
     assert approved.approved_effective_until is not None
     assert approved.approved_effective_until.year < 2099
 
@@ -595,7 +595,7 @@ def test_r2_unsigned_revocation_rejected_and_cli_revocation_watermark(
         revocation_watermark_path=wm_file,
     )
     p = admin_pg.propose_grant("agent:bot", "read", "table/orders", proposed_by="scanner")
-    approved = admin_pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=3600)
+    approved = admin_pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=3600, execution_mode="standing")
 
     # Revoking a signed grant without a signer MUST fail (cannot produce an undoable unsigned revocation)
     unsigned_pg = PermissionGraph(store_path=store_dir, trusted_approver_keys=[pub])

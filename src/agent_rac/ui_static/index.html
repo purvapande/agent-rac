@@ -659,10 +659,21 @@
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
-    function defaultExecModeFor(action, riskLevel) {
-      const a = String(action || '').toLowerCase();
-      const r = String(riskLevel || '').toLowerCase();
-      if (['write', 'delete', 'admin'].includes(a) || ['high', 'critical'].includes(r)) {
+    // Approval form default: Require Human Approval for write and above, for every
+    // execute on mcp/ or api/ (and their tool/http/endpoint aliases), for high/critical
+    // risk, and for any action the UI does not recognise (fail closed).
+    function defaultExecModeFor(action, riskLevel, resource) {
+      const a = String(action || '').trim().toLowerCase();
+      const r = String(riskLevel || '').trim().toLowerCase();
+      const res = String(resource || '').trim().toLowerCase();
+      const known = ['read', 'propose', 'execute', 'write', 'delete', 'admin'];
+      if (!known.includes(a) || ['write', 'delete', 'admin'].includes(a)) {
+        return 'require_human_approval';
+      }
+      if (a === 'execute' && /^(mcp|tool|api|http|endpoint)\//.test(res)) {
+        return 'require_human_approval';
+      }
+      if (['high', 'critical'].includes(r)) {
         return 'require_human_approval';
       }
       return 'standing';
@@ -779,7 +790,7 @@
       el.innerHTML = list.map(g => {
         const defaultMode = g.execution_mode === 'require_human_approval'
           ? 'require_human_approval'
-          : defaultExecModeFor(g.action, g.risk_level);
+          : defaultExecModeFor(g.action, g.risk_level, g.resource);
         const recStepUp = defaultMode === 'require_human_approval';
         return `
         <div class="grant-item">
@@ -1028,7 +1039,8 @@
       const ttlVal = ttlEl ? ttlEl.value : '';
       const body = {};
       if (ttlVal) body.ttl_seconds = Number(ttlVal);
-      if (execEl && execEl.value) body.execution_mode = execEl.value;
+      // execution_mode is mandatory server-side; never fall back to the proposer's request
+      body.execution_mode = (execEl && execEl.value) ? execEl.value : 'require_human_approval';
       try {
         await api(`/api/grants/${id}/approve`, { method: 'POST', body: JSON.stringify(body) });
         showBanner('Grant approved and active.', 'success');
@@ -1126,7 +1138,8 @@
     function syncPropExecMode() {
       const action = document.getElementById('prop-action').value;
       const risk = document.getElementById('prop-risk').value;
-      document.getElementById('prop-exec-mode').value = defaultExecModeFor(action, risk);
+      const resEl = document.getElementById('prop-resource');
+      document.getElementById('prop-exec-mode').value = defaultExecModeFor(action, risk, resEl ? resEl.value : '');
     }
 
     function openProposeModal() {

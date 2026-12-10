@@ -181,7 +181,7 @@ def test_e2e_rac_guard_emits_allow_deny_shadow_deny_and_intent_mismatch(
         "code/public/*",
         proposed_by="scanner",
     )
-    graph.approve_grant(proposal.grant_id, "user:secadmin")
+    graph.approve_grant(proposal.grant_id, "human:secadmin", execution_mode="standing")
 
     memory_sink = _MemorySink()
     jsonl_sink = JsonlAuditSink(tmp_path / "guard_e2e.jsonl")
@@ -250,7 +250,7 @@ def test_emit_grant_event_lifecycle(graph: PermissionGraph) -> None:
     )
     ev1 = emit_grant_event(sink, "grant.proposed", proposed)
 
-    approved = graph.approve_grant(proposed.grant_id, "user:alice")
+    approved = graph.approve_grant(proposed.grant_id, "human:alice", execution_mode="standing")
     ev2 = emit_grant_event(sink, "grant.approved", approved, actor_id="user:alice")
 
     revoked = graph.revoke_grant(proposed.grant_id, "user:bob", reason="incident response")

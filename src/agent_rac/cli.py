@@ -310,15 +310,19 @@ def _cmd_ui(args: argparse.Namespace) -> int:
             passphrase = getpass.getpass("Passphrase for Ed25519 signing key: ")
         signer = Ed25519Signer(key_path, passphrase=passphrase)
 
-    serve_ui(
-        graph,
-        host=args.host,
-        port=args.port,
-        approver_id=args.approver,
-        scan_root=scan_root,
-        approval_signer=signer,
-        open_browser=not args.no_open,
-    )
+    try:
+        serve_ui(
+            graph,
+            host=args.host,
+            port=args.port,
+            approver_id=args.approver,
+            scan_root=scan_root,
+            approval_signer=signer,
+            open_browser=not args.no_open,
+        )
+    except ValueError as exc:
+        print(f"Error: {_clean_tty(str(exc))}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -664,7 +668,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if handler is None:
         parser.print_help()
         return 2
-    return int(handler(args))
+    try:
+        return int(handler(args))
+    except OSError as exc:
+        # B17: e.g. the embedded Oxigraph store is locked by another rac process
+        print(
+            "Error: the permission store is unavailable (it may be locked by another rac "
+            "process such as `rac ui` or `rac mcp-proxy`; stop it or use --store to point "
+            f"at a different store). Details: {_clean_tty(str(exc))}",
+            file=sys.stderr,
+        )
+        return 2
+    except RuntimeError as exc:
+        print(f"Error: {_clean_tty(str(exc))}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
