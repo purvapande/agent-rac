@@ -1381,6 +1381,9 @@ class PermissionGraph:
     def edit_and_supersede_grant(self, *args: Any, **kwargs: Any) -> Any:
         return self.grant_store.edit_and_supersede_grant(*args, **kwargs)
 
+    def evaluate_access(self, *args: Any, **kwargs: Any) -> str:
+        return self.grant_store.evaluate_access(*args, **kwargs)
+
     def can_act(self, *args: Any, **kwargs: Any) -> bool:
         return self.grant_store.can_act(*args, **kwargs)
 

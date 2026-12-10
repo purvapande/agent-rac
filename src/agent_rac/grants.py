@@ -9,6 +9,7 @@ reconstruct historical access decisions accurately.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -23,6 +24,8 @@ from .vocabulary import ActionTier, SensitivityLevel, action_satisfies, normaliz
 if TYPE_CHECKING:
     from .graph import PermissionGraph
     from .sparql_store import SparqlStore
+
+logger = logging.getLogger(__name__)
 
 _GRANT_NS = f"{_BASE}/grant"
 _GP = f"{_BASE}/grant/prop"
@@ -56,6 +59,7 @@ P_APPROVAL_SIGNATURE = f"{_GP}/approvalSignature"
 P_APPROVAL_KEY_ID = f"{_GP}/approvalKeyId"
 P_APPROVED_EFFECTIVE_FROM = f"{_GP}/approvedEffectiveFrom"
 P_APPROVED_EFFECTIVE_UNTIL = f"{_GP}/approvedEffectiveUntil"
+P_EXECUTION_MODE = f"{_GP}/executionMode"
 _REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
 P_REVOCATION_LIST_JSON = f"{_GP}/revocationListJson"
 
@@ -72,6 +76,13 @@ class RiskLevel(StrEnum):
     MEDIUM = "medium"
     HIGH = "high"
     CRITICAL = "critical"
+
+
+class ExecutionMode(StrEnum):
+    """Runtime execution policy for an approved grant."""
+
+    STANDING = "standing"
+    REQUIRE_HUMAN_APPROVAL = "require_human_approval"
 
 
 class GrantNode(BaseModel):
@@ -100,6 +111,7 @@ class GrantNode(BaseModel):
     evidence: str | None = None
     reasoning: str | None = None
     sensitivity: str | None = None
+    execution_mode: ExecutionMode = ExecutionMode.STANDING
     approval_signature: str | None = None
     approval_key_id: str | None = None
     approved_effective_until: datetime | None = None
@@ -135,6 +147,7 @@ class GrantNode(BaseModel):
             sensitivity=self.sensitivity,
             status=GrantStatus.APPROVED.value,
             store_id=store_id,
+            execution_mode=self.execution_mode.value,
         )
         return verify_approval_signature(
             payload,
@@ -339,6 +352,7 @@ class GrantStore:
         effective_until: datetime | None = None,
         supersedes: str | None = None,
         proposed_at: datetime | None = None,
+        execution_mode: ExecutionMode | str = ExecutionMode.STANDING,
     ) -> GrantNode:
         """Stage a new Grant Node with ``status='proposed'`` (never active until approved)."""
         norm_subject = _normalize_subject(subject)
@@ -352,6 +366,11 @@ class GrantStore:
             raise ValueError(msg)
 
         risk = risk_level if isinstance(risk_level, RiskLevel) else RiskLevel(risk_level.lower())
+        exec_mode = (
+            execution_mode
+            if isinstance(execution_mode, ExecutionMode)
+            else ExecutionMode(execution_mode.strip().lower())
+        )
         sens_val = _derive_sensitivity(norm_resource, sensitivity)
         now = _ensure_utc(proposed_at or _utcnow())
         grant_id = str(uuid.uuid4())
@@ -374,6 +393,9 @@ class GrantStore:
             ),
             pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_PROPOSED_AT), _dt_lit(now), graph_node),
             pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_RISK_LEVEL), _lit(risk.value), graph_node),
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_EXECUTION_MODE), _lit(exec_mode.value), graph_node
+            ),
         ]
         if effective_from is not None:
             quads.append(
@@ -415,6 +437,12 @@ class GrantStore:
             )
 
         self._add_quads_atomic(quads, check_invariants=False)
+        from .hierarchy import materialize_resource_hierarchy
+
+        try:
+            materialize_resource_hierarchy(self._store, norm_resource)
+        except Exception:
+            logger.debug("Skipping hierarchy materialization for %r", norm_resource, exc_info=True)
         node = self.get_grant(grant_id)
         assert node is not None
         return node
@@ -430,6 +458,7 @@ class GrantStore:
         approved_at: datetime | None = None,
         signer: Any = None,
         inherit_proposed_expiry: bool = False,
+        execution_mode: ExecutionMode | str | None = None,
     ) -> GrantNode:
         """Approve a proposed grant (append-only, never deletes triples).
 
@@ -484,6 +513,14 @@ class GrantStore:
                 raise ValueError(msg)
 
         eff_sens = _derive_sensitivity(existing.resource, existing.sensitivity)
+        if execution_mode is not None:
+            eff_exec_mode = (
+                execution_mode
+                if isinstance(execution_mode, ExecutionMode)
+                else ExecutionMode(execution_mode.strip().lower())
+            )
+        else:
+            eff_exec_mode = existing.execution_mode
 
         g_node = pyoxigraph.NamedNode(existing.iri)
         graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
@@ -503,6 +540,19 @@ class GrantStore:
                 graph_node,
             ),
         ]
+        # Replace P_EXECUTION_MODE only if approver changed it from proposal default
+        if eff_exec_mode != existing.execution_mode:
+            for old_q in list(
+                self._store.quads_for_pattern(
+                    g_node, pyoxigraph.NamedNode(P_EXECUTION_MODE), None, graph_node
+                )
+            ):
+                self._store.remove(old_q)
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_EXECUTION_MODE), _lit(eff_exec_mode.value), graph_node
+                )
+            )
         if existing.sensitivity is None:
             quads.append(
                 pyoxigraph.Quad(
@@ -541,6 +591,7 @@ class GrantStore:
                 sensitivity=eff_sens,
                 status=GrantStatus.APPROVED.value,
                 store_id=self._graph.store_id,
+                execution_mode=eff_exec_mode.value,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -672,6 +723,7 @@ class GrantStore:
         risk_level: RiskLevel | str | None = None,
         reasoning: str | None = None,
         sensitivity: SensitivityLevel | str | None = None,
+        execution_mode: ExecutionMode | str | None = None,
         at: datetime | None = None,
         signer: Any = None,
     ) -> GrantNode:
@@ -882,6 +934,23 @@ class GrantStore:
                     new_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(new_sens), graph_node
                 )
             )
+        new_exec_mode = (
+            execution_mode
+            if isinstance(execution_mode, ExecutionMode)
+            else (
+                ExecutionMode(execution_mode.strip().lower())
+                if execution_mode
+                else existing.execution_mode
+            )
+        )
+        quads.append(
+            pyoxigraph.Quad(
+                new_node,
+                pyoxigraph.NamedNode(P_EXECUTION_MODE),
+                _lit(new_exec_mode.value),
+                graph_node,
+            )
+        )
         eff_signer = signer or self._graph._approval_signer
         if eff_signer is not None:
             from .signing import canonical_approval_payload
@@ -899,6 +968,7 @@ class GrantStore:
                 sensitivity=new_sens,
                 status=GrantStatus.APPROVED.value,
                 store_id=self._graph.store_id,
+                execution_mode=new_exec_mode.value,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -918,6 +988,9 @@ class GrantStore:
                 ]
             )
         self._add_quads_atomic(quads, check_invariants=True)
+        from .hierarchy import materialize_resource_hierarchy
+
+        materialize_resource_hierarchy(self._graph.store, new_resource)
         if existing.status == GrantStatus.APPROVED and eff_signer is not None:
             self._record_signed_revocation(existing.grant_id, eff_signer, now)
         created = self.get_grant(new_id)
@@ -1010,8 +1083,14 @@ class GrantStore:
                 P_APPROVAL_KEY_ID,
                 P_RISK_LEVEL,
                 P_SENSITIVITY,
+                P_EXECUTION_MODE,
             )
             tampered = any(len(set(props.get(p, []))) > 1 for p in single_valued_signed)
+            exec_mode_raw = (props.get(P_EXECUTION_MODE) or [ExecutionMode.STANDING.value])[0]
+            try:
+                exec_mode_val = ExecutionMode(exec_mode_raw)
+            except ValueError:
+                exec_mode_val = ExecutionMode.STANDING
 
             out.append(
                 GrantNode(
@@ -1040,6 +1119,7 @@ class GrantStore:
                     evidence=(props.get(P_EVIDENCE) or [None])[0],
                     reasoning=(props.get(P_REASONING) or [None])[0],
                     sensitivity=(props.get(P_SENSITIVITY) or [None])[0],
+                    execution_mode=exec_mode_val,
                     approval_signature=(props.get(P_APPROVAL_SIGNATURE) or [None])[0],
                     approval_key_id=(props.get(P_APPROVAL_KEY_ID) or [None])[0],
                     approved_effective_until=_parse_dt(
@@ -1225,24 +1305,31 @@ class GrantStore:
 
     # ── Runtime Evaluation ─────────────────────────────────────────────────
 
-    def _subject_has_grant_at(
+    def _subject_decision_at(
         self,
         subject: str,
         action: ActionTier,
         resource: str,
         t: datetime,
-    ) -> bool:
+    ) -> str:
+        """Return ``'allow'``, ``'approval_required'``, or ``'deny'`` for *subject* at *t*."""
+        from .hierarchy import ancestors_for_resource, can_inherit_from_parent, get_tool_mode
+
         norm_subject = _normalize_subject(subject)
         require_signed, trusted_keys, max_ttl = self._graph._resolve_signature_policy()
         revoked_map: dict[str, datetime | None] = {}
         store_id: str | None = None
         if require_signed:
             if not trusted_keys:
-                return False
+                return "deny"
             store_id = self._graph.store_id
             srl_ok, revoked_map = self._verified_revoked_grant_map(trusted_keys)
             if not srl_ok:
-                return False
+                return "deny"
+
+        ancestors = set(ancestors_for_resource(self._store, resource))
+        child_tool_mode = get_tool_mode(self._store, resource)
+        saw_approval_required = False
 
         for g in self._hydrate_grants():
             if g.subject != norm_subject:
@@ -1263,11 +1350,80 @@ class GrantStore:
                 ).total_seconds()
                 if signed_duration > max_ttl:
                     continue
-            if not action_satisfies(g.action, action):
+
+            g_res = g.resource.strip()
+            direct_or_wild = _resource_matches(g_res, resource)
+            inherited_parent = g_res in ancestors and g_res != resource.strip()
+
+            if not direct_or_wild and not inherited_parent:
                 continue
-            if _resource_matches(g.resource, resource):
-                return True
-        return False
+
+            # Apply sensitivity-guarded inheritance & MCP toolMode check when matching via parent/wildcard
+            if g_res != resource.strip():
+                ok_inherit, _ = can_inherit_from_parent(
+                    g_res,
+                    resource,
+                    granted_action=g.action,
+                    child_tool_mode=child_tool_mode,
+                )
+                if not ok_inherit:
+                    continue
+
+            # For MCP server -> read-tool inheritance, `read` on server satisfies tool execution
+            if (
+                inherited_parent
+                and child_tool_mode == "read"
+                and action == ActionTier.EXECUTE
+                and normalize_action(g.action).rank >= ActionTier.READ.rank
+            ):
+                pass
+            elif not action_satisfies(g.action, action):
+                continue
+
+            if g.execution_mode == ExecutionMode.REQUIRE_HUMAN_APPROVAL:
+                saw_approval_required = True
+                continue
+            return "allow"
+
+        return "approval_required" if saw_approval_required else "deny"
+
+    def _subject_has_grant_at(
+        self,
+        subject: str,
+        action: ActionTier,
+        resource: str,
+        t: datetime,
+    ) -> bool:
+        return self._subject_decision_at(subject, action, resource, t) == "allow"
+
+    def evaluate_access(
+        self,
+        agent: str,
+        action: str | ActionTier,
+        resource: str,
+        *,
+        on_behalf_of: str | None = None,
+        at: datetime | None = None,
+    ) -> str:
+        """Evaluate access returning ``'allow'``, ``'approval_required'``, or ``'deny'``."""
+        t = _ensure_utc(at or _utcnow())
+        req_action = normalize_action(action)
+        agent_decision = self._subject_decision_at(agent, req_action, resource, t)
+        if agent_decision != "allow":
+            return agent_decision
+        if on_behalf_of is None:
+            return "allow"
+
+        user_subj = on_behalf_of if on_behalf_of.startswith("user:") else f"user:{on_behalf_of}"
+        user_decision = self._subject_decision_at(user_subj, req_action, resource, t)
+        if user_decision == "allow":
+            return "allow"
+        if user_decision == "approval_required":
+            return "approval_required"
+        try:
+            return "allow" if bool(self._graph.can(user_subj, req_action.value, resource)) else "deny"
+        except ValueError:
+            return "deny"
 
     def can_act(
         self,
@@ -1280,29 +1436,23 @@ class GrantStore:
     ) -> bool:
         """Evaluate whether *agent* can perform *action* on *resource* at timestamp *at*.
 
-        - Only ``approved`` grants with ``effectiveFrom <= t < effectiveUntil`` qualify.
-        - ``proposed``, ``rejected``, ``revoked``, and expired grants always return ``False``.
-        - When ``trusted_approver_keys`` or ``require_signed_approvals=True`` is configured,
-          unsigned, tampered, or revoked-list grants are ignored and return ``False``.
-        - When ``on_behalf_of`` is specified, both the agent AND the delegating user
-          must hold active access to the resource (intersection / least privilege).
+        - Only ``approved`` grants with ``effectiveFrom <= t < effectiveUntil`` and
+          ``execution_mode == 'standing'`` return ``True``.
+        - ``require_human_approval`` grants return ``False`` (use ``evaluate_access()`` to
+          distinguish ``'approval_required'`` from ``'deny'``).
+        - Evaluates both direct grants and ``perm:parent*`` ancestors with sensitivity-guarded
+          inheritance.
         """
-        t = _ensure_utc(at or _utcnow())
-        req_action = normalize_action(action)
-        agent_ok = self._subject_has_grant_at(agent, req_action, resource, t)
-        if not agent_ok:
-            return False
-        if on_behalf_of is None:
-            return True
-
-        user_subj = on_behalf_of if on_behalf_of.startswith("user:") else f"user:{on_behalf_of}"
-        if self._subject_has_grant_at(user_subj, req_action, resource, t):
-            return True
-        # Fall back to role/direct triples in PermissionGraph (e.g. role:superadmin)
-        try:
-            return bool(self._graph.can(user_subj, req_action.value, resource))
-        except ValueError:
-            return False
+        return (
+            self.evaluate_access(
+                agent,
+                action,
+                resource,
+                on_behalf_of=on_behalf_of,
+                at=at,
+            )
+            == "allow"
+        )
 
 
 __all__ = [
@@ -1315,6 +1465,7 @@ __all__ = [
     "P_EFFECTIVE_FROM",
     "P_EFFECTIVE_UNTIL",
     "P_EVIDENCE",
+    "P_EXECUTION_MODE",
     "P_PROPOSED_AT",
     "P_PROPOSED_BY",
     "P_REASONING",
@@ -1331,6 +1482,7 @@ __all__ = [
     "P_SUBJECT",
     "P_SUPERSEDED_BY",
     "P_SUPERSEDES",
+    "ExecutionMode",
     "GrantNode",
     "GrantStatus",
     "GrantStore",

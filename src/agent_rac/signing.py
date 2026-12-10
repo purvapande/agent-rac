@@ -232,6 +232,7 @@ def canonical_approval_payload(
     sensitivity: str | None = None,
     status: str = "approved",
     store_id: str | None = None,
+    execution_mode: str = "standing",
 ) -> bytes:
     """Build the canonical, domain-separated byte payload signed for a grant approval."""
     obj = {
@@ -247,6 +248,7 @@ def canonical_approval_payload(
         "sensitivity": sensitivity,
         "status": status,
         "store_id": store_id,
+        "execution_mode": execution_mode,
     }
     encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return _DOMAIN_PREFIX + encoded

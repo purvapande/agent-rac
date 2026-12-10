@@ -321,6 +321,14 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"detail": detail}, status)
                     return
 
+                if path == "/api/resources/tree":
+                    from .hierarchy import build_resource_tree
+
+                    subject = (qs.get("subject") or [None])[0]
+                    tree = build_resource_tree(state.graph, subject=subject or None)
+                    self._send_json({"tree": tree, "roots": tree})
+                    return
+
                 if path == "/api/grants":
                     status_filter = (qs.get("status") or [None])[0]
                     subject_filter = (qs.get("subject") or [None])[0]
@@ -434,6 +442,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         sensitivity=body.get("sensitivity"),
                         evidence=body.get("evidence"),
                         reasoning=body.get("reasoning"),
+                        execution_mode=str(body.get("execution_mode") or "standing"),
                         effective_from=_parse_iso_dt(body.get("effective_from")),
                         effective_until=_parse_iso_dt(body.get("effective_until")),
                     )
@@ -446,7 +455,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     resource = str(body["resource"])
                     on_behalf_of = body.get("on_behalf_of") or None
                     at_dt = _parse_iso_dt(body.get("at"))
-                    allowed = state.graph.can_act(
+                    decision = state.graph.evaluate_access(
                         agent_id,
                         action,
                         resource,
@@ -455,7 +464,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     )
                     self._send_json(
                         {
-                            "allowed": allowed,
+                            "allowed": decision == "allow",
+                            "decision": decision,
                             "agent_id": agent_id,
                             "action": action,
                             "resource": resource,
@@ -549,6 +559,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             ttl_seconds=int(ttl) if ttl is not None else None,
                             effective_from=_parse_iso_dt(body.get("effective_from")),
                             effective_until=_parse_iso_dt(body.get("effective_until")),
+                            execution_mode=body.get("execution_mode"),
                             signer=state.approval_signer,
                         )
                         self._send_json(_serialize_grant(node))
@@ -581,6 +592,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             effective_until=_parse_iso_dt(body.get("effective_until")),
                             risk_level=body.get("risk_level"),
                             reasoning=body.get("reasoning"),
+                            execution_mode=body.get("execution_mode"),
                             signer=state.approval_signer,
                         )
                         self._send_json(_serialize_grant(node))

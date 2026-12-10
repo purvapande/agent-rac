@@ -50,6 +50,7 @@ from .vocabulary import normalize_action
 logger = logging.getLogger(__name__)
 
 ACCESS_DENIED_ERROR_CODE = -32003
+APPROVAL_REQUIRED_ERROR_CODE = -32004
 INVALID_REQUEST_ERROR_CODE = -32600
 PARSE_ERROR_CODE = -32700
 
@@ -57,6 +58,7 @@ ProxyMode = Literal["enforce", "shadow"]
 ProxyOutcome = Literal[
     "allow",
     "deny",
+    "approval_required",
     "shadow_deny",
     "token_invalid",
     "tools_filtered",
@@ -723,6 +725,24 @@ class McpPolicyProxy:
         msg = "graph must implement can_act() or can()"
         raise TypeError(msg)
 
+    def _evaluate_access(
+        self,
+        action: str,
+        resource: str,
+        *,
+        on_behalf_of: str | None = None,
+    ) -> str:
+        if hasattr(self._graph, "evaluate_access"):
+            return str(
+                self._graph.evaluate_access(
+                    self.agent_id,
+                    action,
+                    resource,
+                    on_behalf_of=on_behalf_of,
+                )
+            )
+        return "allow" if self._can_act(action, resource, on_behalf_of=on_behalf_of) else "deny"
+
     def _can_execute_tool(
         self,
         tool_name: str,
@@ -734,11 +754,26 @@ class McpPolicyProxy:
         Matches ``mcp/{server_name}/{tool_name}`` (including ``mcp/{server_name}/*``
         and ``mcp/*`` via ``GrantStore`` wildcard matching) or ``mcp/{tool_name}``.
         """
+        return self._evaluate_tool_access(tool_name, on_behalf_of=on_behalf_of) == "allow"
+
+    def _evaluate_tool_access(
+        self,
+        tool_name: str,
+        *,
+        on_behalf_of: str | None = None,
+    ) -> str:
+        """Return ``'allow'``, ``'approval_required'``, or ``'deny'`` for an MCP tool."""
         server_res = f"mcp/{self.server_name}/{tool_name}"
         short_res = f"mcp/{tool_name}"
-        return self._can_act("execute", server_res, on_behalf_of=on_behalf_of) or self._can_act(
-            "execute", short_res, on_behalf_of=on_behalf_of
-        )
+        d1 = self._evaluate_access("execute", server_res, on_behalf_of=on_behalf_of)
+        if d1 == "allow":
+            return "allow"
+        d2 = self._evaluate_access("execute", short_res, on_behalf_of=on_behalf_of)
+        if d2 == "allow":
+            return "allow"
+        if d1 == "approval_required" or d2 == "approval_required":
+            return "approval_required"
+        return "deny"
 
     @staticmethod
     def _sanitize_proposal_text(raw: str) -> str:
@@ -1015,15 +1050,20 @@ class McpPolicyProxy:
 
         # 2. Policy graph evaluation (fail closed on unparseable SQL/URL/path arguments)
         denied_pair: tuple[str, str] | None = None
+        denied_decision: str = "deny"
         parse_error_reason: str | None = None
         if self._tool_resource_mapper is not None:
             for req_action, req_resource in checks:
-                if not self._can_act(req_action, req_resource, on_behalf_of=obo):
+                dec = self._evaluate_access(req_action, req_resource, on_behalf_of=obo)
+                if dec != "allow":
                     denied_pair = (_norm_action_str(req_action), req_resource)
+                    denied_decision = dec
                     break
         else:
-            if not self._can_execute_tool(tool_name, on_behalf_of=obo):
+            tool_dec = self._evaluate_tool_access(tool_name, on_behalf_of=obo)
+            if tool_dec != "allow":
                 denied_pair = ("execute", primary_resource)
+                denied_decision = tool_dec
             elif self._check_derived_resources:
                 try:
                     derived_pairs = derive_argument_resources(tool_name, arguments)
@@ -1032,8 +1072,10 @@ class McpPolicyProxy:
                     denied_pair = ("execute", primary_resource)
                 else:
                     for req_action, req_resource in derived_pairs:
-                        if not self._can_act(req_action, req_resource, on_behalf_of=obo):
+                        dec = self._evaluate_access(req_action, req_resource, on_behalf_of=obo)
+                        if dec != "allow":
                             denied_pair = (_norm_action_str(req_action), req_resource)
+                            denied_decision = dec
                             break
 
         if denied_pair is None:
@@ -1054,6 +1096,7 @@ class McpPolicyProxy:
             return None
 
         denied_action, denied_resource = denied_pair
+        is_approval_required = denied_decision == "approval_required" and parse_error_reason is None
         proposed_id = (
             None
             if parse_error_reason is not None
@@ -1062,21 +1105,32 @@ class McpPolicyProxy:
                 denied_resource,
                 evidence=f"mcp:{tool_name}",
                 reasoning=(
-                    f"Auto-proposed by MCP policy proxy for tools/call '{tool_name}' "
+                    f"Per-call human approval required for tools/call '{tool_name}' "
+                    f"on server '{self.server_name}'"
+                    if is_approval_required
+                    else f"Auto-proposed by MCP policy proxy for tools/call '{tool_name}' "
                     f"on server '{self.server_name}'"
                 ),
             )
         )
         reason = parse_error_reason or (
-            f"Agent {self.agent_id!r} denied {denied_action!r} on {denied_resource!r} "
+            f"Agent {self.agent_id!r} requires per-call human approval for "
+            f"{denied_action!r} on {denied_resource!r} (tool={tool_name!r})"
+            if is_approval_required
+            else f"Agent {self.agent_id!r} denied {denied_action!r} on {denied_resource!r} "
             f"(tool={tool_name!r})"
+        )
+        outcome: ProxyOutcome = (
+            "shadow_deny"
+            if self.mode == "shadow"
+            else ("approval_required" if is_approval_required else "deny")
         )
         event = McpProxyEvent(
             method="tools/call",
             agent_id=self.agent_id,
             server_name=self.server_name,
             mode=self.mode,
-            outcome="shadow_deny" if self.mode == "shadow" else "deny",
+            outcome=outcome,
             allowed=False,
             action=denied_action,
             resource=denied_resource,
@@ -1096,14 +1150,22 @@ class McpPolicyProxy:
             "action": denied_action,
             "resource": denied_resource,
         }
+        if is_approval_required:
+            err_data["tool_name"] = tool_name
+            err_data["arguments"] = arguments
+            err_data["execution_mode"] = "require_human_approval"
         if parse_error_reason is not None:
             err_data["reason"] = parse_error_reason
         if proposed_id is not None:
             err_data["proposed_grant_id"] = proposed_id
         return _jsonrpc_error(
             msg.get("id"),
-            code=ACCESS_DENIED_ERROR_CODE,
-            message="Access denied by Agent RAC",
+            code=APPROVAL_REQUIRED_ERROR_CODE if is_approval_required else ACCESS_DENIED_ERROR_CODE,
+            message=(
+                "Human approval required by Agent RAC"
+                if is_approval_required
+                else "Access denied by Agent RAC"
+            ),
             data=err_data,
         )
 
@@ -1615,6 +1677,7 @@ class McpPolicyProxy:
 
 __all__ = [
     "ACCESS_DENIED_ERROR_CODE",
+    "APPROVAL_REQUIRED_ERROR_CODE",
     "HttpMcpTransport",
     "InMemoryMcpTransport",
     "McpPolicyProxy",

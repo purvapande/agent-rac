@@ -295,6 +295,46 @@
       margin-bottom: 12px;
       color: #cbd5e1;
     }
+
+    /* Resource Hierarchy Tree */
+    .tree-node { margin-bottom: 4px; }
+    .tree-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.55);
+    }
+    .tree-row:hover { border-color: #3b4c68; }
+    .tree-row.excluded-row { border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.05); }
+    .tree-row.protected-row { border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.05); }
+    .tree-left { display: flex; align-items: flex-start; gap: 8px; flex: 1; min-width: 240px; }
+    .tree-toggle {
+      width: 22px; height: 22px; padding: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 11px; flex-shrink: 0;
+    }
+    .tree-spacer { width: 22px; flex-shrink: 0; display: inline-block; text-align: center; color: var(--muted); }
+    .tree-children {
+      margin-left: 22px;
+      padding-left: 12px;
+      border-left: 1px dashed var(--border);
+      margin-top: 4px;
+    }
+    .tree-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .tree-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .badge.excluded { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .badge.protected { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+    .badge.inherited { background: rgba(99, 102, 241, 0.18); color: #a5b4fc; }
+    .badge.step-up { background: rgba(245, 158, 11, 0.22); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .badge.auto-allow { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .badge.mode-read { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .badge.mode-write { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .badge.mode-delete { background: rgba(239, 68, 68, 0.2); color: #f87171; }
   </style>
 </head>
 <body>
@@ -339,6 +379,7 @@
     <div class="tabs">
       <button class="tab-btn active" data-tab="queue" data-action="switchTab" data-arg="queue">Approval Queue</button>
       <button class="tab-btn" data-tab="active" data-action="switchTab" data-arg="active">Active Grants</button>
+      <button class="tab-btn" data-tab="tree" data-action="switchTab" data-arg="tree">Resource Tree</button>
       <button class="tab-btn" data-tab="history" data-action="switchTab" data-arg="history">History &amp; Time-Travel</button>
     </div>
 
@@ -354,6 +395,22 @@
         <button class="sm" data-action="refreshAll">Refresh</button>
       </div>
       <div id="active-list"></div>
+    </section>
+
+    <!-- Resource Hierarchy Tree -->
+    <section id="tab-tree" class="hidden">
+      <div class="card-header">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="tree-subject-filter" placeholder="Filter by agent (optional)..." data-input-action="loadTree" style="min-width: 240px;" />
+          <span style="font-size:12px;color:var(--muted);">Grant at root to inherit to standard children, or expand to grant individual leaves.</span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="sm" data-action="expandAllTree">Expand All</button>
+          <button class="sm" data-action="collapseAllTree">Collapse All</button>
+          <button class="sm" data-action="loadTree">Refresh</button>
+        </div>
+      </div>
+      <div id="tree-list"></div>
     </section>
 
     <!-- History & Time-Travel -->
@@ -511,16 +568,17 @@
 
   <!-- Propose Grant Modal -->
   <div id="propose-modal" class="modal-backdrop hidden">
-    <div class="modal" style="max-width:520px;">
+    <div class="modal" style="max-width:560px;">
       <div class="modal-header">
         <strong>Propose Permission Grant</strong>
         <button class="sm" data-action="closeProposeModal">Close</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <div id="prop-exclusion-callout" class="banner warn hidden"></div>
         <div class="field"><label>Agent ID</label><input id="prop-subject" placeholder="agent:billing-bot" /></div>
         <div class="field">
           <label>Action</label>
-          <select id="prop-action">
+          <select id="prop-action" data-change-action="syncPropExecMode">
             <option value="read">read</option><option value="propose">propose</option>
             <option value="execute">execute</option><option value="write">write</option>
             <option value="delete">delete</option><option value="admin">admin</option>
@@ -529,10 +587,18 @@
         <div class="field"><label>Resource</label><input id="prop-resource" placeholder="table/orders" /></div>
         <div class="field">
           <label>Risk Level</label>
-          <select id="prop-risk">
+          <select id="prop-risk" data-change-action="syncPropExecMode">
             <option value="low">low</option><option value="medium" selected>medium</option>
             <option value="high">high</option><option value="critical">critical</option>
           </select>
+        </div>
+        <div class="field">
+          <label>Execution Policy</label>
+          <select id="prop-exec-mode">
+            <option value="standing">Allow Automatically (Standing Grant within TTL)</option>
+            <option value="require_human_approval">Require Human Approval (Stop List — confirm every call)</option>
+          </select>
+          <div id="prop-exec-hint" style="font-size:11px;color:var(--muted);">Recommended for write/delete/high-risk: Require Human Approval.</div>
         </div>
         <div class="field"><label>Reasoning</label><input id="prop-reasoning" placeholder="Why does this agent need access?" /></div>
       </div>
@@ -579,6 +645,8 @@
 
   <script>
     let allGrants = [];
+    let treeRoots = [];
+    let collapsedNodes = new Set();
     let catalogTools = [];
     let scanRootConfigured = false;
     let csrfToken = '';
@@ -589,6 +657,15 @@
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function defaultExecModeFor(action, riskLevel) {
+      const a = String(action || '').toLowerCase();
+      const r = String(riskLevel || '').toLowerCase();
+      if (['write', 'delete', 'admin'].includes(a) || ['high', 'critical'].includes(r)) {
+        return 'require_human_approval';
+      }
+      return 'standing';
     }
 
     function showBanner(msg, type = 'success') {
@@ -654,9 +731,12 @@
 
     function switchTab(tab) {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-      ['queue', 'active', 'history'].forEach(t => {
+      ['queue', 'active', 'tree', 'history'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
       });
+      if (tab === 'tree') {
+        loadTree();
+      }
     }
 
     async function refreshAll() {
@@ -667,6 +747,9 @@
         renderQueue();
         renderActive();
         renderHistory();
+        if (!document.getElementById('tab-tree').classList.contains('hidden')) {
+          await loadTree();
+        }
       } catch (err) {
         showBanner(err.message, 'error');
       }
@@ -693,7 +776,12 @@
         </div>`;
         return;
       }
-      el.innerHTML = list.map(g => `
+      el.innerHTML = list.map(g => {
+        const defaultMode = g.execution_mode === 'require_human_approval'
+          ? 'require_human_approval'
+          : defaultExecModeFor(g.action, g.risk_level);
+        const recStepUp = defaultMode === 'require_human_approval';
+        return `
         <div class="grant-item">
           <div class="grant-meta">
             <div class="grant-title">
@@ -702,6 +790,7 @@
               <span class="mono-pill">${esc(g.subject)}</span>
               <span>${esc(g.action)}</span>
               <span class="mono-pill">${esc(g.resource)}</span>
+              ${recStepUp ? '<span class="badge step-up">Recommended: Require Human Approval</span>' : ''}
             </div>
             <div class="grant-sub">
               ${g.reasoning ? `<div>${esc(g.reasoning)}</div>` : ''}
@@ -709,6 +798,10 @@
             </div>
           </div>
           <div class="grant-actions">
+            <select class="sm grant-exec-select" data-grant-id="${esc(g.grant_id)}" style="padding:5px 7px;font-size:12px;" title="Execution Policy">
+              <option value="standing" ${defaultMode === 'standing' ? 'selected' : ''}>Allow Automatically</option>
+              <option value="require_human_approval" ${defaultMode === 'require_human_approval' ? 'selected' : ''}>Require Human Approval</option>
+            </select>
             <select class="sm grant-ttl-select" data-grant-id="${esc(g.grant_id)}" style="padding:5px 7px;font-size:12px;">
               <option value="">Indefinite</option>
               <option value="900">15m TTL</option>
@@ -719,7 +812,8 @@
             <button class="danger sm" data-action="rejectGrant" data-arg="${esc(g.grant_id)}">Reject</button>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     function renderActive() {
@@ -732,11 +826,15 @@
         el.innerHTML = `<div class="card empty-state"><h3>No active grants</h3><p>Approved grants appear here and are enforced immediately.</p></div>`;
         return;
       }
-      el.innerHTML = list.map(g => `
+      el.innerHTML = list.map(g => {
+        const isStepUp = g.execution_mode === 'require_human_approval';
+        return `
         <div class="grant-item">
           <div class="grant-meta">
             <div class="grant-title">
-              <span class="badge approved">active</span>
+              ${isStepUp
+                ? '<span class="badge step-up">Active · Requires Human Approval</span>'
+                : '<span class="badge auto-allow">Active · Auto-Allow</span>'}
               <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
               <span class="mono-pill">${esc(g.subject)}</span>
               <span>${esc(g.action)}</span>
@@ -753,7 +851,8 @@
             <button class="danger sm" data-action="revokeGrant" data-arg="${esc(g.grant_id)}">Revoke</button>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     function renderHistory() {
@@ -789,10 +888,147 @@
       `).join('');
     }
 
+    // ── Resource Hierarchy Tree (§5a / §5b) ───────────────────────────────
+    async function loadTree() {
+      const subj = (document.getElementById('tree-subject-filter')?.value || '').trim();
+      const qs = subj ? `?subject=${encodeURIComponent(subj)}` : '';
+      try {
+        const data = await api(`/api/resources/tree${qs}`);
+        treeRoots = data.roots || [];
+        renderTree();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function countStandardDescendants(node) {
+      let total = 0;
+      for (const ch of (node.children || [])) {
+        if (!ch.protected && ch.category !== 'secret' && !ch.excluded_from_parent) {
+          total += 1;
+        }
+        total += countStandardDescendants(ch);
+      }
+      return total;
+    }
+
+    function toolModeBadge(mode) {
+      if (!mode) return '';
+      const m = String(mode).toLowerCase();
+      const cls = m === 'read' ? 'mode-read' : (m === 'delete' || m === 'admin' ? 'mode-delete' : 'mode-write');
+      return `<span class="badge ${cls}">${esc(m)}</span>`;
+    }
+
+    function renderTreeNode(node) {
+      const hasChildren = (node.children || []).length > 0;
+      const isCollapsed = collapsedNodes.has(node.resource);
+      const activeDirect = (node.direct_grants || []).filter(g => g.status === 'approved');
+      const isSecretRoot = node.category === 'secret' && hasChildren;
+      const rowCls = node.protected
+        ? 'tree-row protected-row'
+        : (node.excluded_from_parent ? 'tree-row excluded-row' : 'tree-row');
+
+      let badges = `<span class="badge">${esc(node.sensitivity)}</span>`;
+      if (node.tool_mode) badges += toolModeBadge(node.tool_mode);
+
+      for (const dg of activeDirect) {
+        const isStepUp = dg.execution_mode === 'require_human_approval';
+        badges += isStepUp
+          ? `<span class="badge step-up">${esc(dg.action)} · Requires Human Approval</span>`
+          : `<span class="badge auto-allow">${esc(dg.action)} · Auto-Allow</span>`;
+      }
+
+      let subtext = '';
+      if (node.protected) {
+        badges += `<span class="badge protected">Protected · Write Blocked</span>`;
+        subtext = `Protected by the <code>no-audit-tampering</code> safety rule. Agents can never write or delete this resource, even when access is granted on the parent database.`;
+      } else if (node.excluded_from_parent) {
+        badges += `<span class="badge excluded">Excluded · Higher Sensitivity (${esc(node.sensitivity)})</span>`;
+        subtext = `Not covered by parent grant on <code>${esc(node.resource.rsplit ? node.resource : node.resource.split('/').slice(0, -1).join('/'))}</code>. Granting a folder never automatically exposes restricted files or secrets. Approve this item explicitly if needed.`;
+      } else if (node.inherited_from) {
+        badges += `<span class="badge inherited">Inherited · ${esc(node.inherited_action)}</span>`;
+        subtext = `Covered by <code>${esc(node.inherited_action)}</code> grant on <code>${esc(node.inherited_from)}</code> (until <code>${esc(node.inherited_until || 'Indefinite')}</code>).`;
+      } else if (isSecretRoot) {
+        subtext = `Secrets never inherit automatically. Expand this group to approve individual secret keys one by one.`;
+      }
+
+      const excludedList = (node.excluded_descendants || []).join(',');
+      const stdCount = countStandardDescendants(node);
+      const grantBtnLabel = node.excluded_from_parent
+        ? 'Grant Explicitly'
+        : (hasChildren && !isSecretRoot ? 'Grant at Root' : '+ Propose');
+
+      const actionsHtml = isSecretRoot
+        ? `<span style="font-size:11px;color:var(--muted);">Expand to grant keys individually</span>`
+        : `<button class="sm" data-action="openProposeForResource" data-arg="${esc(node.resource)}" data-excluded="${esc(excludedList)}" data-stdcount="${stdCount}">${esc(grantBtnLabel)}</button>`;
+
+      return `
+        <div class="tree-node">
+          <div class="${rowCls}">
+            <div class="tree-left">
+              ${hasChildren
+                ? `<button class="tree-toggle" data-action="toggleTreeNode" data-arg="${esc(node.resource)}">${isCollapsed ? '▶' : '▼'}</button>`
+                : `<span class="tree-spacer">•</span>`}
+              <div>
+                <div class="grant-title" style="font-size:13px;">
+                  <span class="mono-pill">${esc(node.resource)}</span>
+                  ${badges}
+                </div>
+                ${subtext ? `<div class="tree-sub">${subtext}</div>` : ''}
+              </div>
+            </div>
+            <div class="tree-actions">${actionsHtml}</div>
+          </div>
+          ${hasChildren && !isCollapsed
+            ? `<div class="tree-children">${node.children.map(ch => renderTreeNode(ch)).join('')}</div>`
+            : ''}
+        </div>
+      `;
+    }
+
+    function renderTree() {
+      const el = document.getElementById('tree-list');
+      if (!treeRoots.length) {
+        el.innerHTML = `<div class="card empty-state">
+          <h3>No resources in graph yet</h3>
+          <p>Click <strong>Load Sample Agent</strong> or <strong>+ Onboard Agent</strong> to populate the resource hierarchy.</p>
+        </div>`;
+        return;
+      }
+      el.innerHTML = treeRoots.map(r => renderTreeNode(r)).join('');
+    }
+
+    function toggleTreeNode(resKey) {
+      if (collapsedNodes.has(resKey)) collapsedNodes.delete(resKey);
+      else collapsedNodes.add(resKey);
+      renderTree();
+    }
+
+    function expandAllTree() {
+      collapsedNodes.clear();
+      renderTree();
+    }
+
+    function collapseAllTree() {
+      function collect(nodes) {
+        for (const n of nodes) {
+          if ((n.children || []).length) {
+            collapsedNodes.add(n.resource);
+            collect(n.children);
+          }
+        }
+      }
+      collect(treeRoots);
+      renderTree();
+    }
+
     async function approveGrant(id) {
       const ttlEl = Array.from(document.querySelectorAll('.grant-ttl-select')).find(el => el.dataset.grantId === id);
+      const execEl = Array.from(document.querySelectorAll('.grant-exec-select')).find(el => el.dataset.grantId === id);
       const ttlVal = ttlEl ? ttlEl.value : '';
-      const body = ttlVal ? { ttl_seconds: Number(ttlVal) } : {};
+      const body = {};
+      if (ttlVal) body.ttl_seconds = Number(ttlVal);
+      if (execEl && execEl.value) body.execution_mode = execEl.value;
       try {
         await api(`/api/grants/${id}/approve`, { method: 'POST', body: JSON.stringify(body) });
         showBanner('Grant approved and active.', 'success');
@@ -863,9 +1099,13 @@
           body: JSON.stringify({ agent_id, action, resource, at }),
         });
         const out = document.getElementById('sim-result');
-        out.innerHTML = res.allowed
-          ? `<span style="color:var(--green)">ALLOW</span> — ${esc(res.agent_id)} can ${esc(res.action)} ${esc(res.resource)}`
-          : `<span style="color:var(--red)">DENY</span> — ${esc(res.agent_id)} cannot ${esc(res.action)} ${esc(res.resource)}`;
+        if (res.decision === 'approval_required') {
+          out.innerHTML = `<span style="color:var(--amber)">APPROVAL REQUIRED</span> — ${esc(res.agent_id)} requires human click to ${esc(res.action)} ${esc(res.resource)}`;
+        } else if (res.allowed) {
+          out.innerHTML = `<span style="color:var(--green)">ALLOW</span> — ${esc(res.agent_id)} can ${esc(res.action)} ${esc(res.resource)}`;
+        } else {
+          out.innerHTML = `<span style="color:var(--red)">DENY</span> — ${esc(res.agent_id)} cannot ${esc(res.action)} ${esc(res.resource)}`;
+        }
       } catch (err) {
         showBanner(err.message, 'error');
       }
@@ -883,7 +1123,38 @@
     }
 
     // Propose modal
-    function openProposeModal() { document.getElementById('propose-modal').classList.remove('hidden'); }
+    function syncPropExecMode() {
+      const action = document.getElementById('prop-action').value;
+      const risk = document.getElementById('prop-risk').value;
+      document.getElementById('prop-exec-mode').value = defaultExecModeFor(action, risk);
+    }
+
+    function openProposeModal() {
+      const callout = document.getElementById('prop-exclusion-callout');
+      callout.classList.add('hidden');
+      callout.textContent = '';
+      syncPropExecMode();
+      document.getElementById('propose-modal').classList.remove('hidden');
+    }
+
+    function openProposeForResource(resource, excludedCsv, stdCount) {
+      document.getElementById('prop-resource').value = resource || '';
+      const subjFilter = (document.getElementById('tree-subject-filter')?.value || '').trim();
+      if (subjFilter && !document.getElementById('prop-subject').value.trim()) {
+        document.getElementById('prop-subject').value = subjFilter;
+      }
+      const callout = document.getElementById('prop-exclusion-callout');
+      const excluded = (excludedCsv || '').split(',').map(s => s.trim()).filter(Boolean);
+      if (excluded.length) {
+        callout.innerHTML = `This grant covers <strong>${Number(stdCount) || 0}</strong> standard items under <code>${esc(resource)}</code>. <strong>${excluded.length}</strong> sensitive/protected item(s) (<code>${esc(excluded.join(', '))}</code>) are automatically excluded and will remain denied unless approved individually.`;
+        callout.classList.remove('hidden');
+      } else {
+        callout.classList.add('hidden');
+      }
+      syncPropExecMode();
+      document.getElementById('propose-modal').classList.remove('hidden');
+    }
+
     function closeProposeModal() { document.getElementById('propose-modal').classList.add('hidden'); }
     async function submitProposal() {
       try {
@@ -894,6 +1165,7 @@
             action: document.getElementById('prop-action').value,
             resource: document.getElementById('prop-resource').value.trim(),
             risk_level: document.getElementById('prop-risk').value,
+            execution_mode: document.getElementById('prop-exec-mode').value,
             reasoning: document.getElementById('prop-reasoning').value.trim() || null,
           }),
         });
@@ -1175,6 +1447,11 @@
       else if (act === 'rejectGrant') rejectGrant(arg);
       else if (act === 'revokeGrant') revokeGrant(arg);
       else if (act === 'viewLineage') viewLineage(arg);
+      else if (act === 'toggleTreeNode') toggleTreeNode(arg);
+      else if (act === 'expandAllTree') expandAllTree();
+      else if (act === 'collapseAllTree') collapseAllTree();
+      else if (act === 'loadTree') loadTree();
+      else if (act === 'openProposeForResource') openProposeForResource(arg, btn.dataset.excluded || '', btn.dataset.stdcount || '0');
     });
     document.addEventListener('change', (ev) => {
       const el = ev.target.closest('[data-change-action]');
@@ -1182,6 +1459,7 @@
       const act = el.dataset.changeAction;
       if (act === 'toggleFunc') toggleFunc(el.dataset.arg, el.checked);
       else if (act === 'toggleDir') toggleDir(el.dataset.arg, el.checked);
+      else if (act === 'syncPropExecMode') syncPropExecMode();
     });
     document.addEventListener('input', (ev) => {
       const el = ev.target.closest('[data-input-action]');
@@ -1189,6 +1467,7 @@
       const act = el.dataset.inputAction;
       if (act === 'renderActive') renderActive();
       else if (act === 'renderHistory') renderHistory();
+      else if (act === 'loadTree') loadTree();
     });
 
     initSession();

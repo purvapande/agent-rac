@@ -21,6 +21,7 @@ from .access_tuples import (
 from .audit import AuditEventType, write_audit_event
 from .exceptions import PermissionInvariantViolation
 from .grants import (
+    ExecutionMode,
     GrantNode,
     GrantStatus,
     GrantStore,
@@ -135,6 +136,7 @@ __all__ = [
     "DiscoveredResource",
     "DiscoveryReport",
     "Ed25519Signer",
+    "ExecutionMode",
     "ExpiredTokenError",
     "GrantNode",
     "GrantStatus",
