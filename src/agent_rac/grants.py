@@ -10,6 +10,7 @@ reconstruct historical access decisions accurately.
 from __future__ import annotations
 
 import logging
+import unicodedata
 import uuid
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -476,7 +477,8 @@ class GrantStore:
         from .hierarchy import materialize_resource_hierarchy
 
         try:
-            materialize_resource_hierarchy(self._store, norm_resource)
+            # E3: proposals never declare MCP tool modes (only approvals may).
+            materialize_resource_hierarchy(self._store, norm_resource, declare_tool_mode=False)
         except Exception:
             logger.debug("Skipping hierarchy materialization for %r", norm_resource, exc_info=True)
         node = self.get_grant(grant_id)
@@ -648,9 +650,28 @@ class GrantStore:
             )
 
         self._add_quads_atomic(quads, check_invariants=True)
+        self._materialize_approved_resource(existing.resource, signed=eff_signer is not None)
         updated = self.get_grant(grant_id)
         assert updated is not None
         return updated
+
+    def _materialize_approved_resource(self, resource: str, *, signed: bool) -> None:
+        """Materialise hierarchy for an approved grant, declaring MCP tool modes (E3).
+
+        Tool modes are declared only by approvals; when signed approvals are required,
+        only by signed approvals.
+        """
+        from .hierarchy import materialize_resource_hierarchy
+
+        require_signed, _, _ = self._graph._resolve_signature_policy()
+        try:
+            materialize_resource_hierarchy(
+                self._graph.store,
+                resource,
+                declare_tool_mode=(signed or not require_signed),
+            )
+        except Exception:
+            logger.debug("Skipping hierarchy materialization for %r", resource, exc_info=True)
 
     def reject_grant(
         self,
@@ -1024,9 +1045,7 @@ class GrantStore:
                 ]
             )
         self._add_quads_atomic(quads, check_invariants=True)
-        from .hierarchy import materialize_resource_hierarchy
-
-        materialize_resource_hierarchy(self._graph.store, new_resource)
+        self._materialize_approved_resource(new_resource, signed=eff_signer is not None)
         if existing.status == GrantStatus.APPROVED and eff_signer is not None:
             self._record_signed_revocation(existing.grant_id, eff_signer, now)
         created = self.get_grant(new_id)
@@ -1363,14 +1382,36 @@ class GrantStore:
             can_inherit_from_parent,
             get_declared_tool_mode,
             get_tool_mode,
+            is_protected_control_plane,
+            validate_request_resource,
         )
+        from .invariants import _is_human_subject
 
-        # C9: Reject path traversal segments directly in can_act / evaluate_access
-        clean_res = (resource or "").strip()
-        if not clean_res or ".." in clean_res.split("/"):
+        # C9/E4/E12: strict validation. Traversal (also percent-encoded, double-encoded or
+        # fullwidth), empty segments, control/surrogate/format characters, and categories
+        # that are not an exact lowercase known prefix are denied, never normalised.
+        clean_res = validate_request_resource(resource)
+        if clean_res is None or ".." in clean_res.split("/"):
             return "deny"
 
-        norm_subject = _normalize_subject(subject)
+        # E4: subjects carrying control/surrogate/format characters are denied outright
+        # (never silently stripped into a different, valid subject).
+        if not isinstance(subject, str) or any(
+            unicodedata.category(ch) in ("Cc", "Cs", "Cf", "Co", "Cn", "Zl", "Zp") for ch in subject
+        ):
+            return "deny"
+        try:
+            norm_subject = _normalize_subject(subject)
+        except (ValueError, TypeError, UnicodeError):
+            return "deny"
+        # E8: agents can never write/delete/admin protected control-plane resources
+        # (audit tables, rac_grants, approvals, revocations, signing_keys, permissions/*).
+        if (
+            action.rank >= ActionTier.WRITE.rank
+            and not _is_human_subject(norm_subject)
+            and is_protected_control_plane(clean_res)
+        ):
+            return "deny"
         require_signed, trusted_keys, max_ttl = self._graph._resolve_signature_policy()
         revoked_map: dict[str, datetime | None] = {}
         store_id: str | None = None
@@ -1472,7 +1513,27 @@ class GrantStore:
         on_behalf_of: str | None = None,
         at: datetime | None = None,
     ) -> str:
-        """Evaluate access returning ``'allow'``, ``'approval_required'``, or ``'deny'``."""
+        """Evaluate access returning ``'allow'``, ``'approval_required'``, or ``'deny'``.
+
+        Malformed input (control characters, lone surrogates, invalid resource keys or
+        subjects) yields ``'deny'`` rather than an exception (E4).
+        """
+        try:
+            return self._evaluate_access_unchecked(
+                agent, action, resource, on_behalf_of=on_behalf_of, at=at
+            )
+        except (ValueError, TypeError, UnicodeError):
+            return "deny"
+
+    def _evaluate_access_unchecked(
+        self,
+        agent: str,
+        action: str | ActionTier,
+        resource: str,
+        *,
+        on_behalf_of: str | None,
+        at: datetime | None,
+    ) -> str:
         t = _ensure_utc(at or _utcnow())
         req_action = normalize_action(action)
         agent_decision = self._subject_decision_at(agent, req_action, resource, t)

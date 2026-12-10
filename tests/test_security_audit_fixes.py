@@ -341,8 +341,8 @@ def test_a11_sparql_injection_in_can_and_can_act_blocked(oxigraph_tmp_path: Path
     pg = PermissionGraph()
     payload = "table/orders> . } UNION { ?s ?p ?o . } #"
 
-    with pytest.raises(ValueError, match="disallowed IRI characters"):
-        pg.can("user:alice", "read", payload)
+    # E4 (round 4): malformed resources fail closed with a deny instead of raising
+    assert pg.can("user:alice", "read", payload) is False
 
     _grant_approved(pg, "agent:bot", "read", payload)
     # on_behalf_of fallback must fail closed (False), never crash or bypass

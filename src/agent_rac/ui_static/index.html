@@ -944,7 +944,7 @@
         subtext = `Protected by the <code>no-audit-tampering</code> safety rule. Agents can never write or delete this resource, even when access is granted on the parent database.`;
       } else if (node.excluded_from_parent) {
         badges += `<span class="badge excluded">Excluded · Higher Sensitivity (${esc(node.sensitivity)})</span>`;
-        subtext = `Not covered by parent grant on <code>${esc(node.resource.rsplit ? node.resource : node.resource.split('/').slice(0, -1).join('/'))}</code>. Granting a folder never automatically exposes restricted files or secrets. Approve this item explicitly if needed.`;
+        subtext = `Not covered by parent grant on <code>${esc(node.resource.rsplit ? node.resource : node.resource.split('/').slice(0, -1).join('/'))}</code>. Items whose names look sensitive (restricted files, credentials, secrets) are excluded from folder grants on a best-effort, name-based basis; this is not a guarantee. Approve this item explicitly if needed.`;
       } else if (node.inherited_from) {
         badges += `<span class="badge inherited">Inherited · ${esc(node.inherited_action)}</span>`;
         subtext = `Covered by <code>${esc(node.inherited_action)}</code> grant on <code>${esc(node.inherited_from)}</code> (until <code>${esc(node.inherited_until || 'Indefinite')}</code>).`;
@@ -1146,7 +1146,7 @@
       const callout = document.getElementById('prop-exclusion-callout');
       const excluded = (excludedCsv || '').split(',').map(s => s.trim()).filter(Boolean);
       if (excluded.length) {
-        callout.innerHTML = `This grant covers <strong>${Number(stdCount) || 0}</strong> standard items under <code>${esc(resource)}</code>. <strong>${excluded.length}</strong> sensitive/protected item(s) (<code>${esc(excluded.join(', '))}</code>) are automatically excluded and will remain denied unless approved individually.`;
+        callout.innerHTML = `This grant covers <strong>${Number(stdCount) || 0}</strong> standard items under <code>${esc(resource)}</code>. <strong>${excluded.length}</strong> item(s) detected as sensitive/protected by name (<code>${esc(excluded.join(', '))}</code>) are excluded and will remain denied unless approved individually. Detection is best-effort and name-based, so review the folder contents before granting.`;
         callout.classList.remove('hidden');
       } else {
         callout.classList.add('hidden');
