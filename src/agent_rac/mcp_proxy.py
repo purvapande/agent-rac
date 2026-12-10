@@ -27,9 +27,13 @@ import inspect
 import json
 import logging
 import posixpath
+import queue
 import subprocess
 import sys
 import threading
+import time
+import unicodedata
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, Self, TextIO, runtime_checkable
@@ -52,7 +56,13 @@ logger = logging.getLogger(__name__)
 ACCESS_DENIED_ERROR_CODE = -32003
 APPROVAL_REQUIRED_ERROR_CODE = -32004
 INVALID_REQUEST_ERROR_CODE = -32600
+INTERNAL_ERROR_CODE = -32603
 PARSE_ERROR_CODE = -32700
+
+# B21: maximum JSON nesting depth accepted from clients or upstream servers.
+MAX_JSON_DEPTH = 64
+# B21: maximum upstream HTTP response body size (bytes).
+MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024
 
 ProxyMode = Literal["enforce", "shadow"]
 ProxyOutcome = Literal[
@@ -86,6 +96,95 @@ class McpProxyEvent(BaseModel):
     proposed_grant_id: str | None = None
     hidden_tools: list[str] = Field(default_factory=list)
     reason: str | None = None
+
+
+# ── Input hygiene helpers (E4, B21) ────────────────────────────────────────
+
+
+def _has_unsafe_chars(value: str) -> bool:
+    """Return True if *value* contains C0/C1 controls, DEL, lone surrogates, or bidi overrides."""
+    for ch in value:
+        o = ord(ch)
+        if o < 0x20 or 0x7F <= o <= 0x9F:
+            return True
+        if 0xD800 <= o <= 0xDFFF:
+            return True
+        if 0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069:
+            return True
+    return False
+
+
+def _json_value_exceeds_depth(obj: Any, max_depth: int = MAX_JSON_DEPTH) -> bool:
+    """Iteratively check whether a decoded JSON value nests deeper than *max_depth*."""
+    stack: list[tuple[Any, int]] = [(obj, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, dict):
+            children: Any = cur.values()
+        elif isinstance(cur, (list, tuple)):
+            children = cur
+        else:
+            continue
+        if depth > max_depth:
+            return True
+        for child in children:
+            if isinstance(child, (dict, list, tuple)):
+                stack.append((child, depth + 1))
+    return False
+
+
+def _json_text_exceeds_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> bool:
+    """Scan raw JSON text (without parsing) and report nesting deeper than *max_depth*."""
+    if text.count("[") + text.count("{") <= max_depth:
+        return False
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+def _loads_bounded(text: str) -> Any:
+    """``json.loads`` with a nesting-depth limit (raises ``ValueError`` when exceeded)."""
+    if _json_text_exceeds_depth(text):
+        msg = f"JSON nesting exceeds maximum depth ({MAX_JSON_DEPTH})"
+        raise ValueError(msg)
+    try:
+        return json.loads(text)
+    except RecursionError as exc:
+        msg = f"JSON nesting exceeds maximum depth ({MAX_JSON_DEPTH})"
+        raise ValueError(msg) from exc
+
+
+def _combine_alternative_decisions(decisions: Sequence[str]) -> str:
+    """Combine decisions for alternative names of the SAME target (E1).
+
+    Most restrictive matching grant wins: any ``approval_required`` beats any ``allow``;
+    ``deny`` here only means "no candidate grant matched", so it is the fallback.
+    Unknown decision strings fail closed.
+    """
+    if any(d not in ("allow", "approval_required", "deny") for d in decisions):
+        return "deny"
+    if "approval_required" in decisions:
+        return "approval_required"
+    if "allow" in decisions:
+        return "allow"
+    return "deny"
 
 
 # ── Transports ─────────────────────────────────────────────────────────────
@@ -169,9 +268,33 @@ class StdioMcpTransport:
             raise ValueError(msg)
         self._cwd = cwd
         self._env = dict(env) if env is not None else None
+        if timeout is not None and timeout <= 0:
+            msg = "timeout must be positive or None"
+            raise ValueError(msg)
         self._timeout = timeout
         self._process: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._stderr_tail: deque[str] = deque(maxlen=50)
+
+    @staticmethod
+    def _pump_stdout(stream: TextIO, out: queue.Queue[str | None]) -> None:
+        try:
+            for line in stream:
+                out.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            out.put(None)
+
+    @staticmethod
+    def _pump_stderr(stream: TextIO, tail: deque[str]) -> None:
+        # Drain stderr continuously so a chatty upstream can never block on a full pipe.
+        try:
+            for line in stream:
+                tail.append(line[:2000])
+        except (OSError, ValueError):
+            pass
 
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._process is None or self._process.poll() is not None:
@@ -184,8 +307,22 @@ class StdioMcpTransport:
                 env=self._env,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 bufsize=1,
             )
+            self._lines = queue.Queue()
+            self._stderr_tail = deque(maxlen=50)
+            assert self._process.stdout is not None and self._process.stderr is not None
+            threading.Thread(
+                target=self._pump_stdout,
+                args=(self._process.stdout, self._lines),
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._pump_stderr,
+                args=(self._process.stderr, self._stderr_tail),
+                daemon=True,
+            ).start()
         return self._process
 
     def send(self, message: dict[str, Any]) -> dict[str, Any] | None:
@@ -201,15 +338,25 @@ class StdioMcpTransport:
                 return None
 
             expected_id = message["id"]
+            lines = self._lines
+            deadline = None if self._timeout is None else time.monotonic() + self._timeout
             while True:
-                line = proc.stdout.readline()
-                if line == "":
-                    stderr_text = ""
-                    if proc.stderr is not None:
-                        try:
-                            stderr_text = proc.stderr.read().strip()
-                        except OSError:
-                            stderr_text = ""
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    msg = f"Upstream MCP stdio server did not respond within {self._timeout}s"
+                    raise TimeoutError(msg)
+                try:
+                    line = lines.get(timeout=remaining)
+                except queue.Empty:
+                    msg = f"Upstream MCP stdio server did not respond within {self._timeout}s"
+                    raise TimeoutError(msg) from None
+                if line is None:
+                    lines.put(None)  # keep EOF visible to later callers
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    stderr_text = "".join(self._stderr_tail).strip()[-2000:]
                     msg = (
                         f"Upstream MCP stdio process exited before responding "
                         f"(returncode={proc.poll()}, stderr={stderr_text!r})"
@@ -218,7 +365,11 @@ class StdioMcpTransport:
                 stripped = line.strip()
                 if not stripped:
                     continue
-                parsed = json.loads(stripped)
+                try:
+                    parsed = _loads_bounded(stripped)
+                except ValueError:
+                    logger.warning("Ignoring unparseable or too deeply nested upstream MCP line")
+                    continue
                 # Ignore unsolicited server notifications or mismatched IDs (B11)
                 if not isinstance(parsed, dict) or "id" not in parsed:
                     continue
@@ -325,6 +476,22 @@ class HttpMcpTransport:
             "Accept": "application/json, text/event-stream",
             **(dict(headers) if headers else {}),
         }
+        # B21: reject non-ASCII / control characters in header names or values (e.g. a bearer
+        # token) with a clear ValueError instead of a UnicodeEncodeError at request time.
+        for h_name, h_val in self._headers.items():
+            if (
+                not isinstance(h_name, str)
+                or not isinstance(h_val, str)
+                or not h_name.isascii()
+                or not h_val.isascii()
+                or _has_unsafe_chars(h_name)
+                or _has_unsafe_chars(h_val)
+            ):
+                msg = f"HTTP header {h_name!r} must be a printable ASCII string"
+                raise ValueError(msg)
+        if timeout is None or timeout <= 0:
+            msg = "timeout must be a positive number of seconds"
+            raise ValueError(msg)
         self._timeout = timeout
         self._client = client
         self._owns_client = client is None
@@ -342,26 +509,76 @@ class HttpMcpTransport:
         return self._async_client
 
     @staticmethod
-    def _decode_response(response: httpx.Response) -> dict[str, Any] | None:
+    def _decode_body(response: httpx.Response, body: bytes) -> dict[str, Any] | None:
         response.raise_for_status()
-        if response.status_code in (202, 204) or not response.content.strip():
+        if response.status_code in (202, 204) or not body.strip():
             return None
         content_type = response.headers.get("content-type", "").lower()
+        text = body.decode("utf-8", errors="replace")
         if "text/event-stream" in content_type:
-            return _parse_sse_jsonrpc(response.text)
-        return response.json()
+            if _json_text_exceeds_depth(text):
+                msg = f"Upstream response exceeds maximum JSON depth ({MAX_JSON_DEPTH})"
+                raise ValueError(msg)
+            return _parse_sse_jsonrpc(text)
+        return _loads_bounded(text)
+
+    def _timeout_error(self) -> TimeoutError:
+        return TimeoutError(f"Upstream MCP HTTP server did not respond within {self._timeout}s")
+
+    @staticmethod
+    def _append_chunk(buf: bytearray, chunk: bytes) -> None:
+        buf.extend(chunk)
+        if len(buf) > MAX_HTTP_RESPONSE_BYTES:
+            msg = f"Upstream response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+            raise ValueError(msg)
 
     def send(self, message: dict[str, Any]) -> dict[str, Any] | None:
-        resp = self._get_client().post(self.url, json=message, headers=self._headers)
+        # B21: the configured timeout bounds the WHOLE exchange (not only each socket read),
+        # so a slow-drip upstream cannot hold the proxy indefinitely.
+        deadline = time.monotonic() + self._timeout
+        body = bytearray()
+        try:
+            with self._get_client().stream(
+                "POST",
+                self.url,
+                json=message,
+                headers=self._headers,
+                timeout=self._timeout,
+            ) as resp:
+                for chunk in resp.iter_bytes():
+                    self._append_chunk(body, chunk)
+                    if time.monotonic() > deadline:
+                        raise self._timeout_error()
+        except httpx.TimeoutException as exc:
+            raise self._timeout_error() from exc
+        if time.monotonic() > deadline:
+            raise self._timeout_error()
         if "id" not in message and resp.status_code in (202, 204):
             return None
-        return self._decode_response(resp)
+        return self._decode_body(resp, bytes(body))
+
+    async def _send_async_unbounded(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        body = bytearray()
+        async with self._get_async_client().stream(
+            "POST",
+            self.url,
+            json=message,
+            headers=self._headers,
+            timeout=self._timeout,
+        ) as resp:
+            async for chunk in resp.aiter_bytes():
+                self._append_chunk(body, chunk)
+        if "id" not in message and resp.status_code in (202, 204):
+            return None
+        return self._decode_body(resp, bytes(body))
 
     async def send_async(self, message: dict[str, Any]) -> dict[str, Any] | None:
-        resp = await self._get_async_client().post(self.url, json=message, headers=self._headers)
-        if "id" not in message and resp.status_code in (202, 204):
-            return None
-        return self._decode_response(resp)
+        try:
+            return await asyncio.wait_for(
+                self._send_async_unbounded(message), timeout=self._timeout
+            )
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise self._timeout_error() from exc
 
     def close(self) -> None:
         if self._client is not None and self._owns_client:
@@ -712,7 +929,26 @@ class McpPolicyProxy:
         if self._audit_hook is not None:
             self._audit_hook(event)
 
+    @staticmethod
+    def _unsafe_policy_input(*values: str | None) -> bool:
+        """E4: any non-string, control-char, DEL, lone-surrogate or bidi input is denied."""
+        for v in values:
+            if v is None:
+                continue
+            if not isinstance(v, str) or _has_unsafe_chars(v):
+                return True
+        return False
+
     def _can_act(
+        self,
+        action: str,
+        resource: str,
+        *,
+        on_behalf_of: str | None = None,
+    ) -> bool:
+        return self._evaluate_access(action, resource, on_behalf_of=on_behalf_of) == "allow"
+
+    def _raw_can_act(
         self,
         action: str,
         resource: str,
@@ -740,16 +976,39 @@ class McpPolicyProxy:
         *,
         on_behalf_of: str | None = None,
     ) -> str:
-        if hasattr(self._graph, "evaluate_access"):
-            return str(
-                self._graph.evaluate_access(
-                    self.agent_id,
-                    action,
-                    resource,
-                    on_behalf_of=on_behalf_of,
+        """Return ``'allow'``, ``'approval_required'`` or ``'deny'`` (fail closed on any error)."""
+        if not any(hasattr(self._graph, m) for m in ("evaluate_access", "can_act", "can")):
+            msg = "graph must implement can_act() or can()"
+            raise TypeError(msg)
+        if self._unsafe_policy_input(action, resource, on_behalf_of):
+            return "deny"
+        try:
+            if hasattr(self._graph, "evaluate_access"):
+                decision = str(
+                    self._graph.evaluate_access(
+                        self.agent_id,
+                        action,
+                        resource,
+                        on_behalf_of=on_behalf_of,
+                    )
                 )
+            else:
+                decision = (
+                    "allow"
+                    if self._raw_can_act(action, resource, on_behalf_of=on_behalf_of)
+                    else "deny"
+                )
+        except Exception:
+            logger.warning(
+                "RAC MCP policy evaluation failed for %r on %r; denying (fail-closed)",
+                action,
+                resource,
+                exc_info=True,
             )
-        return "allow" if self._can_act(action, resource, on_behalf_of=on_behalf_of) else "deny"
+            return "deny"
+        if decision not in ("allow", "approval_required", "deny"):
+            return "deny"
+        return decision
 
     def _can_execute_tool(
         self,
@@ -771,17 +1030,40 @@ class McpPolicyProxy:
         on_behalf_of: str | None = None,
     ) -> str:
         """Return ``'allow'``, ``'approval_required'``, or ``'deny'`` for an MCP tool."""
+        if not isinstance(tool_name, str) or not tool_name.strip() or _has_unsafe_chars(tool_name):
+            return "deny"
         server_res = f"mcp/{self.server_name}/{tool_name}"
         short_res = f"mcp/{tool_name}"
+        # E1: evaluate EVERY candidate resource and combine (most restrictive wins), so a
+        # standing grant on one alias (e.g. ``mcp/*``) can never override an
+        # ``approval_required`` grant on another (e.g. ``mcp/github/merge_pull_request``).
         d1 = self._evaluate_access("execute", server_res, on_behalf_of=on_behalf_of)
-        if d1 == "allow":
-            return "allow"
         d2 = self._evaluate_access("execute", short_res, on_behalf_of=on_behalf_of)
-        if d2 == "allow":
-            return "allow"
-        if d1 == "approval_required" or d2 == "approval_required":
-            return "approval_required"
-        return "deny"
+        decision = _combine_alternative_decisions([d1, d2])
+        if decision == "deny":
+            return decision
+        # Case / compatibility-normalised spellings of the tool name may only make the
+        # decision MORE restrictive: an approval grant on ``merge_pull_request`` also covers a
+        # call to ``MERGE_PULL_REQUEST`` but a standing grant on one spelling never allows another.
+        for alias in self._restrictive_tool_aliases(tool_name):
+            for res in (f"mcp/{self.server_name}/{alias}", f"mcp/{alias}"):
+                if self._evaluate_access("execute", res, on_behalf_of=on_behalf_of) == (
+                    "approval_required"
+                ):
+                    return "approval_required"
+        return decision
+
+    @staticmethod
+    def _restrictive_tool_aliases(tool_name: str) -> list[str]:
+        aliases: list[str] = []
+        for cand in (
+            tool_name.lower(),
+            unicodedata.normalize("NFKC", tool_name),
+            unicodedata.normalize("NFKC", tool_name).casefold(),
+        ):
+            if cand != tool_name and cand not in aliases and not _has_unsafe_chars(cand):
+                aliases.append(cand)
+        return aliases
 
     @staticmethod
     def _sanitize_proposal_text(raw: str) -> str:
@@ -817,7 +1099,10 @@ class McpPolicyProxy:
         norm_subject = _normalize_subject(self.agent_id)
 
         if hasattr(self._graph, "list_grants"):
-            existing = self._graph.list_grants(status="proposed", subject=self.agent_id)
+            try:
+                existing = self._graph.list_grants(status="proposed", subject=self.agent_id)
+            except ValueError:
+                return None
             for grant in existing:
                 if (
                     grant.subject == norm_subject
@@ -826,16 +1111,21 @@ class McpPolicyProxy:
                 ):
                     return grant.grant_id
 
-        created = self._graph.propose_grant(
-            self.agent_id,
-            norm_action,
-            norm_resource,
-            proposed_by="mcp-proxy",
-            risk_level=risk_level,
-            execution_mode=execution_mode,
-            evidence=self._sanitize_proposal_text(evidence),
-            reasoning=self._sanitize_proposal_text(reasoning),
-        )
+        try:
+            created = self._graph.propose_grant(
+                self.agent_id,
+                norm_action,
+                norm_resource,
+                proposed_by="mcp-proxy",
+                risk_level=risk_level,
+                execution_mode=execution_mode,
+                evidence=self._sanitize_proposal_text(evidence),
+                reasoning=self._sanitize_proposal_text(reasoning),
+            )
+        except ValueError as exc:
+            # E11: pending-proposal limit reached (or invalid proposal): skip silently.
+            logger.info("RAC MCP auto-propose skipped: %s", exc)
+            return None
         self._auto_proposed_count += 1
         return getattr(created, "grant_id", None)
 
@@ -874,6 +1164,9 @@ class McpPolicyProxy:
             return None
         if not isinstance(token, str) or not token.strip():
             return "Malformed Scoped Capability Token (_meta.rac_token)"
+        # B21: tokens are base64url; anything non-ASCII or with control chars is malformed.
+        if not token.isascii() or _has_unsafe_chars(token):
+            return "Malformed Scoped Capability Token (_meta.rac_token): non-ASCII characters"
         if self._secret is None:
             return "Capability token supplied but proxy has no verification secret configured"
 
@@ -891,6 +1184,8 @@ class McpPolicyProxy:
             return None
         except CapabilityTokenError as exc:
             return str(exc)
+        except Exception as exc:  # noqa: BLE001 - fail closed on any error
+            return f"Scoped Capability Token verification failed (fail-closed): {type(exc).__name__}"
 
     def _call_custom_mapper(
         self,
@@ -993,10 +1288,45 @@ class McpPolicyProxy:
     ) -> dict[str, Any] | None:
         """Evaluate ``tools/call`` policy. Returns JSON-RPC error dict to block, or None to forward."""
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        tool_name = str(params.get("name", "")).strip()
+        raw_name = params.get("name", "")
+        tool_name = raw_name.strip() if isinstance(raw_name, str) else ""
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         meta = self._extract_meta(msg)
         obo = self._resolve_on_behalf_of(meta)
+
+        # Check the RAW name: str.strip() removes some controls (e.g. U+0085, U+001C) that the
+        # upstream would still receive.
+        if (isinstance(raw_name, str) and _has_unsafe_chars(raw_name)) or (
+            tool_name and self._unsafe_policy_input(obo)
+        ):
+            reason = "Tool name or on_behalf_of contains control or invalid Unicode characters"
+            self._emit_event(
+                McpProxyEvent(
+                    method="tools/call",
+                    agent_id=self.agent_id,
+                    server_name=self.server_name,
+                    mode=self.mode,
+                    outcome="shadow_deny" if self.mode == "shadow" else "deny",
+                    allowed=False,
+                    action="execute",
+                    resource=f"mcp/{self.server_name}/",
+                    tool_name=str(raw_name).encode("unicode_escape").decode("ascii"),
+                    reason=reason,
+                )
+            )
+            if self.mode == "shadow":
+                return None
+            return _jsonrpc_error(
+                msg.get("id"),
+                code=ACCESS_DENIED_ERROR_CODE,
+                message="Access denied by Agent RAC",
+                data={
+                    "agent": self.agent_id,
+                    "action": "execute",
+                    "resource": f"mcp/{self.server_name}/",
+                    "reason": reason,
+                },
+            )
 
         if not tool_name:
             return _jsonrpc_error(
@@ -1064,31 +1394,48 @@ class McpPolicyProxy:
         denied_pair: tuple[str, str] | None = None
         denied_decision: str = "deny"
         parse_error_reason: str | None = None
+        # E1: every required (action, resource) pair is evaluated; the combined decision is the
+        # most restrictive one (deny > approval_required > allow), never "first non-allow wins".
+        approval_pair: tuple[str, str] | None = None
+
+        def _consider(pair: tuple[str, str], dec: str) -> bool:
+            """Record *dec* for *pair*; return True when a hard deny was found."""
+            nonlocal denied_pair, denied_decision, approval_pair
+            if dec == "allow":
+                return False
+            if dec == "approval_required":
+                if approval_pair is None:
+                    approval_pair = pair
+                return False
+            denied_pair = pair
+            denied_decision = "deny"
+            return True
+
         if self._tool_resource_mapper is not None:
+            if not checks:
+                denied_pair = ("execute", primary_resource)
             for req_action, req_resource in checks:
                 dec = self._evaluate_access(req_action, req_resource, on_behalf_of=obo)
-                if dec != "allow":
-                    denied_pair = (_norm_action_str(req_action), req_resource)
-                    denied_decision = dec
+                if _consider((_norm_action_str(req_action), req_resource), dec):
                     break
         else:
             tool_dec = self._evaluate_tool_access(tool_name, on_behalf_of=obo)
-            if tool_dec != "allow":
-                denied_pair = ("execute", primary_resource)
-                denied_decision = tool_dec
-            elif self._check_derived_resources:
+            hard_denied = _consider(("execute", primary_resource), tool_dec)
+            if not hard_denied and self._check_derived_resources:
                 try:
                     derived_pairs = derive_argument_resources(tool_name, arguments)
-                except (ValueError, TypeError) as exc:
+                except (ValueError, TypeError, RecursionError) as exc:
                     parse_error_reason = f"Failed to deterministically parse tool arguments (fail-closed): {exc}"
                     denied_pair = ("execute", primary_resource)
+                    denied_decision = "deny"
                 else:
                     for req_action, req_resource in derived_pairs:
                         dec = self._evaluate_access(req_action, req_resource, on_behalf_of=obo)
-                        if dec != "allow":
-                            denied_pair = (_norm_action_str(req_action), req_resource)
-                            denied_decision = dec
+                        if _consider((_norm_action_str(req_action), req_resource), dec):
                             break
+        if denied_pair is None and approval_pair is not None:
+            denied_pair = approval_pair
+            denied_decision = "approval_required"
 
         if denied_pair is None:
             self._emit_event(
@@ -1191,13 +1538,20 @@ class McpPolicyProxy:
     ) -> dict[str, Any] | None:
         """Evaluate ``resources/read`` policy. Returns JSON-RPC error dict to block, or None to forward."""
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        uri = str(params.get("uri", "")).strip()
+        raw_uri = params.get("uri", "")
+        uri = raw_uri.strip() if isinstance(raw_uri, str) else ""
         meta = self._extract_meta(msg)
         obo = self._resolve_on_behalf_of(meta)
 
         try:
+            if isinstance(raw_uri, str) and _has_unsafe_chars(raw_uri):
+                msg_text = "Resource URI contains control or invalid Unicode characters"
+                raise ValueError(msg_text)
             canonical_resource = self._resource_uri_mapper(uri)
-        except ValueError as exc:
+            if not isinstance(canonical_resource, str) or _has_unsafe_chars(canonical_resource):
+                msg_text = "Resource URI mapped to an invalid resource"
+                raise ValueError(msg_text)
+        except Exception as exc:  # noqa: BLE001 - fail closed on any error
             return _jsonrpc_error(
                 msg.get("id"),
                 code=ACCESS_DENIED_ERROR_CODE,
@@ -1206,7 +1560,7 @@ class McpPolicyProxy:
                     "agent": self.agent_id,
                     "action": "read",
                     "resource": uri,
-                    "reason": str(exc),
+                    "reason": str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
                 },
             )
 
@@ -1332,8 +1686,11 @@ class McpPolicyProxy:
                 continue
             uri = item["uri"]
             try:
+                if _has_unsafe_chars(uri):
+                    hidden.append(uri)
+                    continue
                 canonical = self._resource_uri_mapper(uri)
-            except ValueError:
+            except Exception:  # noqa: BLE001 - fail closed on any error
                 hidden.append(uri)
                 continue
             if self._can_act("read", canonical, on_behalf_of=on_behalf_of):
@@ -1350,11 +1707,16 @@ class McpPolicyProxy:
         return new_response
 
     def _can_read_prompt(self, prompt_name: str, *, on_behalf_of: str | None) -> bool:
+        if not isinstance(prompt_name, str) or _has_unsafe_chars(prompt_name):
+            return False
         prompt_res = f"mcp/{self.server_name}/prompt/{prompt_name}"
         short_prompt = f"mcp/prompt/{prompt_name}"
-        return self._can_act("read", prompt_res, on_behalf_of=on_behalf_of) or self._can_act(
-            "read", short_prompt, on_behalf_of=on_behalf_of
-        )
+        # E1: combine both aliases (approval_required on either is NOT an allow).
+        decisions = [
+            self._evaluate_access("read", prompt_res, on_behalf_of=on_behalf_of),
+            self._evaluate_access("read", short_prompt, on_behalf_of=on_behalf_of),
+        ]
+        return _combine_alternative_decisions(decisions) == "allow"
 
     def _filter_prompts_list_response(
         self,
@@ -1390,7 +1752,9 @@ class McpPolicyProxy:
     def _evaluate_prompts_get(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Evaluate ``prompts/get`` policy (A10)."""
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        prompt_name = str(params.get("name", "")).strip()
+        raw_prompt = params.get("name", "")
+        prompt_name = raw_prompt.strip() if isinstance(raw_prompt, str) else ""
+        unsafe_prompt = isinstance(raw_prompt, str) and _has_unsafe_chars(raw_prompt)
         meta = self._extract_meta(msg)
         obo = self._resolve_on_behalf_of(meta)
         prompt_res = f"mcp/{self.server_name}/prompt/{prompt_name}"
@@ -1408,7 +1772,7 @@ class McpPolicyProxy:
                 },
             )
 
-        if self._can_read_prompt(prompt_name, on_behalf_of=obo):
+        if not unsafe_prompt and self._can_read_prompt(prompt_name, on_behalf_of=obo):
             self._emit_event(
                 McpProxyEvent(
                     method="prompts/get",
@@ -1499,10 +1863,72 @@ class McpPolicyProxy:
 
     # ── Public JSON-RPC Interception API ───────────────────────────────────
 
+    @staticmethod
+    def _request_id_of(msg: Any) -> tuple[bool, Any]:
+        """Return ``(is_request, id)``; notifications (objects without ``id``) are not requests."""
+        if isinstance(msg, dict):
+            if "id" not in msg:
+                return False, None
+            rid = msg.get("id")
+            if rid is None or isinstance(rid, (str, int, float)) and not isinstance(rid, bool):
+                if isinstance(rid, str) and _has_unsafe_chars(rid):
+                    return True, None
+                return True, rid
+            return True, None
+        return True, None
+
+    def _precheck_message(self, msg: Any) -> dict[str, Any] | None:
+        """B21: reject over-deep messages before any recursive processing."""
+        if isinstance(msg, (dict, list)) and _json_value_exceeds_depth(msg):
+            _, rid = self._request_id_of(msg)
+            return _jsonrpc_error(
+                rid,
+                code=INVALID_REQUEST_ERROR_CODE,
+                message=f"Invalid Request: JSON nesting exceeds maximum depth ({MAX_JSON_DEPTH})",
+            )
+        return None
+
+    def _internal_error(self, msg: Any, exc: BaseException) -> dict[str, Any] | None:
+        """E4: convert an exception raised while handling ONE message into a JSON-RPC error."""
+        is_request, rid = self._request_id_of(msg)
+        logger.warning(
+            "RAC MCP proxy failed to handle a message (%s); returning internal error",
+            type(exc).__name__,
+            exc_info=not isinstance(exc, (TimeoutError, RecursionError)),
+        )
+        if not is_request:
+            return None
+        reason = (
+            "Upstream MCP server timed out"
+            if isinstance(exc, TimeoutError)
+            else f"{type(exc).__name__} while handling request (fail-closed)"
+        )
+        return _jsonrpc_error(
+            rid,
+            code=INTERNAL_ERROR_CODE,
+            message="Internal error",
+            data={"agent": self.agent_id, "reason": reason},
+        )
+
     def handle_message(
         self, msg: dict[str, Any] | list[Any]
     ) -> dict[str, Any] | list[dict[str, Any]] | None:
-        """Intercept and enforce policy on a single or batch MCP JSON-RPC 2.0 message synchronously."""
+        """Intercept and enforce policy on a single or batch MCP JSON-RPC 2.0 message synchronously.
+
+        Never raises for message content: any error while handling one message is turned into a
+        JSON-RPC error response for that message (or dropped for notifications).
+        """
+        pre = self._precheck_message(msg)
+        if pre is not None:
+            return pre
+        try:
+            return self._handle_message_inner(msg)
+        except Exception as exc:  # noqa: BLE001 - fail closed on any error
+            return self._internal_error(msg, exc)
+
+    def _handle_message_inner(
+        self, msg: dict[str, Any] | list[Any]
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
         if isinstance(msg, list):
             if not msg:
                 return _jsonrpc_error(
@@ -1574,6 +2000,17 @@ class McpPolicyProxy:
         self, msg: dict[str, Any] | list[Any]
     ) -> dict[str, Any] | list[dict[str, Any]] | None:
         """Intercept and enforce policy on a single or batch MCP JSON-RPC 2.0 message asynchronously."""
+        pre = self._precheck_message(msg)
+        if pre is not None:
+            return pre
+        try:
+            return await self._handle_message_async_inner(msg)
+        except Exception as exc:  # noqa: BLE001 - fail closed on any error
+            return self._internal_error(msg, exc)
+
+    async def _handle_message_async_inner(
+        self, msg: dict[str, Any] | list[Any]
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
         if isinstance(msg, list):
             if not msg:
                 return _jsonrpc_error(
@@ -1648,29 +2085,61 @@ class McpPolicyProxy:
         stdout: TextIO | None = None,
     ) -> None:
         """Run a newline-delimited JSON-RPC 2.0 stdio proxy loop until EOF."""
-        in_stream = stdin if stdin is not None else sys.stdin
         out_stream = stdout if stdout is not None else sys.stdout
+        if stdin is not None:
+            source: Any = stdin
+        else:
+            # Read raw bytes so an undecodable line yields a parse error instead of
+            # killing the loop with UnicodeDecodeError.
+            source = getattr(sys.stdin, "buffer", sys.stdin)
 
-        for raw_line in in_stream:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
+        def _write(obj: Any) -> None:
+            out_stream.write(json.dumps(obj, separators=(",", ":")) + "\n")
+            out_stream.flush()
+
+        for raw_line in source:
+            response: Any = None
+            msg: Any = None
             try:
-                msg = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                err = _jsonrpc_error(
-                    None,
-                    code=PARSE_ERROR_CODE,
-                    message=f"Parse error: {exc}",
-                )
-                out_stream.write(json.dumps(err, separators=(",", ":")) + "\n")
-                out_stream.flush()
-                continue
-
-            response = self.handle_message(msg)
-            if response is not None:
-                out_stream.write(json.dumps(response, separators=(",", ":")) + "\n")
-                out_stream.flush()
+                if isinstance(raw_line, (bytes, bytearray)):
+                    try:
+                        line_text = bytes(raw_line).decode("utf-8")
+                    except UnicodeDecodeError:
+                        _write(
+                            _jsonrpc_error(
+                                None,
+                                code=PARSE_ERROR_CODE,
+                                message="Parse error: input is not valid UTF-8",
+                            )
+                        )
+                        continue
+                else:
+                    line_text = raw_line
+                stripped = line_text.strip()
+                if not stripped:
+                    continue
+                try:
+                    msg = _loads_bounded(stripped)
+                except ValueError as exc:
+                    _write(
+                        _jsonrpc_error(
+                            None,
+                            code=PARSE_ERROR_CODE,
+                            message=f"Parse error: {exc}",
+                        )
+                    )
+                    continue
+                response = self.handle_message(msg)
+                if response is None:
+                    continue
+                payload = json.dumps(response, separators=(",", ":")) + "\n"
+            except Exception as exc:  # noqa: BLE001 - fail closed on any error
+                fallback = self._internal_error(msg, exc)
+                if fallback is None:
+                    continue
+                payload = json.dumps(fallback, separators=(",", ":")) + "\n"
+            out_stream.write(payload)
+            out_stream.flush()
 
     def close(self) -> None:
         self._transport.close()
@@ -1694,6 +2163,8 @@ class McpPolicyProxy:
 __all__ = [
     "ACCESS_DENIED_ERROR_CODE",
     "APPROVAL_REQUIRED_ERROR_CODE",
+    "INTERNAL_ERROR_CODE",
+    "MAX_JSON_DEPTH",
     "HttpMcpTransport",
     "InMemoryMcpTransport",
     "McpPolicyProxy",
