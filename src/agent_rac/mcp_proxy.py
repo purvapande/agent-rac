@@ -198,6 +198,7 @@ class StdioMcpTransport:
             if "id" not in message:
                 return None
 
+            expected_id = message["id"]
             while True:
                 line = proc.stdout.readline()
                 if line == "":
@@ -215,7 +216,18 @@ class StdioMcpTransport:
                 stripped = line.strip()
                 if not stripped:
                     continue
-                return json.loads(stripped)
+                parsed = json.loads(stripped)
+                # Ignore unsolicited server notifications or mismatched IDs (B11)
+                if not isinstance(parsed, dict) or "id" not in parsed:
+                    continue
+                if parsed.get("id") != expected_id:
+                    logger.warning(
+                        "Ignoring out-of-order MCP response id=%r (expected %r)",
+                        parsed.get("id"),
+                        expected_id,
+                    )
+                    continue
+                return parsed
 
     async def send_async(self, message: dict[str, Any]) -> dict[str, Any] | None:
         return await asyncio.to_thread(self.send, message)
@@ -483,6 +495,29 @@ _SAFE_PASSTHROUGH_METHODS = frozenset(
         "logging/setlevel",
     }
 )
+_CAMELCASE_ALLOWED_METHODS = frozenset({"logging/setLevel"})
+
+_ALL_FILE_ARG_KEYS = frozenset(
+    {
+        "path",
+        "paths",
+        "file_path",
+        "filepath",
+        "filename",
+        "file",
+        "files",
+        "source",
+        "src",
+        "dest",
+        "destination",
+        "target",
+        "dir",
+        "directory",
+    }
+)
+_ALL_URI_ARG_KEYS = frozenset({"uri", "file_uri"})
+_ALL_URL_ARG_KEYS = frozenset({"url", "urls", "endpoint", "href"})
+_ALL_SQL_ARG_KEYS = frozenset({"query", "sql", "statement"})
 
 
 def _is_sql_tool(tool_name: str) -> bool:
@@ -490,41 +525,86 @@ def _is_sql_tool(tool_name: str) -> bool:
     return any(hint in low for hint in _SQL_TOOL_HINTS)
 
 
+def _iter_arg_key_values(
+    obj: Any,
+    *,
+    max_depth: int = 8,
+) -> list[tuple[str, Any]]:
+    """Recursively yield ``(lowercased_key, leaf_value)`` pairs from nested dicts/lists (B6)."""
+    out: list[tuple[str, Any]] = []
+    if max_depth <= 0:
+        return out
+    if isinstance(obj, dict):
+        for raw_k, val in obj.items():
+            k = str(raw_k).strip().lower()
+            if isinstance(val, dict):
+                out.extend(_iter_arg_key_values(val, max_depth=max_depth - 1))
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, dict):
+                        out.extend(_iter_arg_key_values(item, max_depth=max_depth - 1))
+                    else:
+                        out.append((k, item))
+            else:
+                out.append((k, val))
+    return out
+
+
 def derive_argument_resources(
     tool_name: str,
     arguments: dict[str, Any],
 ) -> list[tuple[str, str]]:
-    """Deterministically derive ALL ``(action, resource)`` checks from MCP tool arguments (A7).
+    """Deterministically derive ALL ``(action, resource)`` checks from MCP tool arguments (B4, B6, B8).
 
-    Fails closed (raises ``ValueError``) if a SQL-bearing argument or HTTP URL cannot be
-    parsed deterministically.
+    Walks nested dicts and lists recursively with case-insensitive keys and checks ALL
+    recognized SQL, URL/URI, and file path arguments.
     """
     derived: list[tuple[str, str]] = []
     if not isinstance(arguments, dict):
         return derived
 
-    # 1. SQL queries -> all referenced (read|write|delete, table/<name>) pairs
     sql_tool = _is_sql_tool(tool_name)
-    for key in _SQL_ARG_KEYS:
-        val = arguments.get(key)
-        if isinstance(val, str) and val.strip():
-            strict_sql = key in ("sql", "statement") or sql_tool or looks_like_sql(val)
+    file_action = _infer_file_action(tool_name, arguments)
+    http_action = _infer_http_action(tool_name, arguments)
+
+    for key, val in _iter_arg_key_values(arguments):
+        if not isinstance(val, str):
+            continue
+        cleaned = val.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
+        if not cleaned:
+            continue
+
+        # 1. SQL queries -> all referenced (read|write|delete, table/<name>) pairs
+        if key in _ALL_SQL_ARG_KEYS:
+            strict_sql = key in ("sql", "statement") or sql_tool or looks_like_sql(cleaned)
             if strict_sql:
-                derived.extend(parse_sql_resources(val))
+                derived.extend(parse_sql_resources(cleaned))
+            continue
 
-    # 2. HTTP(S) URLs -> (action, api/<host>)
-    for key in _URL_ARG_KEYS:
-        val = arguments.get(key)
-        if isinstance(val, str) and val.strip().lower().startswith(("http://", "https://")):
-            action = _infer_http_action(tool_name, arguments)
-            derived.append(extract_http_resource(key, action=action)((), {key: val}))
+        # 2. URIs (file://, http(s)://, etc.)
+        if key in _ALL_URI_ARG_KEYS:
+            low_val = cleaned.lower()
+            if low_val.startswith("file:"):
+                derived.append((file_action, map_resource_uri(cleaned)))
+            elif low_val.startswith(("http://", "https://", "//")):
+                derived.append(extract_http_resource("url", action=http_action)((), {"url": cleaned}))
+            continue
 
-    # 3. File paths -> (read|write|delete, code/<normalized>)
-    for key in _FILE_ARG_KEYS:
-        val = arguments.get(key)
-        if isinstance(val, str) and val.strip():
-            action = _infer_file_action(tool_name, arguments)
-            derived.append(extract_file_resource(key, action=action)((), {key: val}))
+        # 3. URLs (including scheme-less hosts like //evil.example or evil.example/x, B8)
+        if key in _ALL_URL_ARG_KEYS:
+            low_val = cleaned.lower()
+            if low_val.startswith("file:"):
+                derived.append((file_action, map_resource_uri(cleaned)))
+            else:
+                derived.append(extract_http_resource("url", action=http_action)((), {"url": cleaned}))
+            continue
+
+        # 4. File paths (including paths: [...], source, dest, nested options.path, B6)
+        if key in _ALL_FILE_ARG_KEYS:
+            if cleaned.lower().startswith("file:"):
+                derived.append((file_action, map_resource_uri(cleaned)))
+            else:
+                derived.append(extract_file_resource("path", action=file_action)((), {"path": cleaned}))
 
     return derived
 
@@ -607,6 +687,8 @@ class McpPolicyProxy:
         extra_pass = {m.strip().lower() for m in (allowed_passthrough_methods or ()) if m.strip()}
         self._passthrough_methods = _SAFE_PASSTHROUGH_METHODS | extra_pass
         self._token_replay_cache = token_replay_cache or TokenReplayCache()
+        self._max_auto_proposals = 50
+        self._auto_proposed_count = 0
 
         self.observed_calls: list[McpProxyEvent] = []
         self.shadow_denials: list[McpProxyEvent] = []
@@ -658,6 +740,16 @@ class McpPolicyProxy:
             "execute", short_res, on_behalf_of=on_behalf_of
         )
 
+    @staticmethod
+    def _sanitize_proposal_text(raw: str) -> str:
+        """Strip control chars, newlines, and Unicode bidi overrides from auto-proposal text (B16)."""
+        cleaned = "".join(
+            ch
+            for ch in raw
+            if ord(ch) >= 32 and not (0x202A <= ord(ch) <= 0x202E or 0x2066 <= ord(ch) <= 0x2069)
+        )
+        return cleaned.strip()[:512]
+
     def _maybe_propose_grant(
         self,
         action: str,
@@ -670,9 +762,14 @@ class McpPolicyProxy:
         if not self.auto_propose or not hasattr(self._graph, "propose_grant"):
             return None
 
+        norm_resource = self._sanitize_proposal_text(resource)
+        if not norm_resource or "*" in norm_resource:
+            return None
+        if self._auto_proposed_count >= self._max_auto_proposals:
+            return None
+
         norm_action = _norm_action_str(action)
         norm_subject = _normalize_subject(self.agent_id)
-        norm_resource = resource.strip()
 
         if hasattr(self._graph, "list_grants"):
             existing = self._graph.list_grants(status="proposed", subject=self.agent_id)
@@ -689,9 +786,10 @@ class McpPolicyProxy:
             norm_action,
             norm_resource,
             proposed_by="mcp-proxy",
-            evidence=evidence,
-            reasoning=reasoning,
+            evidence=self._sanitize_proposal_text(evidence),
+            reasoning=self._sanitize_proposal_text(reasoning),
         )
+        self._auto_proposed_count += 1
         return getattr(created, "grant_id", None)
 
     @staticmethod
@@ -704,10 +802,13 @@ class McpPolicyProxy:
         return {}
 
     def _resolve_on_behalf_of(self, meta: dict[str, Any]) -> str | None:
+        # Never allow untrusted _meta.on_behalf_of to override a configured proxy on_behalf_of (B10)
+        if self.on_behalf_of is not None:
+            return self.on_behalf_of
         obo = meta.get("on_behalf_of")
         if isinstance(obo, str) and obo.strip():
             return obo.strip()
-        return self.on_behalf_of
+        return None
 
     def _verify_token_if_needed(
         self,
@@ -785,8 +886,7 @@ class McpPolicyProxy:
         allowed_tools: list[Any] = []
         hidden_names: list[str] = []
         for tool in tools:
-            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-                allowed_tools.append(tool)
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"].strip():
                 continue
             name = tool["name"]
             if self._can_execute_tool(name, on_behalf_of=on_behalf_of):
@@ -1285,7 +1385,7 @@ class McpPolicyProxy:
                 message="Invalid Request: missing or non-string method",
             )
         canonical = raw_method.strip().lower()
-        if raw_method != canonical:
+        if raw_method != canonical and raw_method not in _CAMELCASE_ALLOWED_METHODS:
             return None, _jsonrpc_error(
                 msg.get("id"),
                 code=ACCESS_DENIED_ERROR_CODE,

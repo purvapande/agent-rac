@@ -292,6 +292,17 @@ class HttpSparqlStore:
                 block = "\n".join(triples[start : start + _BULK_BATCH])
                 self.update(f"INSERT DATA {_in_graph(graph_name, block)}")
 
+    def extend(self, quads: Iterable[pyoxigraph.Quad]) -> None:
+        """Insert an iterable of quads (parity with ``pyoxigraph.Store.extend``)."""
+        self.bulk_extend(quads)
+
+    def __contains__(self, quad: object) -> bool:
+        """Check whether *quad* is present in the remote store via SPARQL ASK."""
+        if not isinstance(quad, pyoxigraph.Quad):
+            return False
+        triple = f"{quad.subject} {quad.predicate} {quad.object} ."
+        return bool(self.query(f"ASK WHERE {_in_graph(quad.graph_name, triple)}"))
+
     def quads_for_pattern(
         self,
         subject: Any = None,

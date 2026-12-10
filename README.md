@@ -272,6 +272,21 @@ rac ui --store ./perm-store --signing-key ~/.rac/approver.priv.pem
 
 Any unsigned grant, rogue approval, stripped expiry date, duplicate injected triple, or deleted/rolled-back revocation is automatically denied. See [`SECURITY.md`](SECURITY.md) for the complete threat model.
 
+### 4b. Compile Grants to Native Executor Controls (`rac compile`)
+
+Instead of relying solely on argument parsing for free-form SQL or shell tools, compile active approved (and Ed25519-verified) grants directly into native executor controls with zero parser mismatch:
+
+```bash
+# Least-privilege PostgreSQL role DDL (GRANT SELECT/INSERT/UPDATE/DELETE + REVOKE on audit_log)
+rac compile --agent billing-bot --target postgres --store ./perm-store --require-signed --out billing.sql
+
+# Outbound HTTP proxy allowlist JSON (for Envoy, Squid, Cilium, or egress proxies)
+rac compile --agent billing-bot --target egress --store ./perm-store --require-signed
+
+# Read-only / read-write Docker bind mounts from approved code/* grants
+rac compile --agent billing-bot --target docker-mounts --workspace-root . --store ./perm-store
+```
+
 ### 5. Installing the `rac-scope-discovery` Agent Skill
 
 Ship the bundled [`skills/rac-scope-discovery`](skills/rac-scope-discovery/SKILL.md) skill to your coding agent so it can automatically scan repos, flag lethal-trifecta risks, stage `proposed` grants, and wire `@rac.guard` / `rac mcp-proxy`:

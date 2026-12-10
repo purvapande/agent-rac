@@ -107,6 +107,47 @@ _SQL_TOOL_HINTS = (
 )
 
 
+def _iter_framework_arg_items(
+    args: tuple[Any, ...],
+    kw: Mapping[str, Any],
+    *,
+    max_depth: int = 8,
+) -> tuple[list[tuple[str, Any]], list[str]]:
+    """Recursively collect ``(lowercased_key, value)`` pairs and bare positional strings (B4, B5)."""
+    kv_items: list[tuple[str, Any]] = []
+    bare_strings: list[str] = []
+
+    def _walk(obj: Any, depth: int, parent_key: str | None = None) -> None:
+        if depth <= 0 or obj is None:
+            return
+        if isinstance(obj, Mapping):
+            # Unwrap LangChain ToolCall shape: {"name": ..., "args": {...}, "type": "tool_call"}
+            if isinstance(obj.get("args"), Mapping) and "name" in obj:
+                _walk(obj["args"], depth - 1)
+            for raw_k, val in obj.items():
+                k = str(raw_k).strip().lower()
+                if isinstance(val, Mapping):
+                    _walk(val, depth - 1, k)
+                elif isinstance(val, (list, tuple)):
+                    for elem in val:
+                        if isinstance(elem, Mapping):
+                            _walk(elem, depth - 1, k)
+                        else:
+                            kv_items.append((k, elem))
+                else:
+                    kv_items.append((k, val))
+        elif isinstance(obj, str):
+            if parent_key is not None:
+                kv_items.append((parent_key, obj))
+            else:
+                bare_strings.append(obj)
+
+    for arg in args:
+        _walk(arg, max_depth)
+    _walk(kw, max_depth)
+    return kv_items, bare_strings
+
+
 def _derive_all_tool_action_resources(
     tool_name: str,
     args: tuple[Any, ...] = (),
@@ -117,7 +158,15 @@ def _derive_all_tool_action_resources(
     resource_map: ResourceMapping | None = None,
     extractor: ResourceExtractor | None = None,
 ) -> list[tuple[str, str]]:
-    """Deterministically derive ALL ``(action, resource)`` pairs for a framework tool call (A7)."""
+    """Deterministically derive ALL ``(action, resource)`` pairs for a framework tool call (A7, B4, B5)."""
+    from ..mcp_proxy import (
+        _ALL_FILE_ARG_KEYS,
+        _ALL_SQL_ARG_KEYS,
+        _ALL_URI_ARG_KEYS,
+        _ALL_URL_ARG_KEYS,
+        map_resource_uri,
+    )
+
     kw = _merge_call_kwargs(args, kwargs)
     norm_default = _norm_action(default_action)
 
@@ -134,41 +183,71 @@ def _derive_all_tool_action_resources(
             return [(_norm_action(mapped[0]), mapped[1].strip())]
         return [(norm_default, mapped.strip())]
 
+    derived: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _push(act: str, res: str) -> None:
+        pair = (_norm_action(act), res.strip())
+        if pair not in seen:
+            seen.add(pair)
+            derived.append(pair)
+
     sql_tool = any(h in (tool_name or "").strip().lower() for h in _SQL_TOOL_HINTS)
-    for sql_key in ("sql", "query", "statement"):
-        val = kw.get(sql_key)
-        if isinstance(val, str) and val.strip():
-            strict_sql = sql_key in ("sql", "statement") or sql_tool or looks_like_sql(val)
+    file_action = _infer_file_action(tool_name, norm_default)
+    kv_items, bare_strings = _iter_framework_arg_items(args, kw)
+
+    # Check ALL recognized arguments — never short-circuit on the first match (B4)
+    for key, val in kv_items:
+        if isinstance(val, os.PathLike):
+            val = os.fspath(val)
+        if not isinstance(val, str):
+            continue
+        cleaned = val.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
+        if not cleaned:
+            continue
+
+        if key in _ALL_SQL_ARG_KEYS:
+            strict_sql = key in ("sql", "statement") or sql_tool or looks_like_sql(cleaned)
             if strict_sql:
-                return [(_norm_action(a), r) for a, r in parse_sql_resources(val)]
+                for a, r in parse_sql_resources(cleaned):
+                    _push(a, r)
+        elif key in _ALL_URI_ARG_KEYS:
+            low_val = cleaned.lower()
+            if low_val.startswith("file:"):
+                _push(file_action, map_resource_uri(cleaned))
+            elif low_val.startswith(("http://", "https://", "//")):
+                a, r = extract_http_resource("url", action=norm_default)((), {"url": cleaned})
+                _push(a, r)
+        elif key in _ALL_URL_ARG_KEYS:
+            if cleaned.lower().startswith("file:"):
+                _push(file_action, map_resource_uri(cleaned))
+            else:
+                a, r = extract_http_resource("url", action=norm_default)((), {"url": cleaned})
+                _push(a, r)
+        elif key in _ALL_FILE_ARG_KEYS:
+            if cleaned.lower().startswith("file:"):
+                _push(file_action, map_resource_uri(cleaned))
+            else:
+                a, r = extract_file_resource("path", action=file_action)((), {"path": cleaned})
+                _push(a, r)
 
-    for url_key in ("url", "endpoint"):
-        val = kw.get(url_key)
-        if isinstance(val, str) and val.strip():
-            if val.strip().lower().startswith(("http://", "https://")):
-                raw_action, raw_resource = extract_http_resource(
-                    url_key,
-                    action=norm_default,
-                )((), kw)
-                return [(_norm_action(raw_action), raw_resource)]
-            try:
-                raw_action, raw_resource = extract_http_resource(
-                    url_key,
-                    action=norm_default,
-                )((), kw)
-                return [(_norm_action(raw_action), raw_resource)]
-            except (ValueError, TypeError):
-                pass
+    # Also inspect bare positional string arguments for SQL/URLs/file URIs (B5)
+    for raw_s in bare_strings:
+        cleaned = raw_s.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
+        if not cleaned:
+            continue
+        low_s = cleaned.lower()
+        if sql_tool or looks_like_sql(cleaned):
+            for a, r in parse_sql_resources(cleaned):
+                _push(a, r)
+        elif low_s.startswith(("http://", "https://", "//")):
+            a, r = extract_http_resource("url", action=norm_default)((), {"url": cleaned})
+            _push(a, r)
+        elif low_s.startswith("file:"):
+            _push(file_action, map_resource_uri(cleaned))
 
-    for path_key in ("path", "file_path", "filepath"):
-        val = kw.get(path_key)
-        if isinstance(val, (str, os.PathLike)) and os.fspath(val).strip():
-            file_action = _infer_file_action(tool_name, norm_default)
-            raw_action, raw_resource = extract_file_resource(
-                path_key,
-                action=file_action,
-            )((), kw)
-            return [(_norm_action(raw_action), raw_resource)]
+    if derived:
+        return derived
 
     clean_name = tool_name.strip() or "unknown_tool"
     clean_server = (server_name or "").strip()

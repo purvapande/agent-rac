@@ -48,15 +48,25 @@ def _parse_iso_datetime(raw: str | None, *, flag_name: str) -> datetime | None:
         raise ValueError(msg) from exc
 
 
+def _clean_tty(text: str) -> str:
+    return "".join(
+        ch
+        for ch in text
+        if ord(ch) >= 32 and not (0x202A <= ord(ch) <= 0x202E or 0x2066 <= ord(ch) <= 0x2069)
+    )
+
+
 def _format_grant_line(grant: GrantNode) -> str:
     eff_from = grant.effective_from.isoformat() if grant.effective_from else "-"
     eff_until = grant.effective_until.isoformat() if grant.effective_until else "-"
-    approver = grant.approved_by or "-"
-    ev = grant.evidence or "-"
+    approver = _clean_tty(grant.approved_by or "-")
+    ev = _clean_tty(grant.evidence or "-")
+    subj = _clean_tty(grant.subject)
+    res = _clean_tty(grant.resource)
     return (
-        f"{grant.grant_id}  status={grant.status.value:<8}  "
-        f"subject={grant.subject}  action={grant.action:<7}  "
-        f"resource={grant.resource}  risk={grant.risk_level.value:<8}  "
+        f"{_clean_tty(grant.grant_id)}  status={grant.status.value:<8}  "
+        f"subject={subj}  action={grant.action:<7}  "
+        f"resource={res}  risk={grant.risk_level.value:<8}  "
         f"approved_by={approver}  from={eff_from}  until={eff_until}  evidence={ev}"
     )
 
@@ -576,7 +586,74 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_kg.set_defaults(func=_cmd_keygen)
 
+    # rac compile
+    p_comp = subparsers.add_parser(
+        "compile",
+        help="Compile active approved grants into native executor policies (postgres DDL, egress allowlist, docker mounts).",
+    )
+    p_comp.add_argument("--agent", required=True, help="Agent identifier.")
+    p_comp.add_argument(
+        "--target",
+        required=True,
+        choices=["postgres", "egress", "docker-mounts"],
+        help="Native enforcement target format.",
+    )
+    p_comp.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_comp.add_argument("--out", default=None, help="Optional output file path (defaults to stdout).")
+    p_comp.add_argument("--role", default=None, help="PostgreSQL role name (for --target postgres).")
+    p_comp.add_argument("--schema", default="public", help="PostgreSQL schema (default: public).")
+    p_comp.add_argument(
+        "--workspace-root",
+        default=".",
+        help="Host workspace root (for --target docker-mounts).",
+    )
+    p_comp.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="Fail closed (exit 2) if no trusted Ed25519 approver public keys are configured.",
+    )
+    p_comp.add_argument("--trusted-pubkeys", default=None, help="Trusted Ed25519 public key PEM path(s).")
+    p_comp.add_argument("--max-ttl", type=int, default=None, help="Maximum allowed signed grant TTL in seconds.")
+    p_comp.add_argument("--revocation-watermark", default=None, help="External revocation watermark file path.")
+    p_comp.set_defaults(func=_cmd_compile)
+
     return parser
+
+
+def _cmd_compile(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from .compiler import compile_policy
+
+    try:
+        graph = _open_graph(
+            args.store,
+            require_signed=bool(getattr(args, "require_signed", False)),
+            trusted_pubkeys=getattr(args, "trusted_pubkeys", None),
+            max_ttl=getattr(args, "max_ttl", None),
+            revocation_watermark=getattr(args, "revocation_watermark", None),
+        )
+        graph.assert_signing_configured()
+        output = compile_policy(
+            graph,
+            args.agent,
+            target=args.target,
+            role_name=args.role,
+            schema=args.schema,
+            workspace_root=args.workspace_root,
+        )
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(output, encoding="utf-8")
+        print(f"Compiled {args.target} policy for {args.agent} -> {out_path}")
+    else:
+        sys.stdout.write(output)
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

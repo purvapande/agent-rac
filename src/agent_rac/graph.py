@@ -202,6 +202,7 @@ class PermissionGraph:
     """RDF permission store backed by Oxigraph with SPARQL checks."""
 
     _store: ClassVar[SparqlStore | None] = None
+    _stores_by_key: ClassVar[dict[str, SparqlStore]] = {}
 
     def __init__(
         self,
@@ -214,6 +215,7 @@ class PermissionGraph:
         approval_signer: Any = None,
         max_approval_ttl_seconds: int | None = None,
         revocation_watermark_path: str | Path | None = None,
+        store_id: str | None = None,
     ) -> None:
         self._store_path = store_path
         self._store_url = store_url
@@ -222,6 +224,8 @@ class PermissionGraph:
         self._require_signed_approvals_arg = require_signed_approvals
         self._approval_signer = approval_signer
         self._max_approval_ttl_seconds_arg = max_approval_ttl_seconds
+        self._store_id_arg = store_id.strip() if isinstance(store_id, str) and store_id.strip() else None
+        self._cached_store_id: str | None = None
         wm_path = revocation_watermark_path
         if wm_path is None:
             from .signing import ENV_REVOCATION_WATERMARK
@@ -230,6 +234,7 @@ class PermissionGraph:
             if env_wm:
                 wm_path = env_wm
         self._revocation_watermark_path = Path(wm_path) if wm_path is not None else None
+        self._revocation_watermark_corrupt: bool = False
         self._revocation_high_water_mark: int = self._load_revocation_watermark()
 
     def _load_revocation_watermark(self) -> int:
@@ -237,8 +242,14 @@ class PermissionGraph:
             return 0
         try:
             raw = self._revocation_watermark_path.read_text(encoding="utf-8").strip()
-            return max(0, int(raw))
+            val = int(raw)
+            if val < 0:
+                self._revocation_watermark_corrupt = True
+                return 0
+            return val
         except (OSError, ValueError):
+            # Fail closed on corrupt/unreadable watermark file (B12)
+            self._revocation_watermark_corrupt = True
             return 0
 
     def _update_revocation_watermark(self, seq: int) -> None:
@@ -291,32 +302,40 @@ class PermissionGraph:
             )
             raise RuntimeError(msg)
 
-    def _ensure_store(self) -> None:
-        if PermissionGraph._store is not None:
-            return
-        # D-149. Precedence: explicit `store_path=` > PERMISSION_STORE_URL >
-        # OXIGRAPH_STORE_PATH. An explicit argument names one store on purpose
-        # (every permissions test fixture; the migration that must read the
-        # embedded store while a served one is configured). The URL is ambient
-        # deployment config and beats the ambient path — a deployment given a
-        # service must not fall back to a directory.
-        #
-        # Returning BEFORE the mkdir below is the point, not an optimisation:
-        # that mkdir is how the worker — which has no /data mount — silently
-        # got a fresh empty store in its container layer, seeded from the
-        # baseline TTL and discarded on every recreate.
+    def _store_cache_key(self) -> tuple[str, str | None, Path | None]:
         store_url = self._store_url or os.getenv("PERMISSION_STORE_URL")
         if self._store_path is None and store_url:
+            clean_url = store_url.rstrip("/")
+            return f"url:{clean_url}", clean_url, None
+        path_str = self._store_path or os.getenv("OXIGRAPH_STORE_PATH") or "/data/oxigraph"
+        resolved = Path(path_str).resolve()
+        return f"path:{resolved}", None, resolved
+
+    def _ensure_store(self) -> SparqlStore:
+        # Backward compatibility: if a test fixture reset PermissionGraph._store = None, clear the cache
+        if PermissionGraph._store is None and PermissionGraph._stores_by_key:
+            PermissionGraph._stores_by_key.clear()
+        key, store_url, resolved_path = self._store_cache_key()
+        cached = PermissionGraph._stores_by_key.get(key)
+        if cached is not None:
+            PermissionGraph._store = cached
+            return cached
+        # Keep open store cache bounded so RocksDB does not exhaust open file descriptors
+        while len(PermissionGraph._stores_by_key) >= 8:
+            oldest_key = next(iter(PermissionGraph._stores_by_key))
+            del PermissionGraph._stores_by_key[oldest_key]
+        if store_url is not None:
             logger.info(
                 "Permission graph served over SPARQL HTTP at %s",
                 store_url,
             )
-            PermissionGraph._store = HttpSparqlStore(store_url)
-            return
-        path_str = self._store_path or os.getenv("OXIGRAPH_STORE_PATH") or "/data/oxigraph"
-        path = Path(path_str)
-        path.mkdir(parents=True, exist_ok=True)
-        store = pyoxigraph.Store(path=str(path))
+            http_store = HttpSparqlStore(store_url)
+            PermissionGraph._stores_by_key[key] = http_store
+            PermissionGraph._store = http_store
+            return http_store
+        assert resolved_path is not None
+        resolved_path.mkdir(parents=True, exist_ok=True)
+        store = pyoxigraph.Store(path=str(resolved_path))
         graph = pyoxigraph.NamedNode(GRAPH_IRI)
         has_data = _named_graph_triple_count(store) > 0
         ttl_path = Path(__file__).resolve().parent / "initial_graph.ttl"
@@ -334,18 +353,55 @@ class PermissionGraph:
                     ),
                 )
             logger.info("Loaded initial permission graph from %s", ttl_path)
+        PermissionGraph._stores_by_key[key] = store
         PermissionGraph._store = store
+        return store
 
     @classmethod
     def reset_store_for_tests(cls) -> None:
-        """Clear cached store (tests only)."""
+        """Clear cached stores (tests only)."""
         cls._store = None
+        cls._stores_by_key.clear()
 
     @property
     def store(self) -> SparqlStore:
-        self._ensure_store()
-        assert PermissionGraph._store is not None
-        return PermissionGraph._store
+        return self._ensure_store()
+
+    @property
+    def store_id(self) -> str:
+        """Return a stable UUID identifying this permission store (for B13 cross-store signature binding)."""
+        if self._store_id_arg is not None:
+            return self._store_id_arg
+        if self._cached_store_id is not None:
+            return self._cached_store_id
+
+        import uuid
+
+        meta_iri = f"{_BASE}/store-meta"
+        pred_iri = f"{_BASE}/grant/prop/storeId"
+        q = f"""
+        SELECT ?sid WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            <{meta_iri}> <{pred_iri}> ?sid .
+          }}
+        }}
+        """
+        values = [_term_value(row["sid"]) for row in self.store.query(q)]
+        if values:
+            self._cached_store_id = values[0]
+            return self._cached_store_id
+
+        new_sid = str(uuid.uuid4())
+        self.store.add(
+            pyoxigraph.Quad(
+                pyoxigraph.NamedNode(meta_iri),
+                pyoxigraph.NamedNode(pred_iri),
+                pyoxigraph.Literal(new_sid),
+                pyoxigraph.NamedNode(GRAPH_IRI),
+            )
+        )
+        self._cached_store_id = new_sid
+        return new_sid
 
     # ── Permission checks ──────────────────────────────────────────────────
 

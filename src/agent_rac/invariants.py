@@ -318,10 +318,29 @@ def _row_val(row: Any, key: str) -> str:
         return ""
 
 
+_SENSITIVE_RESOURCE_KEYWORDS = (
+    ".env",
+    "api_key",
+    "apikey",
+    "secret",
+    "credential",
+    "password",
+    "passwd",
+    "private_key",
+    "privatekey",
+    "access_token",
+    "auth_token",
+)
+_P_EFFECTIVE_UNTIL_IRI = f"{_GP}/effectiveUntil"
+_P_APPROVED_EFFECTIVE_UNTIL_IRI = f"{_GP}/approvedEffectiveUntil"
+
+
 def _load_active_approved_grants(store: pyoxigraph.Store) -> list[dict[str, str]]:
-    """Load all currently active (approved, non-revoked, non-rejected) Grant Nodes."""
+    """Load all currently active (approved, non-revoked, non-rejected, non-expired) Grant Nodes."""
+    from datetime import UTC, datetime
+
     q = f"""
-    SELECT ?g ?subj ?act ?res ?approver ?sens WHERE {{
+    SELECT ?g ?subj ?act ?res ?approver ?sens ?effUntil ?appUntil WHERE {{
       GRAPH <{GRAPH_IRI}> {{
         ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
         ?g <{_P_APPROVED_AT}> ?approvedAt .
@@ -330,28 +349,60 @@ def _load_active_approved_grants(store: pyoxigraph.Store) -> list[dict[str, str]
         ?g <{_P_RESOURCE}> ?res .
         OPTIONAL {{ ?g <{_P_APPROVED_BY}> ?approver }}
         OPTIONAL {{ ?g <{_P_SENSITIVITY}> ?sens }}
+        OPTIONAL {{ ?g <{_P_EFFECTIVE_UNTIL_IRI}> ?effUntil }}
+        OPTIONAL {{ ?g <{_P_APPROVED_EFFECTIVE_UNTIL_IRI}> ?appUntil }}
         FILTER NOT EXISTS {{ ?g <{_P_REVOKED_AT}> ?revokedAt }}
         FILTER NOT EXISTS {{ ?g <{_P_REJECTED_AT}> ?rejectedAt }}
       }}
     }}
     """
-    grants: list[dict[str, str]] = []
+    now = datetime.now(UTC)
+    by_grant: dict[str, dict[str, Any]] = {}
     for row in store.query(q):
-        grants.append(
+        g_iri = _row_val(row, "g")
+        entry = by_grant.setdefault(
+            g_iri,
             {
-                "grant": _row_val(row, "g"),
+                "grant": g_iri,
                 "subject": _row_val(row, "subj"),
                 "action": _row_val(row, "act").strip().lower(),
                 "resource": _row_val(row, "res").strip(),
                 "approver": _row_val(row, "approver").strip(),
                 "sensitivity": _row_val(row, "sens").strip().lower(),
+                "expiries": [],
+            },
+        )
+        for col in ("effUntil", "appUntil"):
+            raw_dt = _row_val(row, col)
+            if raw_dt:
+                try:
+                    dt = datetime.fromisoformat(raw_dt)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=UTC)
+                    entry["expiries"].append(dt.astimezone(UTC))
+                except ValueError:
+                    pass
+
+    grants: list[dict[str, str]] = []
+    for entry in by_grant.values():
+        # Skip expired grants so historical expired grants don't trigger false invariant alarms (B26)
+        if entry["expiries"] and min(entry["expiries"]) <= now:
+            continue
+        grants.append(
+            {
+                "grant": entry["grant"],
+                "subject": entry["subject"],
+                "action": entry["action"],
+                "resource": entry["resource"],
+                "approver": entry["approver"],
+                "sensitivity": entry["sensitivity"],
             }
         )
     return grants
 
 
 def _check_no_self_escalation(store: pyoxigraph.Store) -> None:
-    """Enforce no-self-escalation across legacy triples and all non-human Grant Nodes (A1, A2, A6)."""
+    """Enforce no-self-escalation across legacy triples and all non-human Grant Nodes (A1, A2, A6, B14)."""
     if sparql_ask_bool(store, NO_SELF_ESCALATION_QUERY):
         msg = (
             "Invariant 'no-self-escalation' failed: No non-human subject may hold active "
@@ -377,16 +428,19 @@ def _check_no_self_escalation(store: pyoxigraph.Store) -> None:
                 or res_low == "permissions"
                 or res_low.startswith("permissions/")
                 or "resource/permissions" in res_low
+                or (act == "admin" and (res_low == "agent" or res_low.startswith("agent/")))
             ):
                 msg = (
                     f"Invariant 'no-self-escalation' failed: subject {subj!r} cannot hold "
-                    f"{act!r} on {res!r} (covers permissions/*)"
+                    f"{act!r} on {res!r} (covers permissions/* or agent/* admin)"
                 )
                 raise PermissionInvariantViolation(msg)
 
 
 def _check_no_audit_tampering(store: pyoxigraph.Store) -> None:
-    """Enforce no-audit-tampering across legacy triples and all non-human Grant Nodes (A2, A6)."""
+    """Enforce no-audit-tampering across legacy triples and all non-human Grant Nodes (A2, A6, B14)."""
+    import re
+
     if sparql_ask_bool(store, NO_AUDIT_TAMPERING_QUERY):
         msg = (
             "Invariant 'no-audit-tampering' failed: No agent, service, or role may hold "
@@ -394,7 +448,6 @@ def _check_no_audit_tampering(store: pyoxigraph.Store) -> None:
         )
         raise PermissionInvariantViolation(msg)
 
-    # Also catch legacy dbwildcard write/delete/admin triples
     q_legacy_wild = f"""
     ASK WHERE {{
       GRAPH <{GRAPH_IRI}> {{
@@ -426,21 +479,22 @@ def _check_no_audit_tampering(store: pyoxigraph.Store) -> None:
         sens = g["sensitivity"]
         if not _is_human_subject(subj) and act in ("write", "delete", "admin"):
             res_low = res.lower()
+            res_alnum = re.sub(r"[^a-z0-9]", "", res_low)
             if (
                 _invariant_resource_matches(res, "table/audit_log")
                 or _invariant_resource_matches(res, "db/audit_log")
-                or "audit_log" in res_low
+                or "auditlog" in res_alnum
                 or (sens == "control_plane" and "audit" in res_low)
             ):
                 msg = (
                     f"Invariant 'no-audit-tampering' failed: subject {subj!r} cannot hold "
-                    f"{act!r} on {res!r} (covers table/audit_log)"
+                    f"{act!r} on {res!r} (covers audit_log)"
                 )
                 raise PermissionInvariantViolation(msg)
 
 
 def _check_no_lethal_trifecta(store: pyoxigraph.Store) -> None:
-    """Enforce no-lethal-trifecta across all non-human subjects, aliases, HTTP GET, and MCP egress (A2, A3, A6)."""
+    """Enforce no-lethal-trifecta across all non-human subjects, aliases, HTTP GET, infra, and MCP egress (A2, A3, A6, B14)."""
     from .vocabulary import VOCABULARY
 
     if sparql_ask_bool(store, NO_LETHAL_TRIFECTA_QUERY):
@@ -457,6 +511,15 @@ def _check_no_lethal_trifecta(store: pyoxigraph.Store) -> None:
             continue
         by_subject.setdefault(subj.strip().lower(), []).append(g)
 
+    egress_mcp_words = (
+        *_EGRESS_MCP_KEYWORDS,
+        "create_issue",
+        "create_pr",
+        "comment",
+        "message",
+        "github",
+    )
+
     for subj, grants in by_subject.items():
         has_secret = False
         has_egress = False
@@ -468,7 +531,10 @@ def _check_no_lethal_trifecta(store: pyoxigraph.Store) -> None:
             cat = VOCABULARY.classify_resource(res).name
 
             if act in ("read", "propose", "execute", "write", "delete", "admin") and (
-                cat == "secret" or sens == "restricted" or res_low == "*"
+                cat == "secret"
+                or (sens == "restricted" and cat != "infra")
+                or res_low == "*"
+                or any(kw in res_low for kw in _SENSITIVE_RESOURCE_KEYWORDS)
             ):
                 has_secret = True
 
@@ -478,11 +544,11 @@ def _check_no_lethal_trifecta(store: pyoxigraph.Store) -> None:
                 # HTTP GET / read on an external API can exfiltrate secrets via URL/headers
                 has_egress = True
             elif (
-                cat == "queue" and act in ("execute", "write", "delete", "admin")
+                cat in ("queue", "infra") and act in ("execute", "write", "delete", "admin")
             ) or (
                 cat == "mcp"
                 and act in ("execute", "write", "delete", "admin")
-                and (res_low.endswith("/*") or any(kw in res_low for kw in _EGRESS_MCP_KEYWORDS))
+                and (res_low.endswith("/*") or any(kw in res_low for kw in egress_mcp_words))
             ):
                 has_egress = True
 

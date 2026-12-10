@@ -150,6 +150,12 @@ def extract_file_resource(
         if not path_str:
             msg = f"Empty path for {arg_name!r}"
             raise ValueError(msg)
+        # Resolve symlinks when the target exists on disk (B18)
+        try:
+            if os.path.islink(path_str) or os.path.exists(path_str):
+                path_str = os.path.realpath(path_str).replace("\\", "/")
+        except OSError:
+            pass
         normalized = posixpath.normpath(path_str).lstrip("/")
         if not normalized or normalized == ".":
             msg = f"Invalid normalized path for {arg_name!r}: {raw!r}"
@@ -173,7 +179,9 @@ def extract_http_resource(
         if not isinstance(raw, str) or not raw.strip():
             msg = f"Expected non-empty URL string for {arg_name!r}"
             raise ValueError(msg)
-        cleaned = raw.strip()
+        cleaned = raw.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
+        if cleaned.startswith("//"):
+            cleaned = f"https:{cleaned}"
         parsed = urlparse(cleaned)
         host = parsed.hostname
         if not host and "://" not in cleaned:
@@ -186,6 +194,7 @@ def extract_http_resource(
     return _extractor
 
 
+_INVISIBLE_LEADING = "\ufeff\u200b\u200c\u200d\u2060\u00a0"
 _SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 _SQL_STRING_LIT_RE = re.compile(r"'(?:''|[^'])*'")
 _IDENT_PART = r'(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[a-zA-Z_][a-zA-Z0-9_$]*)'
@@ -196,7 +205,7 @@ _SQL_FORBIDDEN_LEADING_RE = re.compile(
     re.IGNORECASE,
 )
 _SQL_ALLOWED_TOP_RE = re.compile(
-    r"^(?:WITH|SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE)\b",
+    r"^(?:\(\s*SELECT|WITH|SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|TABLE|VALUES)\b",
     re.IGNORECASE,
 )
 _SQL_CTE_NAME_RE = re.compile(
@@ -209,13 +218,6 @@ _SQL_MUTATION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(rf"\bINSERT\s+(?:INTO\s+)?{_TABLE_IDENT}", re.IGNORECASE), "write"),
     (re.compile(rf"\bUPDATE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
     (re.compile(rf"\bDELETE\s+(?:FROM\s+)?{_TABLE_IDENT}", re.IGNORECASE), "delete"),
-    (
-        re.compile(
-            rf"\bDROP\s+(?:TABLE|VIEW|INDEX|MATERIALIZED\s+VIEW|DATABASE)\s+(?:IF\s+EXISTS\s+)?{_TABLE_IDENT}",
-            re.IGNORECASE,
-        ),
-        "delete",
-    ),
     (re.compile(rf"\bTRUNCATE\s+(?:TABLE\s+)?{_TABLE_IDENT}", re.IGNORECASE), "delete"),
     (re.compile(rf"\bALTER\s+TABLE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
     (
@@ -223,9 +225,17 @@ _SQL_MUTATION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "write",
     ),
 )
-# Read table references: FROM <table> (not followed by '(' subquery) and JOIN <table>
+_SQL_DROP_CLAUSE_RE = re.compile(
+    r"\bDROP\s+(?:TABLE|VIEW|INDEX|MATERIALIZED\s+VIEW|DATABASE)\s+(?:IF\s+EXISTS\s+)?(.+?)(?=\b(?:CASCADE|RESTRICT)\b|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+# Read table references: FROM <table> (including FROM"table" with no space) and JOIN <table>
 _SQL_READ_TABLE_RE = re.compile(
-    rf"\b(?:FROM|JOIN)\s+(?!\(){_TABLE_IDENT}",
+    rf"\b(?:FROM|JOIN)(?:\s+|(?=[`\"\[])|\s*\(\s*(?!SELECT\b)){_TABLE_IDENT}",
+    re.IGNORECASE,
+)
+_SQL_SHORTHAND_TABLE_RE = re.compile(
+    rf"(?:^|(?:\bUNION(?:\s+ALL)?|\bINTERSECT|\bEXCEPT)\s+)TABLE\s+{_TABLE_IDENT}",
     re.IGNORECASE,
 )
 _SQL_KEYWORDS_NOT_TABLES = frozenset(
@@ -250,6 +260,7 @@ _SQL_KEYWORDS_NOT_TABLES = frozenset(
         "unnest",
         "generate_series",
         "dual",
+        "table",
     }
 )
 
@@ -259,36 +270,45 @@ def _clean_sql_identifier(raw_ident: str) -> str:
     return ".".join(p.lower() for p in parts if p)
 
 
+def _strip_sql_literals_then_comments(raw: str) -> str:
+    """Replace string literals BEFORE stripping comments so `'--'` cannot hide SQL (B1)."""
+    cleaned = (raw or "").lstrip(_INVISIBLE_LEADING).strip()
+    # Replace quoted string literals first, then strip comments
+    no_lits = _SQL_STRING_LIT_RE.sub("''", cleaned)
+    return _SQL_COMMENT_RE.sub(" ", no_lits).strip()
+
+
 def looks_like_sql(raw: str) -> bool:
     """Return True if *raw* begins with a SQL keyword/comment or contains multi-statement SQL."""
-    cleaned = _SQL_COMMENT_RE.sub(" ", raw or "").strip()
-    if not cleaned:
+    sanitized = _strip_sql_literals_then_comments(raw)
+    if not sanitized:
         return False
-    if _SQL_ALLOWED_TOP_RE.match(cleaned) or _SQL_FORBIDDEN_LEADING_RE.match(cleaned):
+    if _SQL_ALLOWED_TOP_RE.match(sanitized) or _SQL_FORBIDDEN_LEADING_RE.match(sanitized):
         return True
-    stripped_lits = _SQL_STRING_LIT_RE.sub("''", cleaned)
-    return ";" in stripped_lits and bool(
+    return ";" in sanitized and bool(
         re.search(
-            r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|MERGE|EXPLAIN|WITH)\b",
-            stripped_lits,
+            r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|MERGE|EXPLAIN|WITH|TABLE|VALUES)\b",
+            sanitized,
             re.IGNORECASE,
         )
     )
 
 
 _SQL_SIDE_CHANNEL_RE = re.compile(
-    r"(?:\bINTO\s+(?:OUTFILE|DUMPFILE)\b|"
-    r"\b(?:dblink(?:_[a-z0-9_]+)?|pg_read_file|pg_read_binary_file|pg_ls_dir|"
-    r"lo_import|lo_export|load_file|openrowset|opendatasource|xp_cmdshell|"
-    r"utl_http|utl_file|http_get|http_post)\s*\()",
+    r"(?:\bINTO\s+(?:OUTFILE|DUMPFILE)\b|\bMERGE\s+INTO\b|"
+    r"(?:^|[^a-z0-9_])[\"`\[]?(?:dblink(?:_[a-z0-9_]+)?|pg_read_file|pg_read_binary_file|"
+    r"pg_ls_dir|pg_stat_file|pg_execute_server_program|lo_import|lo_export|load_file|"
+    r"openrowset|opendatasource|xp_cmdshell|utl_http|utl_file|http_get|http_post|"
+    r"query_to_xml|query_to_json|query_to_xmlschema|cursor_to_xml|table_to_xml|"
+    r"set_config)\b[\"`\]]?\s*\()",
     re.IGNORECASE,
 )
 _SQL_TABLE_FUNC_RE = re.compile(
-    rf"\b(?:FROM|JOIN)\s+{_TABLE_IDENT}\s*\(",
+    rf"\b(?:FROM|JOIN)(?:\s+|(?=[`\"\[])|\s*\(\s*){_TABLE_IDENT}\s*\(",
     re.IGNORECASE,
 )
 _SQL_FROM_CLAUSE_RE = re.compile(
-    r"\bFROM\s+(?!\()(.+?)(?=\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|"
+    r"\bFROM(?:\s+|(?=[`\"\[]))(?!\()(.+?)(?=\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|"
     r"UNION|INTERSECT|EXCEPT|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|NATURAL|ON|USING|"
     r"SET|VALUES|INTO|FOR\s+UPDATE|RETURNING)\b|\)|$)",
     re.IGNORECASE | re.DOTALL,
@@ -318,26 +338,18 @@ def _split_top_level_commas(text: str) -> list[str]:
 
 
 def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
-    """Deterministically extract ALL ``(action, 'table/<name>')`` pairs from a SQL statement (A7).
+    """Deterministically extract ALL ``(action, 'table/<name>')`` pairs from a SQL statement (defense-in-depth).
 
-    Fails closed (raises ``ValueError``) on:
-    - multi-statement SQL (semicolons followed by another statement)
-    - unsupported / opaque constructs (``EXPLAIN``, ``MERGE``, ``CALL``, ``EXEC``, ``DO``,
-      ``COPY``, ``ATTACH``, ``PRAGMA``, ``GRANT``, ``REVOKE``, etc.)
-    - SQL side channels (``INTO OUTFILE``/``DUMPFILE``, ``dblink(...)``, ``pg_read_file(...)``,
-      table-valued functions in ``FROM``/``JOIN``)
-    - any statement from which no valid table targets can be extracted
-
-    Extracts EVERY referenced table across comma joins (``FROM a, b``), ``UNION``/``INTERSECT``/
-    ``EXCEPT``, ``JOIN``, subqueries, and ``WITH`` CTEs (including data-modifying CTEs).
+    Note: Argument-level SQL parsing is defense-in-depth. For strong isolation on
+    arbitrary SQL tools, compile Agent RAC grants into native database roles via
+    ``rac compile --target postgres``.
     """
     if not isinstance(raw, str) or not raw.strip():
         msg = "Expected non-empty SQL string"
         raise ValueError(msg)
 
-    # Strip comments and string literals before structural analysis
-    no_comments = _SQL_COMMENT_RE.sub(" ", raw).strip()
-    sanitized = _SQL_STRING_LIT_RE.sub("''", no_comments).strip()
+    # Strip string literals BEFORE comments so `'--'` inside strings cannot hide SQL (B1)
+    sanitized = _strip_sql_literals_then_comments(raw)
     if not sanitized:
         msg = f"Empty SQL statement after stripping comments: {raw!r}"
         raise ValueError(msg)
@@ -369,7 +381,6 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
         msg = f"Could not extract SQL action and table from query: {raw!r}"
         raise ValueError(msg)
 
-    # Collect declared CTE names so local CTE aliases are not mistaken for physical tables
     cte_names = {
         _clean_sql_identifier(m.group(1))
         for m in _SQL_CTE_NAME_RE.finditer(sanitized)
@@ -378,21 +389,29 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
     results: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
-    def _add(action: str, raw_table: str) -> None:
+    def _add(action: str, raw_table: str, *, allow_cte_shadow: bool = False) -> None:
         table = _clean_sql_identifier(raw_table)
-        if not table or table in _SQL_KEYWORDS_NOT_TABLES or table in cte_names:
+        if not table or table in _SQL_KEYWORDS_NOT_TABLES:
+            return
+        if not allow_cte_shadow and table in cte_names:
             return
         pair = (action, f"table/{table}")
         if pair not in seen:
             seen.add(pair)
             results.append(pair)
 
-    # 1. Extract all mutation targets (INSERT, UPDATE, DELETE, DROP, TRUNCATE, ALTER, CREATE)
+    # 1. Extract all mutation targets (INSERT, UPDATE, DELETE, DROP multi-table, TRUNCATE, ALTER, CREATE)
     for pattern, action in _SQL_MUTATION_PATTERNS:
         for match in pattern.finditer(sanitized):
-            _add(action, match.group(1))
+            _add(action, match.group(1), allow_cte_shadow=True)
 
-    # 2. Extract all read targets (FROM including comma joins + JOIN across UNIONs, subqueries, CTEs)
+    for drop_match in _SQL_DROP_CLAUSE_RE.finditer(sanitized):
+        for item in _split_top_level_commas(drop_match.group(1)):
+            tbl_match = _SQL_LEADING_TABLE_RE.match(item.strip())
+            if tbl_match:
+                _add("delete", tbl_match.group(1), allow_cte_shadow=True)
+
+    # 2. Extract all read targets (FROM including comma joins, JOIN, shorthand TABLE)
     delete_tables = {res for act, res in results if act == "delete"}
     is_top_delete = sanitized.upper().startswith("DELETE")
 
@@ -408,7 +427,6 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
             seen.add(pair)
             results.append(pair)
 
-    # 2a. Full FROM clauses (handles comma joins like `FROM orders o, audit_log a`)
     for from_match in _SQL_FROM_CLAUSE_RE.finditer(sanitized):
         clause = from_match.group(1)
         for item in _split_top_level_commas(clause):
@@ -419,8 +437,10 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
             if tbl_match:
                 _add_read(tbl_match.group(1))
 
-    # 2b. All explicit FROM / JOIN targets
     for match in _SQL_READ_TABLE_RE.finditer(sanitized):
+        _add_read(match.group(1))
+
+    for match in _SQL_SHORTHAND_TABLE_RE.finditer(sanitized):
         _add_read(match.group(1))
 
     if not results:

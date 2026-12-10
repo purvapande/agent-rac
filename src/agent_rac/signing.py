@@ -231,6 +231,7 @@ def canonical_approval_payload(
     risk_level: str | None = None,
     sensitivity: str | None = None,
     status: str = "approved",
+    store_id: str | None = None,
 ) -> bytes:
     """Build the canonical, domain-separated byte payload signed for a grant approval."""
     obj = {
@@ -245,6 +246,7 @@ def canonical_approval_payload(
         "risk_level": risk_level,
         "sensitivity": sensitivity,
         "status": status,
+        "store_id": store_id,
     }
     encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return _DOMAIN_PREFIX + encoded
@@ -255,12 +257,14 @@ def canonical_revocation_list_payload(
     sequence: int,
     updated_at: datetime,
     revoked_grants: Mapping[str, str],
+    store_id: str | None = None,
 ) -> bytes:
     """Build the canonical, domain-separated byte payload for a SignedRevocationList."""
     obj = {
         "sequence": int(sequence),
         "updated_at": _iso_utc(updated_at),
         "revoked_grants": {k: revoked_grants[k] for k in sorted(revoked_grants)},
+        "store_id": store_id,
     }
     encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return _REVOCATION_DOMAIN_PREFIX + encoded
@@ -272,14 +276,23 @@ class SignedRevocationList(BaseModel):
     sequence: int = Field(ge=1)
     updated_at: datetime
     revoked_grants: dict[str, str] = Field(default_factory=dict)
+    store_id: str | None = None
     key_id: str
     signature: str
 
-    def verify(self, trusted_keys: Mapping[str, Ed25519PublicKey]) -> bool:
+    def verify(
+        self,
+        trusted_keys: Mapping[str, Ed25519PublicKey],
+        *,
+        expected_store_id: str | None = None,
+    ) -> bool:
+        if expected_store_id is not None and self.store_id != expected_store_id:
+            return False
         payload = canonical_revocation_list_payload(
             sequence=self.sequence,
             updated_at=self.updated_at,
             revoked_grants=self.revoked_grants,
+            store_id=self.store_id,
         )
         return verify_approval_signature(
             payload,
@@ -365,6 +378,7 @@ def sign_revocation_list(
     sequence: int,
     revoked_grants: Mapping[str, str],
     updated_at: datetime | None = None,
+    store_id: str | None = None,
 ) -> SignedRevocationList:
     """Create and sign a new ``SignedRevocationList`` with *signer*."""
     ts = updated_at or datetime.now(UTC)
@@ -375,12 +389,14 @@ def sign_revocation_list(
         sequence=sequence,
         updated_at=ts,
         revoked_grants=ordered,
+        store_id=store_id,
     )
     sig = signer.sign(payload)
     return SignedRevocationList(
         sequence=sequence,
         updated_at=ts,
         revoked_grants=ordered,
+        store_id=store_id,
         key_id=signer.key_id,
         signature=sig,
     )

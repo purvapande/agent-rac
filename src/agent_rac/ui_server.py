@@ -225,12 +225,21 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(body)
 
         def _send_html(self, html_bytes: bytes, status: int = HTTPStatus.OK) -> None:
+            nonce = secrets.token_urlsafe(18)
+            rendered = html_bytes.replace(b"<script>", f'<script nonce="{nonce}">'.encode("ascii"), 1)
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html_bytes)))
+            self.send_header("Content-Length", str(len(rendered)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Content-Security-Policy",
+                f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
-            self.wfile.write(html_bytes)
+            self.wfile.write(rendered)
 
         def _read_json_body(self) -> dict[str, Any]:
             length_raw = self.headers.get("Content-Length", "0")

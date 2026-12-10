@@ -54,6 +54,7 @@ P_REASONING = f"{_GP}/reasoning"
 P_SENSITIVITY = f"{_GP}/sensitivity"
 P_APPROVAL_SIGNATURE = f"{_GP}/approvalSignature"
 P_APPROVAL_KEY_ID = f"{_GP}/approvalKeyId"
+P_APPROVED_EFFECTIVE_FROM = f"{_GP}/approvedEffectiveFrom"
 P_APPROVED_EFFECTIVE_UNTIL = f"{_GP}/approvedEffectiveUntil"
 _REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
 P_REVOCATION_LIST_JSON = f"{_GP}/revocationListJson"
@@ -105,7 +106,12 @@ class GrantNode(BaseModel):
     tampered: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
 
-    def verify_signature(self, trusted_keys: dict[str, Any]) -> bool:
+    def verify_signature(
+        self,
+        trusted_keys: dict[str, Any],
+        *,
+        store_id: str | None = None,
+    ) -> bool:
         """Verify this grant's Ed25519 approval signature against *trusted_keys*."""
         if self.tampered:
             return False
@@ -128,6 +134,7 @@ class GrantNode(BaseModel):
             risk_level=self.risk_level.value,
             sensitivity=self.sensitivity,
             status=GrantStatus.APPROVED.value,
+            store_id=store_id,
         )
         return verify_approval_signature(
             payload,
@@ -440,7 +447,12 @@ class GrantStore:
             raise ValueError(msg)
 
         now = _ensure_utc(approved_at or _utcnow())
-        eff_from = _ensure_utc(effective_from or existing.effective_from or now)
+        if effective_from is not None:
+            eff_from = _ensure_utc(effective_from)
+        elif inherit_proposed_expiry and existing.effective_from is not None:
+            eff_from = _ensure_utc(existing.effective_from)
+        else:
+            eff_from = now
         if ttl_seconds is not None:
             if ttl_seconds <= 0:
                 msg = "ttl_seconds must be positive"
@@ -484,6 +496,12 @@ class GrantStore:
             pyoxigraph.Quad(
                 g_node, pyoxigraph.NamedNode(P_EFFECTIVE_FROM), _dt_lit(eff_from), graph_node
             ),
+            pyoxigraph.Quad(
+                g_node,
+                pyoxigraph.NamedNode(P_APPROVED_EFFECTIVE_FROM),
+                _dt_lit(eff_from),
+                graph_node,
+            ),
         ]
         if existing.sensitivity is None:
             quads.append(
@@ -522,6 +540,7 @@ class GrantStore:
                 risk_level=existing.risk_level.value,
                 sensitivity=eff_sens,
                 status=GrantStatus.APPROVED.value,
+                store_id=self._graph.store_id,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -879,6 +898,7 @@ class GrantStore:
                 risk_level=new_risk.value,
                 sensitivity=new_sens,
                 status=GrantStatus.APPROVED.value,
+                store_id=self._graph.store_id,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -951,9 +971,16 @@ class GrantStore:
 
             # Because triples are append-only, multiple effectiveFrom/effectiveUntil may exist:
             # take the latest effectiveFrom and the earliest effectiveUntil (revocation closes it).
+            app_from_dts = [
+                d for v in props.get(P_APPROVED_EFFECTIVE_FROM, []) if (d := _parse_dt(v))
+            ]
             eff_from_dts = [d for v in props.get(P_EFFECTIVE_FROM, []) if (d := _parse_dt(v))]
             eff_until_dts = [d for v in props.get(P_EFFECTIVE_UNTIL, []) if (d := _parse_dt(v))]
-            eff_from = max(eff_from_dts) if eff_from_dts else None
+            eff_from = (
+                app_from_dts[0]
+                if app_from_dts
+                else (max(eff_from_dts) if eff_from_dts else None)
+            )
             eff_until = min(eff_until_dts) if eff_until_dts else None
 
             # Derive canonical current status from immutable lifecycle timestamps
@@ -977,6 +1004,7 @@ class GrantStore:
                 P_RESOURCE,
                 P_APPROVED_BY,
                 P_APPROVED_AT,
+                P_APPROVED_EFFECTIVE_FROM,
                 P_APPROVED_EFFECTIVE_UNTIL,
                 P_APPROVAL_SIGNATURE,
                 P_APPROVAL_KEY_ID,
@@ -1141,6 +1169,7 @@ class GrantStore:
             sequence=next_seq,
             revoked_grants=revoked,
             updated_at=now,
+            store_id=self._graph.store_id,
         )
 
         rl_node = pyoxigraph.NamedNode(_REVOCATION_LIST_IRI)
@@ -1170,6 +1199,8 @@ class GrantStore:
         trusted_keys: dict[str, Any],
     ) -> tuple[bool, dict[str, datetime | None]]:
         """Return ``(ok, {grant_id: revoked_at})``; ``ok=False`` means fail closed."""
+        if getattr(self._graph, "_revocation_watermark_corrupt", False):
+            return False, {}
         hwm = self._graph._revocation_high_water_mark
         try:
             srl = self.get_revocation_list()
@@ -1181,7 +1212,7 @@ class GrantStore:
                 return False, {}
             return True, {}
 
-        if not srl.verify(trusted_keys):
+        if not srl.verify(trusted_keys, expected_store_id=self._graph.store_id):
             return False, {}
         if srl.sequence < hwm:
             return False, {}
@@ -1204,9 +1235,11 @@ class GrantStore:
         norm_subject = _normalize_subject(subject)
         require_signed, trusted_keys, max_ttl = self._graph._resolve_signature_policy()
         revoked_map: dict[str, datetime | None] = {}
+        store_id: str | None = None
         if require_signed:
             if not trusted_keys:
                 return False
+            store_id = self._graph.store_id
             srl_ok, revoked_map = self._verified_revoked_grant_map(trusted_keys)
             if not srl_ok:
                 return False
@@ -1220,7 +1253,7 @@ class GrantStore:
                     continue
             if not g.is_active_at(t):
                 continue
-            if require_signed and not g.verify_signature(trusted_keys):
+            if require_signed and not g.verify_signature(trusted_keys, store_id=store_id):
                 continue
             if max_ttl is not None:
                 if g.approved_effective_until is None or g.effective_from is None:

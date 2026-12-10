@@ -307,9 +307,9 @@
         <span class="tag hidden" id="approver-badge"></span>
       </div>
       <div class="header-actions">
-        <button onclick="loadSampleAgent()">Load Sample Agent</button>
-        <button onclick="openProposeModal()">+ Propose Grant</button>
-        <button class="primary" onclick="openWizard()">+ Onboard Agent</button>
+        <button data-action="loadSampleAgent">Load Sample Agent</button>
+        <button data-action="openProposeModal">+ Propose Grant</button>
+        <button class="primary" data-action="openWizard">+ Onboard Agent</button>
       </div>
     </div>
   </header>
@@ -337,9 +337,9 @@
     </div>
 
     <div class="tabs">
-      <button class="tab-btn active" data-tab="queue" onclick="switchTab('queue')">Approval Queue</button>
-      <button class="tab-btn" data-tab="active" onclick="switchTab('active')">Active Grants</button>
-      <button class="tab-btn" data-tab="history" onclick="switchTab('history')">History &amp; Time-Travel</button>
+      <button class="tab-btn active" data-tab="queue" data-action="switchTab" data-arg="queue">Approval Queue</button>
+      <button class="tab-btn" data-tab="active" data-action="switchTab" data-arg="active">Active Grants</button>
+      <button class="tab-btn" data-tab="history" data-action="switchTab" data-arg="history">History &amp; Time-Travel</button>
     </div>
 
     <!-- Approval Queue -->
@@ -350,8 +350,8 @@
     <!-- Active Grants -->
     <section id="tab-active" class="hidden">
       <div class="card-header">
-        <input id="active-filter" placeholder="Filter by agent or resource..." oninput="renderActive()" style="min-width: 260px;" />
-        <button class="sm" onclick="refreshAll()">Refresh</button>
+        <input id="active-filter" placeholder="Filter by agent or resource..." data-input-action="renderActive" style="min-width: 260px;" />
+        <button class="sm" data-action="refreshAll">Refresh</button>
       </div>
       <div id="active-list"></div>
     </section>
@@ -391,7 +391,7 @@
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-          <button class="primary" onclick="runSimulation()">Check Access</button>
+          <button class="primary" data-action="runSimulation">Check Access</button>
           <div id="sim-result" style="font-size:13px;font-weight:600;"></div>
         </div>
       </div>
@@ -399,7 +399,7 @@
       <div class="card">
         <div class="card-header">
           <strong>Append-Only Grant Ledger</strong>
-          <input id="history-filter" placeholder="Filter by agent or resource..." oninput="renderHistory()" />
+          <input id="history-filter" placeholder="Filter by agent or resource..." data-input-action="renderHistory" />
         </div>
         <div id="history-list"></div>
       </div>
@@ -414,7 +414,7 @@
           <strong>Guided Agent Onboarding Wizard</strong>
           <div style="font-size:12px;color:var(--muted);">Default-deny: only explicitly mapped tools &amp; directories can be proposed.</div>
         </div>
-        <button class="sm" onclick="closeWizard()">Close</button>
+        <button class="sm" data-action="closeWizard">Close</button>
       </div>
       <div class="modal-body">
         <div class="stepper">
@@ -439,7 +439,7 @@
                 <strong>Just exploring?</strong>
                 <div style="font-size:12px;color:var(--muted);">Stage a realistic 5-grant <code>billing-bot</code> demo (including a Lethal Trifecta pair to test the invariant).</div>
               </div>
-              <button class="primary sm" onclick="loadSampleFromWizard()">Load Sample Agent</button>
+              <button class="primary sm" data-action="loadSampleFromWizard">Load Sample Agent</button>
             </div>
           </div>
         </div>
@@ -449,9 +449,9 @@
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
             <div style="font-size:13px;color:var(--muted);">Select specific functions this agent may call (separate from what your org's tools support):</div>
             <div style="display:flex;gap:6px;">
-              <button class="sm" onclick="applyPreset('read_only')">Preset: Read-Only</button>
-              <button class="sm" onclick="applyPreset('draft_only')">Preset: Draft-Only</button>
-              <button class="sm" onclick="applyPreset('clear')">Clear</button>
+              <button class="sm" data-action="applyPreset" data-arg="read_only">Preset: Read-Only</button>
+              <button class="sm" data-action="applyPreset" data-arg="draft_only">Preset: Draft-Only</button>
+              <button class="sm" data-action="applyPreset" data-arg="clear">Clear</button>
             </div>
           </div>
           <div id="wiz-warnings" class="banner warn hidden"></div>
@@ -470,8 +470,8 @@
                 <code id="wiz-cwd" class="mono-pill">.</code>
               </div>
               <div style="display:flex;gap:6px;">
-                <button class="sm" onclick="browseDir('')">Root</button>
-                <button class="sm primary" onclick="scanSelectedDirs()">Scan Mapped Directories (<span id="wiz-dir-count">0</span>)</button>
+                <button class="sm" data-action="browseDir" data-arg="">Root</button>
+                <button class="sm primary" data-action="scanSelectedDirs">Scan Mapped Directories (<span id="wiz-dir-count">0</span>)</button>
               </div>
             </div>
             <div id="wiz-dir-list" class="card" style="padding:0;max-height:220px;overflow-y:auto;"></div>
@@ -499,11 +499,11 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button id="wiz-back" onclick="wizNav(-1)">Back</button>
+        <button id="wiz-back" data-action="wizNav" data-arg="-1">Back</button>
         <div style="display:flex;gap:8px;">
-          <button id="wiz-next" class="primary" onclick="wizNav(1)">Next</button>
-          <button id="wiz-stage" class="primary hidden" onclick="stageOnboarding()">Stage Proposed Grants</button>
-          <button id="wiz-finish" class="primary hidden" onclick="closeWizard()">Go to Approval Queue</button>
+          <button id="wiz-next" class="primary" data-action="wizNav" data-arg="1">Next</button>
+          <button id="wiz-stage" class="primary hidden" data-action="stageOnboarding">Stage Proposed Grants</button>
+          <button id="wiz-finish" class="primary hidden" data-action="closeWizard">Go to Approval Queue</button>
         </div>
       </div>
     </div>
@@ -514,7 +514,7 @@
     <div class="modal" style="max-width:520px;">
       <div class="modal-header">
         <strong>Propose Permission Grant</strong>
-        <button class="sm" onclick="closeProposeModal()">Close</button>
+        <button class="sm" data-action="closeProposeModal">Close</button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
         <div class="field"><label>Agent ID</label><input id="prop-subject" placeholder="agent:billing-bot" /></div>
@@ -537,8 +537,8 @@
         <div class="field"><label>Reasoning</label><input id="prop-reasoning" placeholder="Why does this agent need access?" /></div>
       </div>
       <div class="modal-footer">
-        <button onclick="closeProposeModal()">Cancel</button>
-        <button class="primary" onclick="submitProposal()">Stage Proposal</button>
+        <button data-action="closeProposeModal">Cancel</button>
+        <button class="primary" data-action="submitProposal">Stage Proposal</button>
       </div>
     </div>
   </div>
@@ -548,7 +548,7 @@
     <div class="modal" style="max-width:640px;">
       <div class="modal-header">
         <strong>Grant Supersedes Lineage</strong>
-        <button class="sm" onclick="document.getElementById('lineage-modal').classList.add('hidden')">Close</button>
+        <button class="sm" data-action="closeLineageModal">Close</button>
       </div>
       <div class="modal-body" id="lineage-body"></div>
     </div>
@@ -572,7 +572,7 @@
       </div>
       <div class="modal-footer">
         <span style="font-size:12px;color:var(--muted);">Protects local approvals from browsers and cross-origin requests.</span>
-        <button class="primary" onclick="unlockSession()">Unlock</button>
+        <button class="primary" data-action="unlockSession">Unlock</button>
       </div>
     </div>
   </div>
@@ -594,7 +594,7 @@
     function showBanner(msg, type = 'success') {
       const el = document.getElementById('banner');
       el.className = `banner ${type}`;
-      el.innerHTML = `<span>${esc(msg)}</span><button class="sm" onclick="this.parentElement.classList.add('hidden')">Dismiss</button>`;
+      el.innerHTML = `<span>${esc(msg)}</span><button class="sm" data-action="dismissBanner">Dismiss</button>`;
       el.classList.remove('hidden');
     }
 
@@ -698,24 +698,25 @@
           <div class="grant-meta">
             <div class="grant-title">
               <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
+              <span class="badge">${esc(g.sensitivity || 'internal')}</span>
               <span class="mono-pill">${esc(g.subject)}</span>
               <span>${esc(g.action)}</span>
               <span class="mono-pill">${esc(g.resource)}</span>
             </div>
             <div class="grant-sub">
               ${g.reasoning ? `<div>${esc(g.reasoning)}</div>` : ''}
-              <div>Proposed by <code>${esc(g.proposed_by)}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
+              <div>Proposed by <code>${esc(g.proposed_by)}</code> · Start: <code>${esc(g.effective_from || 'Immediate')}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
             </div>
           </div>
           <div class="grant-actions">
-            <select id="ttl-${esc(g.grant_id)}" class="sm" style="padding:5px 7px;font-size:12px;">
+            <select class="sm grant-ttl-select" data-grant-id="${esc(g.grant_id)}" style="padding:5px 7px;font-size:12px;">
               <option value="">Indefinite</option>
               <option value="900">15m TTL</option>
               <option value="3600" selected>1h TTL</option>
               <option value="86400">24h TTL</option>
             </select>
-            <button class="success sm" onclick="approveGrant('${esc(g.grant_id)}')">Approve</button>
-            <button class="danger sm" onclick="rejectGrant('${esc(g.grant_id)}')">Reject</button>
+            <button class="success sm" data-action="approveGrant" data-arg="${esc(g.grant_id)}">Approve</button>
+            <button class="danger sm" data-action="rejectGrant" data-arg="${esc(g.grant_id)}">Reject</button>
           </div>
         </div>
       `).join('');
@@ -748,8 +749,8 @@
             </div>
           </div>
           <div class="grant-actions">
-            <button class="sm" onclick="viewLineage('${esc(g.grant_id)}')">Lineage</button>
-            <button class="danger sm" onclick="revokeGrant('${esc(g.grant_id)}')">Revoke</button>
+            <button class="sm" data-action="viewLineage" data-arg="${esc(g.grant_id)}">Lineage</button>
+            <button class="danger sm" data-action="revokeGrant" data-arg="${esc(g.grant_id)}">Revoke</button>
           </div>
         </div>
       `).join('');
@@ -782,14 +783,15 @@
             </div>
           </div>
           <div class="grant-actions">
-            <button class="sm" onclick="viewLineage('${esc(g.grant_id)}')">Lineage</button>
+            <button class="sm" data-action="viewLineage" data-arg="${esc(g.grant_id)}">Lineage</button>
           </div>
         </div>
       `).join('');
     }
 
     async function approveGrant(id) {
-      const ttlVal = document.getElementById(`ttl-${id}`)?.value;
+      const ttlEl = Array.from(document.querySelectorAll('.grant-ttl-select')).find(el => el.dataset.grantId === id);
+      const ttlVal = ttlEl ? ttlEl.value : '';
       const body = ttlVal ? { ttl_seconds: Number(ttlVal) } : {};
       try {
         await api(`/api/grants/${id}/approve`, { method: 'POST', body: JSON.stringify(body) });
@@ -951,7 +953,7 @@
             const checked = selectedFuncKeys.has(key) ? 'checked' : '';
             return `
               <label class="func-row">
-                <input type="checkbox" ${checked} onchange="toggleFunc('${esc(key)}', this.checked)" />
+                <input type="checkbox" ${checked} data-change-action="toggleFunc" data-arg="${esc(key)}" />
                 <span>
                   <strong>${esc(fn.label)}</strong>
                   <span class="badge ${esc(fn.risk_level)}" style="margin-left:4px;">${esc(fn.action)}</span>
@@ -1032,7 +1034,7 @@
         const dirs = (data.entries || []).filter(e => e.is_dir);
         let html = '';
         if (data.parent_path !== null && data.parent_path !== undefined) {
-          html += `<div class="dir-row"><button class="sm" onclick="browseDir('${esc(data.parent_path)}')">← Up</button><span></span></div>`;
+          html += `<div class="dir-row"><button class="sm" data-action="browseDir" data-arg="${esc(data.parent_path)}">← Up</button><span></span></div>`;
         }
         if (!dirs.length) {
           html += `<div style="padding:14px;font-size:12px;color:var(--muted);">No subdirectories here. You can still map this folder by checking it from its parent or scanning <code>.</code>.</div>`;
@@ -1040,10 +1042,10 @@
           html += dirs.map(d => `
             <div class="dir-row">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-                <input type="checkbox" ${selectedDirs.has(d.path) ? 'checked' : ''} onchange="toggleDir('${esc(d.path)}', this.checked)" />
+                <input type="checkbox" ${selectedDirs.has(d.path) ? 'checked' : ''} data-change-action="toggleDir" data-arg="${esc(d.path)}" />
                 <span>📁 ${esc(d.name)}</span>
               </label>
-              <button class="sm" onclick="browseDir('${esc(d.path)}')">Open</button>
+              <button class="sm" data-action="browseDir" data-arg="${esc(d.path)}">Open</button>
             </div>
           `).join('');
         }
@@ -1143,6 +1145,51 @@
         showBanner(err.message, 'error');
       }
     }
+
+
+    // Delegated event listeners (zero inline onclick/onchange/oninput handlers for strict CSP / B7)
+    document.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-action]');
+      if (!btn) return;
+      const act = btn.dataset.action;
+      const arg = btn.dataset.arg;
+      if (act === 'loadSampleAgent') loadSampleAgent();
+      else if (act === 'openProposeModal') openProposeModal();
+      else if (act === 'openWizard') openWizard();
+      else if (act === 'switchTab') switchTab(arg);
+      else if (act === 'refreshAll') refreshAll();
+      else if (act === 'runSimulation') runSimulation();
+      else if (act === 'closeWizard') closeWizard();
+      else if (act === 'loadSampleFromWizard') loadSampleFromWizard();
+      else if (act === 'applyPreset') applyPreset(arg);
+      else if (act === 'browseDir') browseDir(arg || '');
+      else if (act === 'scanSelectedDirs') scanSelectedDirs();
+      else if (act === 'wizNav') wizNav(Number(arg));
+      else if (act === 'stageOnboarding') stageOnboarding();
+      else if (act === 'closeProposeModal') closeProposeModal();
+      else if (act === 'submitProposal') submitProposal();
+      else if (act === 'closeLineageModal') document.getElementById('lineage-modal').classList.add('hidden');
+      else if (act === 'unlockSession') unlockSession();
+      else if (act === 'dismissBanner') btn.parentElement.classList.add('hidden');
+      else if (act === 'approveGrant') approveGrant(arg);
+      else if (act === 'rejectGrant') rejectGrant(arg);
+      else if (act === 'revokeGrant') revokeGrant(arg);
+      else if (act === 'viewLineage') viewLineage(arg);
+    });
+    document.addEventListener('change', (ev) => {
+      const el = ev.target.closest('[data-change-action]');
+      if (!el) return;
+      const act = el.dataset.changeAction;
+      if (act === 'toggleFunc') toggleFunc(el.dataset.arg, el.checked);
+      else if (act === 'toggleDir') toggleDir(el.dataset.arg, el.checked);
+    });
+    document.addEventListener('input', (ev) => {
+      const el = ev.target.closest('[data-input-action]');
+      if (!el) return;
+      const act = el.dataset.inputAction;
+      if (act === 'renderActive') renderActive();
+      else if (act === 'renderHistory') renderHistory();
+    });
 
     initSession();
   </script>
