@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import json
 import logging
 import os
 import posixpath
@@ -235,167 +236,478 @@ def extract_http_resource(
 
 
 _INVISIBLE_LEADING = "\ufeff\u200b\u200c\u200d\u2060\u00a0"
-_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
-_SQL_STRING_LIT_RE = re.compile(r"'(?:''|[^'])*'")
-_IDENT_PART = r'(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[a-zA-Z_][a-zA-Z0-9_$]*)'
-_TABLE_IDENT = rf"({_IDENT_PART}(?:\s*\.\s*{_IDENT_PART})*)"
 
-_SQL_FORBIDDEN_LEADING_RE = re.compile(
-    r"^(?:EXPLAIN|MERGE|CALL|EXEC|EXECUTE|DO|COPY|ATTACH|DETACH|PRAGMA|LOAD|GRANT|REVOKE|SET|VACUUM|REINDEX|PREPARE|DEALLOCATE)\b",
-    re.IGNORECASE,
-)
-_SQL_ALLOWED_TOP_RE = re.compile(
-    r"^(?:\(\s*SELECT|WITH|SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|TABLE|VALUES)\b",
-    re.IGNORECASE,
-)
-_SQL_CTE_NAME_RE = re.compile(
-    r"(?:\bWITH(?:\s+RECURSIVE)?|,)\s*(" + _IDENT_PART + r")\s*(?:\([^)]*\))?\s+AS\s*\(",
-    re.IGNORECASE,
-)
+try:  # pglast wraps PostgreSQL's own lexer and parser (libpg_query)
+    from pglast import parser as _pg_parser
+except ImportError:  # pragma: no cover - pglast is a hard dependency
+    _pg_parser = None  # type: ignore[assignment]
 
-# Mutation patterns scanned across the entire statement (including data-modifying CTEs and SELECT INTO)
-_SQL_MUTATION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(rf"\bINSERT\s+(?:INTO\s+)?{_TABLE_IDENT}", re.IGNORECASE), "write"),
-    (re.compile(rf"\bUPDATE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
-    (re.compile(rf"\bDELETE\s+(?:FROM\s+)?{_TABLE_IDENT}", re.IGNORECASE), "delete"),
-    (re.compile(rf"\bTRUNCATE\s+(?:TABLE\s+)?{_TABLE_IDENT}", re.IGNORECASE), "delete"),
-    (re.compile(rf"\bALTER\s+TABLE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
-    (
-        re.compile(rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_TABLE_IDENT}", re.IGNORECASE),
-        "write",
-    ),
-    # D2: SELECT ... INTO [TEMP|UNLOGGED] [TABLE] target_table creates a table (write)
-    (
-        re.compile(
-            rf"\bSELECT\b.+?\bINTO\s+(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?(?:TABLE\s+)?{_TABLE_IDENT}",
-            re.IGNORECASE | re.DOTALL,
-        ),
-        "write",
-    ),
-)
-_SQL_DROP_CLAUSE_RE = re.compile(
-    r"\bDROP\s+(?:TABLE|VIEW|INDEX|MATERIALIZED\s+VIEW|DATABASE)\s+(?:IF\s+EXISTS\s+)?(.+?)(?=\b(?:CASCADE|RESTRICT)\b|$)",
-    re.IGNORECASE | re.DOTALL,
-)
-# Read table references: FROM <table> (including FROM"table" with no space) and JOIN <table>
-_SQL_READ_TABLE_RE = re.compile(
-    rf"\b(?:FROM|JOIN)(?:\s+|(?=[`\"\[])|\s*\(\s*(?!SELECT\b)){_TABLE_IDENT}",
-    re.IGNORECASE,
-)
-_SQL_SHORTHAND_TABLE_RE = re.compile(
-    rf"(?:^|(?:\bUNION(?:\s+ALL)?|\bINTERSECT|\bEXCEPT)\s+)TABLE\s+{_TABLE_IDENT}",
-    re.IGNORECASE,
-)
-_SQL_KEYWORDS_NOT_TABLES = frozenset(
+# Statement node types that may be parsed and checked; every other statement type is
+# denied (fail closed). MERGE stays denied: earlier rounds decided it is out of scope.
+_SQL_ALLOWED_STMTS = frozenset(
     {
-        "select",
-        "where",
-        "set",
-        "values",
-        "into",
-        "from",
-        "join",
-        "on",
-        "using",
-        "group",
-        "order",
-        "limit",
-        "offset",
-        "union",
-        "intersect",
-        "except",
-        "lateral",
-        "unnest",
-        "generate_series",
-        "dual",
-        "table",
+        "SelectStmt",
+        "InsertStmt",
+        "UpdateStmt",
+        "DeleteStmt",
+        "TruncateStmt",
+        "DropStmt",
+        "CreateStmt",
+        "CreateTableAsStmt",
+        "ViewStmt",
+        "IndexStmt",
+        "AlterTableStmt",
     }
 )
+# Statement types that may appear nested inside another statement (CTEs, subqueries).
+_SQL_ALLOWED_NESTED_STMTS = frozenset({"SelectStmt", "InsertStmt", "UpdateStmt", "DeleteStmt"})
+_SQL_DROPPABLE_OBJECTS = frozenset(
+    {"OBJECT_TABLE", "OBJECT_VIEW", "OBJECT_MATVIEW", "OBJECT_INDEX"}
+)
+_SQL_CREATE_AS_OBJECTS = frozenset({"OBJECT_TABLE", "OBJECT_MATVIEW"})
+# Non-statement AST nodes that execute code or read data in ways we cannot attribute to a table.
+_SQL_DENIED_NODES = frozenset({"RangeFunction", "RangeTableFunc", "JsonTable", "MergeStmt"})
+
+# Functions that execute SQL text, touch the server filesystem/network, sleep, or change settings.
+_SQL_DENIED_FUNCTIONS = frozenset(
+    {
+        "set_config",
+        "current_setting",
+        "setval",
+        "query_to_xml",
+        "query_to_xmlschema",
+        "query_to_xml_and_xmlschema",
+        "query_to_json",
+        "cursor_to_xml",
+        "cursor_to_xmlschema",
+        "table_to_xml",
+        "table_to_xmlschema",
+        "table_to_xml_and_xmlschema",
+        "schema_to_xml",
+        "schema_to_xmlschema",
+        "schema_to_xml_and_xmlschema",
+        "database_to_xml",
+        "database_to_xmlschema",
+        "database_to_xml_and_xmlschema",
+        "ts_stat",
+        "ts_rewrite",
+        "crosstab",
+        "crosstab2",
+        "crosstab3",
+        "crosstab4",
+        "connectby",
+        "load_file",
+        "sleep",
+        "benchmark",
+        "openquery",
+        "openrowset",
+        "opendatasource",
+        "openxml",
+        "sp_executesql",
+        "exec",
+        "execute",
+        "xp_cmdshell",
+        "sys_exec",
+        "sys_eval",
+        "http",
+        "http_get",
+        "http_post",
+        "http_put",
+        "http_patch",
+        "http_delete",
+        "http_head",
+        "utl_http",
+        "utl_file",
+        "utl_inaddr",
+    }
+)
+_SQL_DENIED_FUNCTION_PREFIXES = ("pg_", "lo_", "dblink", "xp_", "sp_", "crosstab", "utl_")
+_SQL_DENIED_FUNCTION_SCHEMAS = frozenset(
+    {"pg_catalog", "information_schema", "utl_http", "utl_file", "utl_inaddr", "dbms_xmlgen", "sys"}
+)
+_SQL_LITERAL_TOKENS = frozenset({"SCONST", "USCONST", "BCONST", "XCONST"})
+_SQL_COMMENT_TOKENS = frozenset({"SQL_COMMENT", "C_COMMENT"})
+_SQL_SAFE_IDENT_RE = re.compile(r"[^\W][\w$]*|_[\w$]*")
+_SQL_WS = " \t\n\r\f\v"
+
+# First words that mark a value as SQL for looks_like_sql (any dialect, including denied ones).
+_SQL_STARTER_TEXT = """
+    select with insert update delete drop truncate alter create table values merge explain call
+    exec execute do copy attach detach pragma load grant revoke set vacuum reindex prepare
+    deallocate show lock begin commit rollback declare fetch listen notify unlisten refresh
+    comment security reassign cluster analyze analyse checkpoint discard reset import use replace
+    upsert handler waitfor backup restore shutdown kill open close move abort start end savepoint
+    release bulk rename describe desc optimize flush purge install uninstall
+"""
+_SQL_STARTER_WORDS = frozenset(_SQL_STARTER_TEXT.split())
+_SQL_LEADING_JUNK_RE = re.compile(
+    r"(?:\s|\(|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*.*?\*/)+", re.DOTALL
+)
+_SQL_FIRST_WORD_RE = re.compile(r"[A-Za-z_]+")
+_SQL_ANY_STARTER_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(_SQL_STARTER_WORDS)) + r")\b", re.IGNORECASE
+)
 
 
-def _clean_sql_identifier(raw_ident: str) -> str:
-    parts = [p.strip().strip('"`[]') for p in raw_ident.split(".")]
-    return ".".join(p.lower() for p in parts if p)
+def _sql_deny(reason: str, raw: str) -> ValueError:
+    return ValueError(f"{reason} (fail-closed): {raw!r}")
 
 
-def _strip_sql_literals_then_comments(raw: str) -> str:
-    """Replace string literals BEFORE stripping comments so `'--'` cannot hide SQL (B1)."""
-    cleaned = (raw or "").lstrip(_INVISIBLE_LEADING).strip()
-    # Replace quoted string literals first, then strip comments
-    no_lits = _SQL_STRING_LIT_RE.sub("''", cleaned)
-    return _SQL_COMMENT_RE.sub(" ", no_lits).strip()
+def _skip_quoted(s: str, i: int, quote: str, *, backslash: bool) -> int:
+    """Return the index just past the literal opened at ``s[i]`` (len(s) if unterminated)."""
+    n = len(s)
+    j = i + 1
+    while j < n:
+        ch = s[j]
+        if backslash and ch == "\\":
+            j += 2
+            continue
+        if ch == quote:
+            if j + 1 < n and s[j + 1] == quote:
+                j += 2
+                continue
+            return j + 1
+        j += 1
+    return n
+
+
+def _mysql_lexical_view(s: str) -> tuple[list[bool], list[tuple[int, int]], bool]:
+    """Lex *s* the way MySQL/SQLite-style backends do.
+
+    Returns ``(code_mask, backtick_spans, has_executable_comment)``. ``code_mask[i]`` is
+    True when character *i* is executable code (not whitespace, literal or comment)
+    under MySQL rules: backslash escapes in '...' and "..." strings, ``#`` and ``-- ``
+    comments, NON-nested ``/* */`` comments, no dollar quoting. Unterminated literals or
+    comments make MySQL reject the statement, so their tail is not marked as code.
+    """
+    n = len(s)
+    mask = [False] * n
+    backticks: list[tuple[int, int]] = []
+    executable = False
+    i = 0
+    while i < n:
+        ch = s[i]
+        if ch in _SQL_WS:
+            i += 1
+        elif ch in "'\"":
+            i = _skip_quoted(s, i, ch, backslash=True)
+        elif ch == "`":
+            end = _skip_quoted(s, i, "`", backslash=False)
+            if end <= n and s[end - 1] == "`" and end - 1 > i:
+                backticks.append((i, end - 1))
+                for k in range(i, end):
+                    mask[k] = True
+            i = end
+        elif ch == "#" or (
+            s.startswith("--", i) and (i + 2 >= n or s[i + 2] in _SQL_WS or ord(s[i + 2]) < 32)
+        ):
+            nl = s.find("\n", i)
+            i = n if nl < 0 else nl + 1
+        elif s.startswith("/*", i):
+            if s[i + 2 : i + 3] in ("!", "+"):
+                executable = True
+            close = s.find("*/", i + 2)
+            i = n if close < 0 else close + 2
+        elif ch.isalnum() or ch in "_$" or ord(ch) > 127:
+            k = i
+            while k < n and (s[k].isalnum() or s[k] in "_$" or ord(s[k]) > 127):
+                k += 1
+            word = s[i:k].lower()
+            if k < n and s[k] == "'" and (word in ("e", "n", "b", "x") or word.startswith("_")):
+                i = _skip_quoted(s, k, "'", backslash=True)  # literal prefix (E'', N'', _utf8'')
+            elif word == "u" and s[k : k + 2] in ("&'", '&"'):
+                i = _skip_quoted(s, k + 1, s[k + 1], backslash=True)
+            else:
+                for p in range(i, k):
+                    mask[p] = True
+                i = k
+        else:
+            mask[i] = True
+            i += 1
+    return mask, backticks, executable
+
+
+def _pg_tokens(sql: str, raw: str) -> list[Any]:
+    if _pg_parser is None:
+        raise _sql_deny("SQL parser (pglast) is not installed; SQL arguments are denied", raw)
+    try:
+        return list(_pg_parser.scan(sql))
+    except Exception as exc:
+        msg = f"Could not tokenize SQL ({exc}) (fail-closed): {raw!r}"
+        raise ValueError(msg) from exc
+
+
+def _prepare_sql(raw: str) -> tuple[str, list[Any]]:
+    """Tokenize *raw* with PostgreSQL's lexer and reject cross-dialect lexical ambiguity.
+
+    Returns the text to hand to the PostgreSQL parser (MySQL backtick identifiers are
+    rewritten to double-quoted identifiers, same length) plus its tokens.
+    """
+    sql = raw.lstrip(_INVISIBLE_LEADING)
+    if any(ord(ch) < 32 and ch not in _SQL_WS for ch in sql):
+        raise _sql_deny("Disallowed control character in SQL", raw)
+    tokens = _pg_tokens(sql, raw)
+    my_mask, backticks, executable = _mysql_lexical_view(sql)
+    if executable:
+        raise _sql_deny("Disallowed SQL quoting: MySQL executable/hint comment (/*! or /*+)", raw)
+    for tok in tokens:
+        if tok.name == "C_COMMENT":
+            body = sql[tok.start : tok.end + 1]
+            if "/*!" in body or "/*+" in body:
+                raise _sql_deny(
+                    "Disallowed SQL quoting: MySQL executable/hint comment (/*! or /*+)", raw
+                )
+
+    # Rewrite `ident` to "ident" only where PostgreSQL also sees the backticks as code.
+    op_backticks = {t.start for t in tokens if t.name == "Op" and sql[t.start : t.end + 1] == "`"}
+    translated: set[int] = set()
+    if backticks:
+        chars = list(sql)
+        for start, end in backticks:
+            inner = sql[start + 1 : end]
+            if (
+                start in op_backticks
+                and end in op_backticks
+                and '"' not in inner
+                and "`" not in inner
+            ):
+                chars[start] = '"'
+                chars[end] = '"'
+                translated.add(start)
+        sql = "".join(chars)
+        tokens = _pg_tokens(sql, raw)
+
+    pg_code = [False] * len(sql)
+    for tok in tokens:
+        if tok.name in _SQL_LITERAL_TOKENS or tok.name in _SQL_COMMENT_TOKENS:
+            continue
+        if (
+            sql[tok.start] in '"uU'
+            and tok.start not in translated
+            and (tok.name == "UIDENT" or (tok.name == "IDENT" and sql[tok.start] == '"'))
+        ):
+            # Quoted identifiers are string literals to MySQL/SQLite-style lexers, so their
+            # interior must not be treated as shared code (`"\"" UNION ...`).
+            continue
+        for k in range(tok.start, min(tok.end + 1, len(sql))):
+            pg_code[k] = True
+    # Anything another dialect would execute must also be code to PostgreSQL; otherwise a
+    # literal or comment that only PostgreSQL honours (dollar quotes, nested comments,
+    # backslash differences, `--x`) could hide SQL from this check (F1/F3/B1).
+    for k, is_code in enumerate(my_mask):
+        if is_code and not pg_code[k]:
+            raise _sql_deny(
+                "Disallowed SQL quoting: text is a literal or comment to PostgreSQL but "
+                f"executable to other SQL dialects near offset {k}",
+                raw,
+            )
+    return sql, tokens
 
 
 def looks_like_sql(raw: str) -> bool:
-    """Return True if *raw* begins with a SQL keyword/comment or contains multi-statement SQL."""
-    sanitized = _strip_sql_literals_then_comments(raw)
-    if not sanitized:
+    """Return True if *raw* looks like a SQL statement in any dialect (errs towards True)."""
+    if not isinstance(raw, str):
         return False
-    if _SQL_ALLOWED_TOP_RE.match(sanitized) or _SQL_FORBIDDEN_LEADING_RE.match(sanitized):
-        return True
-    return ";" in sanitized and bool(
-        re.search(
-            r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|MERGE|EXPLAIN|WITH|TABLE|VALUES)\b",
-            sanitized,
-            re.IGNORECASE,
-        )
-    )
+    text = raw.lstrip(_INVISIBLE_LEADING).strip()
+    if not text:
+        return False
+    stripped = _SQL_LEADING_JUNK_RE.sub(" ", text[:4096], count=1).lstrip()
+    # Also skip PostgreSQL-style nested leading comments via the real lexer when possible.
+    candidates = [stripped]
+    if _pg_parser is not None:
+        try:
+            toks = [t for t in _pg_parser.scan(text) if t.name not in _SQL_COMMENT_TOKENS]
+            toks = [t for t in toks if text[t.start : t.end + 1] != "("]
+            if toks:
+                candidates.append(text[toks[0].start :])
+        except Exception:  # noqa: BLE001 - unlexable text falls back to the regex view
+            logger.debug("looks_like_sql: PostgreSQL lexer rejected input; using regex view")
+    for cand in candidates:
+        m = _SQL_FIRST_WORD_RE.match(cand)
+        if m and m.group(0).lower() in _SQL_STARTER_WORDS:
+            return True
+    return ";" in text and bool(_SQL_ANY_STARTER_RE.search(text))
 
 
-_SQL_SIDE_CHANNEL_RE = re.compile(
-    r"(?:\bINTO\s+(?:OUTFILE|DUMPFILE)\b|\bMERGE\s+INTO\b|"
-    r"(?:^|[^a-z0-9_])[\"`\[]?(?:dblink(?:_[a-z0-9_]+)?|pg_read_file|pg_read_binary_file|"
-    r"pg_ls_dir|pg_stat_file|pg_execute_server_program|lo_import|lo_export|load_file|"
-    r"openrowset|opendatasource|xp_cmdshell|utl_http|utl_file|http_get|http_post|"
-    r"query_to_xml|query_to_json|query_to_xmlschema|cursor_to_xml|table_to_xml|"
-    r"set_config)\b[\"`\]]?\s*\()",
-    re.IGNORECASE,
-)
-_SQL_TABLE_FUNC_RE = re.compile(
-    rf"\b(?:FROM|JOIN)(?:\s+|(?=[`\"\[])|\s*\(\s*){_TABLE_IDENT}\s*\(",
-    re.IGNORECASE,
-)
-_SQL_FROM_CLAUSE_RE = re.compile(
-    r"\bFROM(?:\s+|(?=[`\"\[]))(?!\()(.+?)(?=\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|"
-    r"UNION|INTERSECT|EXCEPT|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|NATURAL|ON|USING|"
-    r"SET|VALUES|INTO|FOR\s+UPDATE|RETURNING)\b|\)|$)",
-    re.IGNORECASE | re.DOTALL,
-)
-_SQL_LEADING_TABLE_RE = re.compile(rf"^\s*(?:ONLY\s+)?{_TABLE_IDENT}", re.IGNORECASE)
+def _sql_table_name(rv: dict[str, Any], raw: str) -> str:
+    parts = [rv.get("catalogname"), rv.get("schemaname"), rv.get("relname")]
+    names = [p for p in parts if isinstance(p, str) and p]
+    if not names:
+        raise _sql_deny("Could not extract SQL table name", raw)
+    for name in names:
+        # Quoted identifiers may contain '/', '.', quotes etc. that would alias other
+        # resource keys (table/a/b, table/a.b); only plain identifier characters pass.
+        if not _SQL_SAFE_IDENT_RE.fullmatch(name):
+            raise _sql_deny(
+                f"Disallowed SQL quoting: identifier {name!r} contains unsupported characters", raw
+            )
+    return ".".join(n.lower() for n in names)
 
 
-def _split_top_level_commas(text: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    for ch in text:
-        if ch == "(":
-            depth += 1
-            buf.append(ch)
-        elif ch == ")":
-            depth = max(0, depth - 1)
-            buf.append(ch)
-        elif ch == "," and depth == 0:
-            parts.append("".join(buf))
-            buf.clear()
+class _SqlResourceWalker:
+    """Walk the PostgreSQL JSON AST collecting ``(action, table)`` pairs (fail closed)."""
+
+    def __init__(self, raw: str) -> None:
+        self.raw = raw
+        self.targets: list[tuple[str, str]] = []
+        self.reads: list[tuple[str, str]] = []
+
+    def results(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for pair in (*self.targets, *self.reads):
+            if pair not in out:
+                out.append(pair)
+        return out
+
+    def table(self, rv: Any, action: str, scope: frozenset[str]) -> None:
+        if not isinstance(rv, dict):
+            raise _sql_deny("Unexpected SQL relation node", self.raw)
+        name = _sql_table_name(rv, self.raw)
+        if action == "read":
+            # An unqualified reference to a CTE in scope is the CTE, not a table.
+            if (
+                not rv.get("schemaname")
+                and not rv.get("catalogname")
+                and rv.get("relname") in scope
+            ):
+                return
+            self.reads.append(("read", f"table/{name}"))
         else:
-            buf.append(ch)
-    if buf:
-        parts.append("".join(buf))
-    return parts
+            self.targets.append((action, f"table/{name}"))
+        for key, val in rv.items():
+            if key not in ("catalogname", "schemaname", "relname"):
+                self.walk(val, scope)
 
+    def check_function(self, body: dict[str, Any]) -> None:
+        names = [
+            n.get("String", {}).get("sval", "")
+            for n in body.get("funcname", [])
+            if isinstance(n, dict)
+        ]
+        if not names or not all(isinstance(n, str) and n for n in names):
+            raise _sql_deny("Unrecognised SQL function call", self.raw)
+        if body.get("funcformat") == "COERCE_SQL_SYNTAX":
+            return  # generated by SQL grammar (SUBSTRING ... FROM, EXTRACT, TRIM), not by name
+        low = [n.lower() for n in names]
+        func = low[-1]
+        if (
+            func in _SQL_DENIED_FUNCTIONS
+            or func.startswith(_SQL_DENIED_FUNCTION_PREFIXES)
+            or any(s in _SQL_DENIED_FUNCTION_SCHEMAS for s in low[:-1])
+        ):
+            raise _sql_deny(
+                f"Disallowed SQL side-channel construct: function {'.'.join(names)}", self.raw
+            )
 
-_SQL_DISALLOWED_QUOTING_RE = re.compile(
-    r"\$[a-zA-Z0-9_]*\$"  # D1: PostgreSQL dollar-quoted strings ($t$...$t$, $$...$$)
-    r"|(?:^|[^a-zA-Z0-9_])[eEuU]&?'"  # D1/D4: C-escape (E'...') or Unicode-escape (U&'...')
-    r"|(?:^|[^a-zA-Z0-9_])[uU]&\""  # D4: Unicode-escape identifiers (U&"...")
-    r"|\\'"  # Backslash-escaped single quotes (MySQL/PG differential)
-    r"|\"[^\"]*\"\"[^\"]*\"",  # D4: Escaped doubled-quote identifiers ("a""b")
-)
+    def walk_with(self, body: dict[str, Any], scope: frozenset[str]) -> frozenset[str]:
+        with_clause = body.get("withClause")
+        if not isinstance(with_clause, dict):
+            return scope
+        ctes = [c.get("CommonTableExpr", {}) for c in with_clause.get("ctes", [])]
+        names = [c.get("ctename") for c in ctes if isinstance(c.get("ctename"), str)]
+        if with_clause.get("recursive"):
+            inner = scope | frozenset(names)
+            for cte in ctes:
+                self.walk(cte, inner)
+            return inner
+        current = scope
+        for cte in ctes:
+            # A non-recursive CTE body sees only earlier siblings, so
+            # `WITH orders AS (SELECT * FROM orders)` reads the real table.
+            self.walk(cte, current)
+            if isinstance(cte.get("ctename"), str):
+                current = current | {cte["ctename"]}
+        return current
+
+    def stmt(self, kind: str, body: dict[str, Any], scope: frozenset[str]) -> None:
+        scope = self.walk_with(body, scope)
+        skip = {"withClause"}
+        if kind == "SelectStmt":
+            into = body.get("intoClause")
+            if isinstance(into, dict):
+                self.table(into.get("rel"), "write", scope)
+                skip.add("intoClause")
+        elif kind in ("InsertStmt", "UpdateStmt", "CreateStmt", "AlterTableStmt", "IndexStmt"):
+            self.table(body.get("relation"), "write", scope)
+            skip.add("relation")
+        elif kind == "DeleteStmt":
+            self.table(body.get("relation"), "delete", scope)
+            skip.add("relation")
+        elif kind == "TruncateStmt":
+            for rel in body.get("relations", []):
+                self.table(rel.get("RangeVar") if isinstance(rel, dict) else None, "delete", scope)
+            skip.add("relations")
+        elif kind == "ViewStmt":
+            self.table(body.get("view"), "write", scope)
+            skip.add("view")
+        elif kind == "CreateTableAsStmt":
+            if body.get("objtype") not in _SQL_CREATE_AS_OBJECTS:
+                raise _sql_deny("Unsupported or disallowed SQL statement", self.raw)
+            self.table((body.get("into") or {}).get("rel"), "write", scope)
+            skip.add("into")
+        elif kind == "DropStmt":
+            if body.get("removeType") not in _SQL_DROPPABLE_OBJECTS:
+                raise _sql_deny("Unsupported or disallowed SQL statement", self.raw)
+            for obj in body.get("objects", []):
+                items = obj.get("List", {}).get("items", []) if isinstance(obj, dict) else []
+                parts = [i.get("String", {}).get("sval") for i in items if isinstance(i, dict)]
+                if not parts or not all(isinstance(p, str) and p for p in parts):
+                    raise _sql_deny("Could not extract SQL table name", self.raw)
+                rv = dict(zip(("catalogname", "schemaname", "relname")[-len(parts) :], parts))
+                if len(parts) > 3:
+                    raise _sql_deny("Could not extract SQL table name", self.raw)
+                self.targets.append(("delete", f"table/{_sql_table_name(rv, self.raw)}"))
+            skip.add("objects")
+        for key, val in body.items():
+            if key not in skip:
+                self.walk(val, scope)
+
+    def walk(self, node: Any, scope: frozenset[str]) -> None:
+        if isinstance(node, list):
+            for item in node:
+                self.walk(item, scope)
+            return
+        if not isinstance(node, dict):
+            return
+        if len(node) == 1:
+            kind, body = next(iter(node.items()))
+            if isinstance(body, dict) and kind[:1].isupper():
+                self.node(kind, body, scope)
+                return
+        if "relname" in node:  # bare RangeVar in a typed field
+            self.table(node, "read", scope)
+            return
+        for val in node.values():
+            self.walk(val, scope)
+
+    def node(self, kind: str, body: dict[str, Any], scope: frozenset[str]) -> None:
+        if kind in _SQL_DENIED_NODES:
+            raise _sql_deny(f"Disallowed SQL side-channel construct: {kind}", self.raw)
+        if kind.endswith("Stmt"):
+            if kind not in _SQL_ALLOWED_NESTED_STMTS:
+                raise _sql_deny(f"Unsupported or disallowed SQL statement: {kind}", self.raw)
+            self.stmt(kind, body, scope)
+            return
+        if kind == "RangeVar":
+            self.table(body, "read", scope)
+            return
+        if kind == "FuncCall":
+            self.check_function(body)
+        for val in body.values():
+            self.walk(val, scope)
 
 
 def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
-    """Deterministically extract ALL ``(action, 'table/<name>')`` pairs from a SQL statement (defense-in-depth).
+    """Deterministically extract ALL ``(action, 'table/<name>')`` pairs from a SQL statement.
+
+    The statement is tokenized and parsed by PostgreSQL's own parser (pglast /
+    libpg_query) and the AST is walked for every table reference: mutation targets
+    (``INSERT``/``UPDATE`` -> write, ``DELETE``/``TRUNCATE``/``DROP`` -> delete, DDL and
+    ``SELECT INTO`` -> write) and every other relation (FROM, JOIN, USING, subqueries,
+    set operations, CTE bodies, RETURNING) -> read. Unparseable input, unknown
+    statement types, multi-statement input, table functions, dangerous functions and
+    lexically ambiguous input (text that another SQL dialect would execute but
+    PostgreSQL treats as a literal or comment) raise ``ValueError`` so callers deny.
 
     Note: Argument-level SQL parsing is defense-in-depth. For strong isolation on
     arbitrary SQL tools, compile Agent RAC grants into native database roles via
@@ -405,113 +717,35 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
         msg = "Expected non-empty SQL string"
         raise ValueError(msg)
 
-    # D1/D4: Fail closed on dollar-quoted strings, escape-quoted literals/identifiers, etc.
-    if _SQL_DISALLOWED_QUOTING_RE.search(raw):
-        msg = (
-            "Disallowed SQL quoting syntax (dollar-quotes / escape-strings / escaped identifiers) "
-            "rejected fail-closed; use parameterized tools or `rac compile --target postgres`."
-        )
-        raise ValueError(msg)
-
-    # Strip string literals BEFORE comments so `'--'` inside strings cannot hide SQL (B1)
-    sanitized = _strip_sql_literals_then_comments(raw)
-    if not sanitized:
+    sql, tokens = _prepare_sql(raw)
+    if not any(t.name not in _SQL_COMMENT_TOKENS and t.name != "ASCII_59" for t in tokens):
         msg = f"Empty SQL statement after stripping comments: {raw!r}"
         raise ValueError(msg)
 
-    # Reject multi-statement SQL (any semicolon with non-whitespace after it)
-    if ";" in sanitized:
-        parts = [p.strip() for p in sanitized.split(";") if p.strip()]
-        if len(parts) > 1:
-            msg = f"Multi-statement SQL is not permitted: {raw!r}"
-            raise ValueError(msg)
-        sanitized = parts[0] if parts else ""
-        if not sanitized:
-            msg = f"Empty SQL statement: {raw!r}"
-            raise ValueError(msg)
+    try:
+        tree = json.loads(_pg_parser.parse_sql_json(sql))
+    except Exception as exc:
+        msg = f"Could not parse SQL statement ({exc}) (fail-closed): {raw!r}"
+        raise ValueError(msg) from exc
 
-    if _SQL_FORBIDDEN_LEADING_RE.match(sanitized):
-        msg = f"Unsupported or disallowed SQL statement (fail-closed): {raw!r}"
+    stmts = tree.get("stmts") or []
+    if len(stmts) > 1:
+        msg = f"Multi-statement SQL is not permitted: {raw!r}"
         raise ValueError(msg)
-
-    if _SQL_SIDE_CHANNEL_RE.search(sanitized):
-        msg = f"Disallowed SQL side-channel construct (fail-closed): {raw!r}"
-        raise ValueError(msg)
-
-    if _SQL_TABLE_FUNC_RE.search(sanitized):
-        msg = f"Disallowed table-valued SQL function in FROM/JOIN (fail-closed): {raw!r}"
-        raise ValueError(msg)
-
-    if not _SQL_ALLOWED_TOP_RE.match(sanitized):
+    if not stmts or not isinstance(stmts[0].get("stmt"), dict) or len(stmts[0]["stmt"]) != 1:
         msg = f"Could not extract SQL action and table from query: {raw!r}"
         raise ValueError(msg)
 
-    cte_names = {
-        _clean_sql_identifier(m.group(1))
-        for m in _SQL_CTE_NAME_RE.finditer(sanitized)
-    }
+    kind, body = next(iter(stmts[0]["stmt"].items()))
+    if kind not in _SQL_ALLOWED_STMTS or not isinstance(body, dict):
+        raise _sql_deny(f"Unsupported or disallowed SQL statement: {kind}", raw)
 
-    results: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-
-    def _add(action: str, raw_table: str, *, allow_cte_shadow: bool = False) -> None:
-        table = _clean_sql_identifier(raw_table)
-        if not table or table in _SQL_KEYWORDS_NOT_TABLES:
-            return
-        if not allow_cte_shadow and table in cte_names:
-            return
-        pair = (action, f"table/{table}")
-        if pair not in seen:
-            seen.add(pair)
-            results.append(pair)
-
-    # 1. Extract all mutation targets (INSERT, UPDATE, DELETE, DROP multi-table, TRUNCATE, ALTER, CREATE)
-    for pattern, action in _SQL_MUTATION_PATTERNS:
-        for match in pattern.finditer(sanitized):
-            _add(action, match.group(1), allow_cte_shadow=True)
-
-    for drop_match in _SQL_DROP_CLAUSE_RE.finditer(sanitized):
-        for item in _split_top_level_commas(drop_match.group(1)):
-            tbl_match = _SQL_LEADING_TABLE_RE.match(item.strip())
-            if tbl_match:
-                _add("delete", tbl_match.group(1), allow_cte_shadow=True)
-
-    # 2. Extract all read targets (FROM including comma joins, JOIN, shorthand TABLE)
-    delete_tables = {res for act, res in results if act == "delete"}
-    is_top_delete = sanitized.upper().startswith("DELETE")
-
-    def _add_read(raw_table: str) -> None:
-        table = _clean_sql_identifier(raw_table)
-        if not table or table in _SQL_KEYWORDS_NOT_TABLES or table in cte_names:
-            return
-        res = f"table/{table}"
-        if res in delete_tables and is_top_delete:
-            return
-        pair = ("read", res)
-        if pair not in seen:
-            seen.add(pair)
-            results.append(pair)
-
-    for from_match in _SQL_FROM_CLAUSE_RE.finditer(sanitized):
-        clause = from_match.group(1)
-        for item in _split_top_level_commas(clause):
-            stripped_item = item.strip()
-            if not stripped_item or stripped_item.startswith("("):
-                continue
-            tbl_match = _SQL_LEADING_TABLE_RE.match(stripped_item)
-            if tbl_match:
-                _add_read(tbl_match.group(1))
-
-    for match in _SQL_READ_TABLE_RE.finditer(sanitized):
-        _add_read(match.group(1))
-
-    for match in _SQL_SHORTHAND_TABLE_RE.finditer(sanitized):
-        _add_read(match.group(1))
-
+    walker = _SqlResourceWalker(raw)
+    walker.stmt(kind, body, frozenset())
+    results = walker.results()
     if not results:
         msg = f"Could not extract SQL action and table from query: {raw!r}"
         raise ValueError(msg)
-
     return results
 
 
