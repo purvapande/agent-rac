@@ -222,9 +222,14 @@ class PermissionGraph:
         self._require_signed_approvals_arg = require_signed_approvals
         self._approval_signer = approval_signer
         self._max_approval_ttl_seconds_arg = max_approval_ttl_seconds
-        self._revocation_watermark_path = (
-            Path(revocation_watermark_path) if revocation_watermark_path is not None else None
-        )
+        wm_path = revocation_watermark_path
+        if wm_path is None:
+            from .signing import ENV_REVOCATION_WATERMARK
+
+            env_wm = (os.getenv(ENV_REVOCATION_WATERMARK) or "").strip()
+            if env_wm:
+                wm_path = env_wm
+        self._revocation_watermark_path = Path(wm_path) if wm_path is not None else None
         self._revocation_high_water_mark: int = self._load_revocation_watermark()
 
     def _load_revocation_watermark(self) -> int:

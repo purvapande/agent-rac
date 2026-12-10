@@ -422,8 +422,14 @@ class GrantStore:
         ttl_seconds: int | None = None,
         approved_at: datetime | None = None,
         signer: Any = None,
+        inherit_proposed_expiry: bool = False,
     ) -> GrantNode:
-        """Approve a proposed grant (append-only, never deletes triples)."""
+        """Approve a proposed grant (append-only, never deletes triples).
+
+        By default, proposer-supplied ``effective_until`` values are NOT inherited
+        (the approver must explicitly pass ``ttl_seconds`` or ``effective_until``,
+        or set ``inherit_proposed_expiry=True``).
+        """
         existing = self.get_grant(grant_id)
         if existing is None:
             msg = f"Grant not found: {grant_id!r}"
@@ -442,12 +448,28 @@ class GrantStore:
             eff_until: datetime | None = eff_from + timedelta(seconds=ttl_seconds)
         elif effective_until is not None:
             eff_until = _ensure_utc(effective_until)
-        else:
+        elif inherit_proposed_expiry:
             eff_until = existing.effective_until
+        else:
+            eff_until = None
 
         if eff_until is not None and eff_until <= eff_from:
             msg = "effective_until must be after effective_from"
             raise ValueError(msg)
+
+        _, _, max_ttl = self._graph._resolve_signature_policy()
+        if max_ttl is not None:
+            if eff_until is None:
+                msg = (
+                    f"max_approval_ttl_seconds={max_ttl} is configured; approver must specify "
+                    "ttl_seconds or effective_until"
+                )
+                raise ValueError(msg)
+            if (eff_until - eff_from).total_seconds() > max_ttl:
+                msg = (
+                    f"Approval TTL exceeds max_approval_ttl_seconds={max_ttl}s"
+                )
+                raise ValueError(msg)
 
         eff_sens = _derive_sensitivity(existing.resource, existing.sensitivity)
 
@@ -582,6 +604,16 @@ class GrantStore:
             msg = f"Only approved grants can be revoked (current status: {existing.status.value})"
             raise ValueError(msg)
 
+        eff_signer = signer or self._graph._approval_signer
+        require_signed, _, _ = self._graph._resolve_signature_policy()
+        if (require_signed or existing.approval_signature) and eff_signer is None:
+            msg = (
+                "Cannot revoke a signed grant without an approval_signer: "
+                "an unsigned revocation can be undone by deleting revocation triples. "
+                "Pass signer= or configure approval_signer on PermissionGraph."
+            )
+            raise ValueError(msg)
+
         now = _ensure_utc(revoked_at or _utcnow())
         g_node = pyoxigraph.NamedNode(existing.iri)
         graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
@@ -602,7 +634,6 @@ class GrantStore:
                 )
             )
         self._add_quads_atomic(quads, check_invariants=False)
-        eff_signer = signer or self._graph._approval_signer
         if eff_signer is not None:
             self._record_signed_revocation(existing.grant_id, eff_signer, now)
         updated = self.get_grant(grant_id)
@@ -639,6 +670,19 @@ class GrantStore:
             msg = f"Cannot supersede grant in status {existing.status.value!r}"
             raise ValueError(msg)
 
+        eff_signer = signer or self._graph._approval_signer
+        require_signed, _, max_ttl = self._graph._resolve_signature_policy()
+        if (
+            existing.status == GrantStatus.APPROVED
+            and (require_signed or existing.approval_signature)
+            and eff_signer is None
+        ):
+            msg = (
+                "Cannot supersede a signed approved grant without an approval_signer: "
+                "pass signer= or configure approval_signer on PermissionGraph."
+            )
+            raise ValueError(msg)
+
         now = _ensure_utc(at or _utcnow())
         new_action = normalize_action(action or existing.action).value
         new_resource = (resource or existing.resource).strip()
@@ -666,6 +710,16 @@ class GrantStore:
         if eff_until is not None and eff_until <= eff_from:
             msg = "effective_until must be after effective_from"
             raise ValueError(msg)
+        if max_ttl is not None:
+            if eff_until is None:
+                msg = (
+                    f"max_approval_ttl_seconds={max_ttl} is configured; approver must specify "
+                    "ttl_seconds or effective_until"
+                )
+                raise ValueError(msg)
+            if (eff_until - eff_from).total_seconds() > max_ttl:
+                msg = f"Approval TTL exceeds max_approval_ttl_seconds={max_ttl}s"
+                raise ValueError(msg)
 
         new_id = str(uuid.uuid4())
         new_iri = _grant_iri(new_id)

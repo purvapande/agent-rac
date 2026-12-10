@@ -276,6 +276,47 @@ def looks_like_sql(raw: str) -> bool:
     )
 
 
+_SQL_SIDE_CHANNEL_RE = re.compile(
+    r"(?:\bINTO\s+(?:OUTFILE|DUMPFILE)\b|"
+    r"\b(?:dblink(?:_[a-z0-9_]+)?|pg_read_file|pg_read_binary_file|pg_ls_dir|"
+    r"lo_import|lo_export|load_file|openrowset|opendatasource|xp_cmdshell|"
+    r"utl_http|utl_file|http_get|http_post)\s*\()",
+    re.IGNORECASE,
+)
+_SQL_TABLE_FUNC_RE = re.compile(
+    rf"\b(?:FROM|JOIN)\s+{_TABLE_IDENT}\s*\(",
+    re.IGNORECASE,
+)
+_SQL_FROM_CLAUSE_RE = re.compile(
+    r"\bFROM\s+(?!\()(.+?)(?=\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|"
+    r"UNION|INTERSECT|EXCEPT|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|NATURAL|ON|USING|"
+    r"SET|VALUES|INTO|FOR\s+UPDATE|RETURNING)\b|\)|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_LEADING_TABLE_RE = re.compile(rf"^\s*(?:ONLY\s+)?{_TABLE_IDENT}", re.IGNORECASE)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
 def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
     """Deterministically extract ALL ``(action, 'table/<name>')`` pairs from a SQL statement (A7).
 
@@ -283,10 +324,12 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
     - multi-statement SQL (semicolons followed by another statement)
     - unsupported / opaque constructs (``EXPLAIN``, ``MERGE``, ``CALL``, ``EXEC``, ``DO``,
       ``COPY``, ``ATTACH``, ``PRAGMA``, ``GRANT``, ``REVOKE``, etc.)
+    - SQL side channels (``INTO OUTFILE``/``DUMPFILE``, ``dblink(...)``, ``pg_read_file(...)``,
+      table-valued functions in ``FROM``/``JOIN``)
     - any statement from which no valid table targets can be extracted
 
-    Extracts EVERY referenced table across ``UNION``/``INTERSECT``/``EXCEPT``, ``JOIN``,
-    subqueries, and ``WITH`` CTEs (including data-modifying CTEs).
+    Extracts EVERY referenced table across comma joins (``FROM a, b``), ``UNION``/``INTERSECT``/
+    ``EXCEPT``, ``JOIN``, subqueries, and ``WITH`` CTEs (including data-modifying CTEs).
     """
     if not isinstance(raw, str) or not raw.strip():
         msg = "Expected non-empty SQL string"
@@ -312,6 +355,14 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
 
     if _SQL_FORBIDDEN_LEADING_RE.match(sanitized):
         msg = f"Unsupported or disallowed SQL statement (fail-closed): {raw!r}"
+        raise ValueError(msg)
+
+    if _SQL_SIDE_CHANNEL_RE.search(sanitized):
+        msg = f"Disallowed SQL side-channel construct (fail-closed): {raw!r}"
+        raise ValueError(msg)
+
+    if _SQL_TABLE_FUNC_RE.search(sanitized):
+        msg = f"Disallowed table-valued SQL function in FROM/JOIN (fail-closed): {raw!r}"
         raise ValueError(msg)
 
     if not _SQL_ALLOWED_TOP_RE.match(sanitized):
@@ -341,20 +392,36 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
         for match in pattern.finditer(sanitized):
             _add(action, match.group(1))
 
-    # 2. Extract all read targets (FROM / JOIN across main query, UNIONs, subqueries, CTEs)
-    # Skip `DELETE FROM <table>` matches since they were already recorded as `delete`
+    # 2. Extract all read targets (FROM including comma joins + JOIN across UNIONs, subqueries, CTEs)
     delete_tables = {res for act, res in results if act == "delete"}
-    for match in _SQL_READ_TABLE_RE.finditer(sanitized):
-        table = _clean_sql_identifier(match.group(1))
+    is_top_delete = sanitized.upper().startswith("DELETE")
+
+    def _add_read(raw_table: str) -> None:
+        table = _clean_sql_identifier(raw_table)
         if not table or table in _SQL_KEYWORDS_NOT_TABLES or table in cte_names:
-            continue
+            return
         res = f"table/{table}"
-        if res in delete_tables and sanitized.upper().startswith("DELETE"):
-            continue
+        if res in delete_tables and is_top_delete:
+            return
         pair = ("read", res)
         if pair not in seen:
             seen.add(pair)
             results.append(pair)
+
+    # 2a. Full FROM clauses (handles comma joins like `FROM orders o, audit_log a`)
+    for from_match in _SQL_FROM_CLAUSE_RE.finditer(sanitized):
+        clause = from_match.group(1)
+        for item in _split_top_level_commas(clause):
+            stripped_item = item.strip()
+            if not stripped_item or stripped_item.startswith("("):
+                continue
+            tbl_match = _SQL_LEADING_TABLE_RE.match(stripped_item)
+            if tbl_match:
+                _add_read(tbl_match.group(1))
+
+    # 2b. All explicit FROM / JOIN targets
+    for match in _SQL_READ_TABLE_RE.finditer(sanitized):
+        _add_read(match.group(1))
 
     if not results:
         msg = f"Could not extract SQL action and table from query: {raw!r}"

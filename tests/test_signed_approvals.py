@@ -123,7 +123,7 @@ def test_signed_approval_works_across_guard_mcp_proxy_supersede_and_revocation_h
         write_orders()
 
     # Revoking closes current access, while time-travel at t1 STILL verifies signature!
-    graph.revoke_grant(approved.grant_id, "human:alice", revoked_at=t2)
+    graph.revoke_grant(approved.grant_id, "human:alice", revoked_at=t2, signer=signer)
     assert graph.can_act("agent:bot", "read", "table/orders", at=t1) is True
     assert graph.can_act("agent:bot", "read", "table/orders", at=t2) is False
 
@@ -451,18 +451,23 @@ def test_fail_closed_require_signed_and_max_ttl_and_encrypted_key(
     # CallbackApprovalSigner (hardware/keychain adapter) works identically
     cb_signer = CallbackApprovalSigner(key_id=key_id, sign_fn=signer.sign)
 
-    # max_approval_ttl_seconds rejects indefinite or over-long signed grants
+    # max_approval_ttl_seconds rejects indefinite or over-long signed grants at BOTH approval and enforcement
+    g_admin = PermissionGraph(store_path=oxigraph_tmp_path, trusted_approver_keys=[pub_pem])
     g_max = PermissionGraph(
         store_path=oxigraph_tmp_path,
         trusted_approver_keys=[pub_pem],
         max_approval_ttl_seconds=3600,
     )
-    p_indef = g_max.propose_grant("agent:bot", "read", "table/a", proposed_by="scanner")
-    g_max.approve_grant(p_indef.grant_id, "human:alice", signer=cb_signer)
+    p_indef = g_admin.propose_grant("agent:bot", "read", "table/a", proposed_by="scanner")
+    with pytest.raises(ValueError, match="max_approval_ttl_seconds"):
+        g_max.approve_grant(p_indef.grant_id, "human:alice", signer=cb_signer)
+    g_admin.approve_grant(p_indef.grant_id, "human:alice", signer=cb_signer)
     assert g_max.can_act("agent:bot", "read", "table/a") is False
 
-    p_long = g_max.propose_grant("agent:bot", "read", "table/b", proposed_by="scanner")
-    g_max.approve_grant(p_long.grant_id, "human:alice", ttl_seconds=7200, signer=cb_signer)
+    p_long = g_admin.propose_grant("agent:bot", "read", "table/b", proposed_by="scanner")
+    with pytest.raises(ValueError, match="exceeds max_approval_ttl_seconds"):
+        g_max.approve_grant(p_long.grant_id, "human:alice", ttl_seconds=7200, signer=cb_signer)
+    g_admin.approve_grant(p_long.grant_id, "human:alice", ttl_seconds=7200, signer=cb_signer)
     assert g_max.can_act("agent:bot", "read", "table/b") is False
 
     p_ok = g_max.propose_grant("agent:bot", "read", "table/c", proposed_by="scanner")

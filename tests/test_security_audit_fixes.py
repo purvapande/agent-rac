@@ -481,3 +481,158 @@ def test_mcp_proxy_live_stdio_subprocess(oxigraph_tmp_path: Path, tmp_path: Path
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "forbidden_tool"}}
         )
         assert isinstance(denied, dict) and denied["error"]["code"] == ACCESS_DENIED_ERROR_CODE
+
+
+# ── Round 2 red-team findings ─────────────────────────────────────────────
+
+
+def test_r2_sql_comma_joins_and_side_channels_blocked(oxigraph_tmp_path: Path) -> None:
+    from agent_rac.guard import parse_sql_resources
+
+    # Comma joins extract ALL tables
+    pairs = parse_sql_resources("SELECT * FROM orders o, audit_log a WHERE o.id = a.id")
+    assert ("read", "table/orders") in pairs
+    assert ("read", "table/audit_log") in pairs
+
+    # Multi-statement SQL raises ValueError directly in parse_sql_resources
+    with pytest.raises(ValueError, match="Multi-statement"):
+        parse_sql_resources("SELECT 1; DROP TABLE x")
+
+    # SQL side channels fail closed
+    for side_channel_sql in (
+        "SELECT * FROM dblink('host=evil', 'SELECT 1') AS t(x int)",
+        "SELECT * FROM orders INTO OUTFILE '/tmp/dump.csv'",
+        "SELECT * FROM orders INTO DUMPFILE '/tmp/dump.bin'",
+        "SELECT pg_read_file('/etc/passwd') FROM orders",
+        "SELECT * FROM custom_table_func('arg') AS f",
+    ):
+        with pytest.raises(ValueError):
+            parse_sql_resources(side_channel_sql)
+
+    # Guard + MCP proxy + framework integration deny comma join against audit_log
+    pg = PermissionGraph()
+    _grant_approved(pg, "agent:sqlbot", "read", "table/orders")
+    _grant_approved(pg, "agent:sqlbot", "execute", "mcp/db/run_sql")
+
+    rac = RacGuard(pg, agent_id="agent:sqlbot")
+
+    @rac.guard(extractor=extract_sql_resource("query"))
+    def run_sql(query: str) -> str:
+        return query
+
+    with pytest.raises(AccessDeniedError) as exc_info:
+        run_sql("SELECT * FROM orders, audit_log")
+    assert exc_info.value.resource == "table/audit_log"
+
+    proxy = McpPolicyProxy(
+        pg,
+        lambda m: {"jsonrpc": "2.0", "id": m.get("id"), "result": {}},
+        agent_id="agent:sqlbot",
+        server_name="db",
+    )
+    for query in (
+        "SELECT * FROM orders, audit_log",
+        "SELECT * FROM dblink('host=evil', 'SELECT 1') AS t(x int)",
+        "SELECT * FROM orders INTO OUTFILE '/tmp/dump.csv'",
+    ):
+        resp = proxy.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "run_sql", "arguments": {"query": query}},
+            }
+        )
+        assert isinstance(resp, dict) and resp["error"]["code"] == ACCESS_DENIED_ERROR_CODE
+
+
+def test_r2_proposer_expiry_not_inherited_and_max_ttl_enforced_at_approval(
+    oxigraph_tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    pg = PermissionGraph(max_approval_ttl_seconds=3600)
+    far_future = datetime(2099, 1, 1, tzinfo=UTC)
+    p = pg.propose_grant(
+        "agent:bot",
+        "read",
+        "table/orders",
+        proposed_by="human:ciso",
+        effective_until=far_future,
+    )
+
+    # Approver without explicit TTL fails when max_approval_ttl_seconds is set (proposer's 2099 not inherited)
+    with pytest.raises(ValueError, match="max_approval_ttl_seconds"):
+        pg.approve_grant(p.grant_id, "human:alice")
+
+    # Approver exceeding max_ttl fails at approval time
+    with pytest.raises(ValueError, match="exceeds max_approval_ttl_seconds"):
+        pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=7200)
+
+    # Approver within max_ttl succeeds
+    approved = pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=1800)
+    assert approved.approved_effective_until is not None
+    assert approved.approved_effective_until.year < 2099
+
+
+def test_r2_unsigned_revocation_rejected_and_cli_revocation_watermark(
+    tmp_path: Path,
+) -> None:
+    from agent_rac.cli import main as cli_main
+
+    priv, pub, _ = generate_approver_keypair()
+    signer = Ed25519Signer(priv)
+    pub_file = tmp_path / "approver.pub.pem"
+    pub_file.write_text(pub, encoding="utf-8")
+    store_dir = tmp_path / "store"
+    wm_file = tmp_path / "revocation.wm"
+
+    PermissionGraph._store = None
+    admin_pg = PermissionGraph(
+        store_path=store_dir,
+        trusted_approver_keys=[pub],
+        approval_signer=signer,
+        revocation_watermark_path=wm_file,
+    )
+    p = admin_pg.propose_grant("agent:bot", "read", "table/orders", proposed_by="scanner")
+    approved = admin_pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=3600)
+
+    # Revoking a signed grant without a signer MUST fail (cannot produce an undoable unsigned revocation)
+    unsigned_pg = PermissionGraph(store_path=store_dir, trusted_approver_keys=[pub])
+    with pytest.raises(ValueError, match="Cannot revoke a signed grant without an approval_signer"):
+        unsigned_pg.revoke_grant(approved.grant_id, "human:alice")
+
+    # Signed revocation updates the external watermark file to sequence=1
+    admin_pg.revoke_grant(approved.grant_id, "human:alice")
+    assert wm_file.read_text(encoding="utf-8").strip() == "1"
+
+    # Simulate fresh CLI enforcer (`rac check --revocation-watermark`) after deleting the revocation list
+    import pyoxigraph
+
+    from agent_rac import grants as G
+    from agent_rac.invariants import GRAPH_IRI
+
+    rl_node = pyoxigraph.NamedNode(G._REVOCATION_LIST_IRI)
+    for q in list(admin_pg.store.quads_for_pattern(rl_node, None, None, pyoxigraph.NamedNode(GRAPH_IRI))):
+        admin_pg.store.remove(q)
+
+    rc = cli_main(
+        [
+            "check",
+            "--agent",
+            "agent:bot",
+            "--action",
+            "read",
+            "--resource",
+            "table/orders",
+            "--store",
+            str(store_dir),
+            "--require-signed",
+            "--trusted-pubkeys",
+            str(pub_file),
+            "--revocation-watermark",
+            str(wm_file),
+        ]
+    )
+    assert rc == 1  # Denied (fail-closed) because watermark=1 > missing SRL!
+

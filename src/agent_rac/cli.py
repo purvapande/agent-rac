@@ -20,6 +20,7 @@ def _open_graph(
     require_signed: bool | None = None,
     trusted_pubkeys: str | None = None,
     max_ttl: int | None = None,
+    revocation_watermark: str | None = None,
 ) -> PermissionGraph:
     """Open a ``PermissionGraph``, honoring explicit CLI flags when provided."""
     kwargs: dict[str, Any] = {}
@@ -29,6 +30,8 @@ def _open_graph(
         kwargs["require_signed_approvals"] = True
     if max_ttl is not None:
         kwargs["max_approval_ttl_seconds"] = max_ttl
+    if revocation_watermark is not None:
+        kwargs["revocation_watermark_path"] = revocation_watermark
     if store:
         PermissionGraph._store = None
         return PermissionGraph(store_path=store, **kwargs)
@@ -104,6 +107,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             require_signed=bool(getattr(args, "require_signed", False)),
             trusted_pubkeys=getattr(args, "trusted_pubkeys", None),
             max_ttl=getattr(args, "max_ttl", None),
+            revocation_watermark=getattr(args, "revocation_watermark", None),
         )
         graph.assert_signing_configured()
         allowed = graph.can_act(
@@ -202,6 +206,7 @@ def _cmd_mcp_proxy(args: argparse.Namespace) -> int:
             require_signed=bool(getattr(args, "require_signed", False)),
             trusted_pubkeys=getattr(args, "trusted_pubkeys", None),
             max_ttl=getattr(args, "max_ttl", None),
+            revocation_watermark=getattr(args, "revocation_watermark", None),
         )
         graph.assert_signing_configured()
     except (ValueError, RuntimeError, FileNotFoundError) as exc:
@@ -403,6 +408,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Maximum allowed signed grant TTL in seconds (rejects indefinite or longer grants).",
     )
+    p_check.add_argument(
+        "--revocation-watermark",
+        default=None,
+        help="Path to external revocation high-water mark file (overrides AGENT_RAC_REVOCATION_WATERMARK_PATH).",
+    )
     p_check.set_defaults(func=_cmd_check)
 
     # rac history
@@ -480,6 +490,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Maximum allowed signed grant TTL in seconds (rejects indefinite or longer grants).",
+    )
+    p_proxy.add_argument(
+        "--revocation-watermark",
+        default=None,
+        help="Path to external revocation high-water mark file (overrides AGENT_RAC_REVOCATION_WATERMARK_PATH).",
     )
     p_proxy.add_argument(
         "--audit-jsonl",
