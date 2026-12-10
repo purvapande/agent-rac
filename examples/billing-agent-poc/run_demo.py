@@ -297,8 +297,8 @@ def run_demo(*, auto: bool = False) -> None:
     assert allowed_then is True
     assert allowed_now is False
 
-    # ── Wrap-up & Dashboard launch instructions ────────────────────────────
-    banner("DEMO COMPLETE — READY FOR ADMIN DASHBOARD WALKTHROUGH")
+    # ── Wrap-up & Local UI launch instructions ─────────────────────────────
+    banner("DEMO COMPLETE — READY FOR LOCAL UI WALKTHROUGH")
     print(
         f"""
   The Oxigraph store at {STORE_DIR.relative_to(POC_DIR.parent.parent)} is now populated with:
@@ -306,17 +306,14 @@ def run_demo(*, auto: bool = False) -> None:
     • An active 15m TTL grant (`read secret/STRIPE_API_KEY`)
     • A revoked grant with full immutable audit history (`read table/orders`)
 
-  To demo the Next.js Admin Dashboard live on this exact store:
+  To launch the embedded Local UI live on this exact store:
 
-    # Terminal 1 — Start the Admin API
-    AGENT_RAC_DEFAULT_CALLER_ID=human:alice \\
-      OXIGRAPH_STORE_PATH={STORE_DIR.relative_to(POC_DIR.parent.parent)} \\
-      rac serve --port 8000
+    rac ui \\
+      --store {STORE_DIR.relative_to(POC_DIR.parent.parent)} \\
+      --scan-root examples/billing-agent-poc/agent_app \\
+      --approver human:alice
 
-    # Terminal 2 — Start the Next.js Dashboard
-    cd dashboard && npm ci && npm run dev
-
-    # Open http://localhost:3002
+    # Open http://127.0.0.1:8787 and paste the session unlock token from your terminal.
 """
     )
 

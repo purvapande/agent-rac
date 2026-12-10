@@ -24,10 +24,10 @@ Use this to test Agent RAC locally or run a live 5-minute demo for engineering l
 From the repository root:
 
 ```bash
-# 1. Install agent-rac (with Admin API support)
+# 1. Install agent-rac
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[api]"
+pip install -e .
 
 # 2. Run the interactive POC (pauses between each act for live presenting)
 python examples/billing-agent-poc/run_demo.py
@@ -40,26 +40,21 @@ Generated artifacts (`demo-store/`, `rac.yaml`, and `rac-risk-report.md`) are wr
 
 ---
 
-## Bonus: Live Admin Dashboard Walkthrough
+## Bonus: Live Local UI Walkthrough (`rac ui`)
 
-`run_demo.py` leaves `.demo-output/demo-store` populated with pending proposals, an active TTL grant, and a revoked grant history. Launch the full UI on top of it:
+`run_demo.py` leaves `.demo-output/demo-store` populated with pending proposals, an active TTL grant, and a revoked grant history. Launch the embedded zero-dependency Local UI on top of it:
 
 ```bash
-# Terminal 1: Start the FastAPI Admin API on the demo store
-AGENT_RAC_DEFAULT_CALLER_ID=human:alice \
-  OXIGRAPH_STORE_PATH=examples/billing-agent-poc/.demo-output/demo-store \
-  rac serve --port 8000
-
-# Terminal 2: Start the Next.js Admin Dashboard
-cd dashboard
-npm ci
-npm run dev
+rac ui \
+  --store examples/billing-agent-poc/.demo-output/demo-store \
+  --scan-root examples/billing-agent-poc/agent_app \
+  --approver human:alice
 ```
 
-Open **`http://localhost:3002`** to walk through:
-- **Approval Queue:** Approve, Edit & Approve (with `15m` / `1h` / `24h` TTL), or Reject pending `billing-bot` proposals.
-- **History & Lineage:** Inspect the append-only audit trail and revocation record for `read table/orders`.
-- **Time-Travel Simulator:** Test `billing-bot` access at historical timestamps.
+Open **`http://127.0.0.1:8787`** and paste the session unlock token printed in your terminal to walk through:
+- **Approval Queue:** Approve (with `15m` / `1h` / `24h` TTL) or Reject pending `billing-bot` proposals (and watch the Lethal Trifecta invariant block unsafe combinations live).
+- **Guided Onboarding Wizard:** Explore the 9-category Tool Catalog and sandboxed Directory Explorer.
+- **History & Time-Travel Simulator:** Inspect the append-only audit trail and test `billing-bot` access at historical timestamps.
 
 ---
 

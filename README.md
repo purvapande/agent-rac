@@ -231,25 +231,48 @@ Point your MCP client at `rac mcp-proxy` instead of the raw server:
 
 | Command | Purpose |
 | --- | --- |
-| `rac ui [--port 8787] [--scan-root <dir>]` | Launch the zero-dependency embedded Local UI (**Guided Onboarding Wizard**, Approval Queue, Active Grants, and History & Time-Travel Simulator). |
+| `rac ui [--port 8787] [--scan-root <dir>] [--signing-key <pem>]` | Launch the zero-dependency embedded Local UI (**Guided Onboarding Wizard**, Approval Queue, Active Grants, and History & Time-Travel Simulator). |
+| `rac keygen [--encrypt] [--out-private <pem>] [--out-public <pem>]` | Generate an Ed25519 approver keypair (mode `0600`) for cryptographically signed approvals and signed revocation lists. |
 | `rac init [scope] [--agent <id>]` | Zero-to-policy initialization: scans a mapped directory, stages `proposed` grants, exports `rac.yaml`, and prints Shadow Mode proxy commands. |
 | `rac scan <scope> --agent <id>` | Scan Python, SQL, MCP configs, and secrets; stage `proposed` grants; optionally write `rac.yaml` and `rac-risk-report.md`. |
-| `rac check --agent <id> --action <act> --resource <res>` | Evaluate access (exits `0` on allow, `1` on deny). Supports `--on-behalf-of` and `--at <ISO-8601>`. |
+| `rac check --agent <id> --action <act> --resource <res>` | Evaluate access (exits `0` on allow, `1` on deny). Supports `--on-behalf-of`, `--at`, `--require-signed`, `--trusted-pubkeys`, and `--max-ttl`. |
 | `rac history [--subject <id>] [--as-of <ISO-8601>] [--grant-id <id>]` | Inspect point-in-time grant state or trace a grant's full `supersedes` lineage. |
 | `rac export --out rac.yaml [--include-history]` | Export grants from Oxigraph to declarative `rac.yaml`. |
 | `rac import rac.yaml [--proposed-by <id>]` | Import `rac.yaml` declarations as `status="proposed"` grants (never auto-approves). |
-| `rac mcp-proxy --agent <id> --server <name> -- <cmd...>` | Run the drop-in stdio MCP Policy Proxy with optional `--audit-jsonl`. |
+| `rac mcp-proxy --agent <id> --server <name> -- <cmd...>` | Run the drop-in stdio MCP Policy Proxy with optional `--require-signed`, `--max-ttl`, and `--audit-jsonl`. |
 
 ```bash
 # Examples
 rac ui --scan-root ./my_agent_repo
-rac check --agent billing-bot --action read --resource table/orders --on-behalf-of user:alice --at 2026-06-01T12:00:00Z
+rac keygen --encrypt --out-private ~/.rac/approver.priv.pem --out-public ~/.rac/approver.pub.pem
+rac check --agent billing-bot --action read --resource table/orders --require-signed --trusted-pubkeys ~/.rac/approver.pub.pem
 rac history --subject agent:billing-bot --as-of 2026-06-01T12:00:00Z
 rac export --out rac.yaml
 rac import rac.yaml --proposed-by ci-pipeline
 ```
 
-### 4. Installing the `rac-scope-discovery` Agent Skill
+### 4. Cryptographically Signed Approvals (Ed25519)
+
+When an agent runs on the same machine as the permission store, enable **Ed25519 signed approvals** so enforcement (`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`) verifies every approval and revocation against trusted **public keys** only:
+
+```bash
+# 1. Generate a passphrase-encrypted Ed25519 approver keypair
+rac keygen --encrypt \
+  --out-private ~/.rac/approver.priv.pem \
+  --out-public ~/.rac/approver.pub.pem
+
+# 2. Enforce fail-closed (enforcement holds ONLY the public key!)
+export AGENT_RAC_TRUSTED_APPROVER_PUBKEYS=~/.rac/approver.pub.pem
+export AGENT_RAC_REQUIRE_SIGNED_APPROVALS=true
+export AGENT_RAC_MAX_APPROVAL_TTL_SECONDS=3600
+
+# 3. Sign approvals & revocations in the local UI
+rac ui --store ./perm-store --signing-key ~/.rac/approver.priv.pem
+```
+
+Any unsigned grant, rogue approval, stripped expiry date, duplicate injected triple, or deleted/rolled-back revocation is automatically denied. See [`SECURITY.md`](SECURITY.md) for the complete threat model.
+
+### 5. Installing the `rac-scope-discovery` Agent Skill
 
 Ship the bundled [`skills/rac-scope-discovery`](skills/rac-scope-discovery/SKILL.md) skill to your coding agent so it can automatically scan repos, flag lethal-trifecta risks, stage `proposed` grants, and wire `@rac.guard` / `rac mcp-proxy`:
 
@@ -342,6 +365,9 @@ Run automated permission discovery and PR risk comments on every pull request:
 | `PERMISSION_STORE_URL` | Remote Oxigraph HTTP SPARQL endpoint (takes precedence over `OXIGRAPH_STORE_PATH`). | *(unset)* |
 | `OXIGRAPH_STORE_PATH` | Local directory for embedded Oxigraph store. | `/data/oxigraph` |
 | `IRI_BASE_URL` | Base IRI namespace for RDF permission graph nodes. | `urn:agent-rac` |
+| `AGENT_RAC_TRUSTED_APPROVER_PUBKEYS` | Comma-separated paths/PEMs of trusted Ed25519 approver public keys for signature & revocation-list verification. | *(unset)* |
+| `AGENT_RAC_REQUIRE_SIGNED_APPROVALS` | Fail closed (`true`) if no trusted approver public keys are configured or any approval is unsigned. | `false` (auto `true` if keys set) |
+| `AGENT_RAC_MAX_APPROVAL_TTL_SECONDS` | Optional maximum allowed TTL in seconds for signed approvals; grants without a bounded TTL or exceeding this cap are denied. | *(unset)* |
 | `AGENT_RAC_SCAN_ROOT` | Optional sandbox root directory enabling the Directory Explorer in `rac ui`. | *(unset — disabled)* |
 | `AGENT_RAC_AUDIT_JSONL_PATH` | Optional JSONL file path for automatic `rac mcp-proxy` audit telemetry. | *(unset)* |
 
@@ -354,6 +380,7 @@ This repository (`agent-rac`) is the **Apache 2.0 Open Source** core engine + em
 | Capability | Open Source (Apache 2.0) | Enterprise Edition |
 | --- | --- | --- |
 | Temporal RDF Permission Graph & Time-Travel (`can_act`, `rac history`) | Included | Included |
+| Ed25519 Cryptographically Signed Approvals & Signed Monotonic Revocation List | Included | Included |
 | Embedded Local UI (`rac ui`): Approval Queue, Active Grants, Time-Travel Simulator | Included (single-user) | Included (multi-user) |
 | 4-Step Guided Onboarding Wizard (9-Category Tool Catalog, Directory Explorer, Sample Agent) | Included | Included |
 | Python `@rac.guard` SDK & HMAC-SHA256 Capability Tokens | Included | Included |
@@ -384,7 +411,9 @@ pytest -v
 ## Documentation
 
 - [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) — Detailed installation guide, step-by-step tutorials, custom categories/invariants, and deployment.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Deep dive into Temporal RDF Grant Nodes, the 10-category vocabulary, 6-tier action lattice, SPARQL invariants, and enforcement internals.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Deep dive into Temporal RDF Grant Nodes, Ed25519 signed approvals, the 10-category vocabulary, 6-tier action lattice, SPARQL invariants, and enforcement internals.
+- [`SECURITY.md`](SECURITY.md) — Security policy, vulnerability reporting, and explicit threat model.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Development setup, code style, and pull request guidelines.
 
 ## License
 
