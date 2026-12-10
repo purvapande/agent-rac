@@ -8,6 +8,9 @@ hierarchical inheritance while enforcing sensitivity-guarded boundaries:
   (``code/src/billing/invoice.py``), but NEVER silently crosses upward into a higher
   sensitivity tier (e.g. ``code/src/.env`` or ``table/orders.customer_ssn``) or into
   protected control-plane resources (``table/audit_log``, ``permissions/*``).
+  Sensitivity detection is name based and best effort: names are normalised
+  (percent-decoding, NFKC, format-character removal, casefold) and tokenised before
+  matching, but a sensitive item with an innocuous name will not be detected.
 - ``secret/*`` resources never inherit from a root/parent by default.
 - MCP server root grants respect ``perm:toolMode`` (e.g. ``read`` on ``mcp/github``
   covers ``read`` tools while denying ``write``/``delete`` tools).
@@ -17,7 +20,9 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 import pyoxigraph
 
@@ -33,13 +38,16 @@ logger = logging.getLogger(__name__)
 P_PARENT = parent_iri()
 P_RESOURCE_KIND = f"{_BASE}/permission/resourceKind"
 P_TOOL_MODE = f"{_BASE}/permission/toolMode"
+# E3: Trusted tool-mode declaration. Written only by trusted paths (direct administrative
+# materialisation or grant approval), never by agent proposals. Only this predicate is
+# consulted when deciding whether a server-level ``read`` grant covers a tool.
+P_DECLARED_TOOL_MODE = f"{_BASE}/permission/declaredToolMode"
 P_RESOURCE_SENSITIVITY = f"{_BASE}/permission/sensitivity"
 P_RESOURCE_KEY = f"{_BASE}/permission/resourceKey"
 
 MAX_HIERARCHY_DEPTH = 32
 MAX_RESOURCE_LENGTH = 512
 
-_ASCII_TOOL_RE = re.compile(r"^[a-z0-9_.-]+$")
 
 _SENSITIVE_LEAF_PATTERNS = (
     ".env",
@@ -154,7 +162,20 @@ _SAFE_CODE_EXTENSIONS = frozenset(
 
 _BENIGN_DOTFILES = frozenset({".gitignore", ".editorconfig", ".gitattributes"})
 
-_DELETE_TOOL_HINTS = ("delete", "remove", "drop", "destroy", "purge", "unlink", "rm", "terminate")
+_DELETE_TOOL_HINTS = (
+    "delete",
+    "remove",
+    "drop",
+    "destroy",
+    "purge",
+    "unlink",
+    "rm",
+    "terminate",
+    "kill",
+    "wipe",
+    "erase",
+    "truncate",
+)
 _ADMIN_TOOL_HINTS = ("admin", "grant", "revoke", "manage_members", "rotate_key", "set_role", "iam")
 _READ_WRITE_TOOL_HINTS = (
     "sql",
@@ -197,44 +218,564 @@ _WRITE_TOOL_HINTS = (
     "modify",
     "set",
 )
-_SAFE_READ_TOOL_PREFIXES = (
-    "get_",
-    "list_",
-    "read_",
-    "fetch_",
-    "search_",
-    "find_",
-    "describe_",
-    "inspect_",
-    "show_",
-    "view_",
-    "count_",
-    "check_",
-    "stat_",
-    "status_",
-    "lookup_",
-    "query_",
-)
-_SAFE_READ_TOOL_EXACT = frozenset(
+
+# E3: Strict read-only tool classification. A tool is ``read`` ONLY when its first
+# token is in this exact allowlist and every later token is a plain noun (not a verb
+# from ``_NON_NOUN_TOOL_TOKENS`` and not a conjunction). Anything else is not read.
+_READ_TOOL_VERBS = frozenset(
     {
         "get",
         "list",
         "read",
         "fetch",
         "search",
-        "find",
+        "query",
         "describe",
-        "inspect",
-        "show",
         "view",
+        "show",
+        "find",
+        "lookup",
         "count",
-        "check",
-        "stat",
         "status",
-        "ping",
-        "health",
+        "inspect",
+        "stat",
     }
 )
+# Single-token read tools that take no object at all.
+_READ_TOOL_EXACT_ONLY = frozenset({"ping", "health"})
+
+_TOOL_CONJUNCTION_TOKENS = frozenset(
+    {
+        "and",
+        "n",
+        "then",
+        "or",
+        "plus",
+        "with",
+        "also",
+        "after",
+        "before",
+        "while",
+        "but",
+        "nor",
+        "et",
+        "andthen",
+        "followed",
+        "via",
+        "into",
+    }
+)
+
+# Verbs (mutating, side-effecting, or simply not known to be read-only). Any of these
+# appearing after the leading read verb disqualifies the name from ``read``.
+_MUTATING_TOOL_VERBS = frozenset(
+    {
+        "accept", "activate", "add", "allocate", "alter", "amend", "append", "apply",
+        "approve", "archive", "assign", "attach", "authorize", "ban", "block", "book",
+        "bootstrap", "bump", "build", "buy", "call", "cancel", "change", "charge",
+        "check", "checkout", "chmod", "chown", "claim", "clean", "cleanup", "clear",
+        "clone", "close", "commit", "compile", "configure", "confirm", "connect",
+        "consume", "convert", "copy", "create", "cut", "deactivate", "deallocate",
+        "decline", "decrement", "decrypt", "delete", "deny", "deploy", "deprovision",
+        "destroy", "detach", "disable", "disconnect", "dismiss", "dispatch", "download",
+        "drain", "drop", "edit", "eject", "email", "emit", "enable", "encrypt", "enqueue",
+        "enroll", "erase", "escalate", "eval", "evict", "exec", "execute", "expire",
+        "export", "fail", "fix", "flush", "follow", "force", "fork", "format", "forward",
+        "freeze", "generate", "give", "grant", "halt", "hide", "impersonate", "import",
+        "increment", "init", "initialize", "inject", "insert", "install", "invalidate",
+        "invite", "invoke", "join", "kick", "kill", "launch", "leave", "load", "lock",
+        "login", "logout", "make", "manage", "mark", "merge", "migrate", "mint", "mkdir",
+        "modify", "mount", "move", "mutate", "mute", "notify", "nuke", "open",
+        "overwrite", "patch", "pause", "pay", "persist", "pin", "pkill", "place", "post",
+        "promote", "provision", "prune", "publish", "pull", "purchase", "purge", "push",
+        "put", "react", "reboot", "rebuild", "receive", "record", "redeploy", "redact",
+        "refresh", "refund", "register", "reindex", "reject", "release", "reload",
+        "remove", "rename", "reopen", "repair", "replace", "reply", "request", "reset",
+        "resize", "resolve", "restart", "restore", "resume", "retry", "revert", "revoke",
+        "rm", "rmdir", "rollback", "rotate", "run", "save", "scale", "schedule", "seed",
+        "sell", "send", "set", "setup", "share", "shell", "shutdown", "sign", "signup",
+        "sleep", "spawn", "star", "start", "stop", "store", "submit", "subscribe",
+        "sudo", "suspend", "swap", "switch", "sync", "take", "terminate", "toggle",
+        "touch", "track", "transfer", "transition", "trigger", "truncate", "unarchive",
+        "unassign", "unban", "unblock", "unfollow", "uninstall", "unlink", "unlock",
+        "unmount", "unmute", "unpin", "unregister", "unset", "unstar", "unsubscribe",
+        "update", "upgrade", "upload", "upsert", "use", "verify", "vote", "wipe",
+        "withdraw", "write",
+    }
+)
+
+_TOOL_TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
+_CAMEL_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+
+
+def tokenize_name(name: str) -> list[str]:
+    """Split *name* into lowercase tokens on snake_case, kebab-case, dots, and camelCase."""
+    tokens: list[str] = []
+    for chunk in _TOOL_TOKEN_SPLIT_RE.split(name or ""):
+        if not chunk:
+            continue
+        tokens.extend(t.lower() for t in _CAMEL_RE.findall(chunk))
+    return tokens
+
+
+def is_strict_read_tool_name(tool_name: str) -> bool:
+    """Return True only for ``<readverb>`` or ``<readverb>_<noun...>`` tool names (E3)."""
+    raw = tool_name or ""
+    if not raw or not _ASCII_TOOL_NAME_RE.match(raw):
+        return False
+    tokens = tokenize_name(raw)
+    if not tokens:
+        return False
+    if len(tokens) == 1 and tokens[0] in _READ_TOOL_EXACT_ONLY:
+        return True
+    if tokens[0] not in _READ_TOOL_VERBS:
+        return False
+    for tok in tokens[1:]:
+        if tok in _TOOL_CONJUNCTION_TOKENS or tok in _MUTATING_TOOL_VERBS:
+            return False
+        if tok in _READ_TOOL_VERBS:
+            # A second verb means a compound action; never read.
+            return False
+    return True
+
+
+_ASCII_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+# ── Input normalisation (E4/E8/E12) ────────────────────────────────────────
+
+_MAX_DECODE_ROUNDS = 8
+_REJECTED_UNICODE_CATEGORIES = frozenset({"Cc", "Cs", "Cf", "Co", "Cn", "Zl", "Zp"})
+_IRI_UNSAFE_CHARS = frozenset('<>"{}|^`\\')
+_URI_SCHEME_SEGMENT_RE = re.compile(r"[a-z][a-z0-9+.-]*:")
+
+
+def _percent_decode_until_stable(value: str) -> str | None:
+    """Repeatedly percent-decode *value* until stable. Returns None if it never stabilises."""
+    cur = value
+    for _ in range(_MAX_DECODE_ROUNDS):
+        if "%" not in cur:
+            return cur
+        try:
+            nxt = unquote(cur, errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if nxt == cur:
+            return cur
+        cur = nxt
+    return None
+
+
+def normalize_for_matching(value: str) -> str:
+    """Normalise *value* for sensitive-name matching (never used to grant access).
+
+    Repeated percent-decode, NFKC, removal of zero-width/bidi/format and control
+    characters, then casefold.
+    """
+    raw = value if isinstance(value, str) else str(value or "")
+    decoded = _percent_decode_until_stable(raw)
+    cur = decoded if decoded is not None else raw
+    for _ in range(3):
+        nxt = unicodedata.normalize("NFKC", cur)
+        nxt = "".join(ch for ch in nxt if unicodedata.category(ch) not in _REJECTED_UNICODE_CATEGORIES)
+        again = _percent_decode_until_stable(nxt)
+        nxt = again if again is not None else nxt
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur.casefold()
+
+
+def validate_request_resource(resource: object) -> str | None:
+    """Strictly validate a resource key presented to an access check (E4/E12).
+
+    Returns the (space-trimmed) key when acceptable, otherwise ``None`` meaning DENY.
+    Rejects control/surrogate/format characters, IRI-unsafe characters, any key whose
+    percent-decoded or NFKC form differs from the input, ``.``/``..``/dot-only or empty
+    path segments, and categories that are not an exact lowercase known prefix.
+    """
+    if not isinstance(resource, str):
+        return None
+    raw = resource.strip(" ")
+    if not raw or len(raw) > MAX_RESOURCE_LENGTH:
+        return None
+    for ch in raw:
+        if (
+            unicodedata.category(ch) in _REJECTED_UNICODE_CATEGORIES
+            or ch.isspace()
+            or ch in _IRI_UNSAFE_CHARS
+        ):
+            return None
+    try:
+        if unicodedata.normalize("NFKC", raw) != raw:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if _percent_decode_until_stable(raw) != raw:
+        return None
+    if raw in ("*", "db.*", "http.*"):
+        return raw
+    if "/" not in raw:
+        if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", raw) or set(raw) <= {"."}:
+            return None
+        return raw
+    prefix, rest = raw.split("/", 1)
+    if prefix != prefix.lower() or not VOCABULARY.is_known_prefix(prefix):
+        return None
+    segs = rest.split("/")
+    for idx, seg in enumerate(segs):
+        if not seg:
+            # Only the ``scheme://`` separator of an embedded URI (e.g. ``doc/wiki://x``)
+            # may produce an empty segment; ``code//x`` and trailing slashes are rejected.
+            if not (
+                idx > 0
+                and _URI_SCHEME_SEGMENT_RE.fullmatch(segs[idx - 1])
+                and idx + 1 < len(segs)
+                and segs[idx + 1]
+            ):
+                return None
+            continue
+        if set(seg) <= {"."}:
+            return None
+        if "*" in seg and (seg != "*" or idx != len(segs) - 1):
+            return None
+    if VOCABULARY.resolve_category(prefix).name == "table" and any(
+        part == "" for part in rest.split(".")
+    ):
+        return None
+    return raw
+
+
+# ── Sensitive-name lists (E8/C8). Best effort, name based. ─────────────────
+
+# Exact (normalised) file names that are always restricted.
+_SENSITIVE_FILE_NAMES = frozenset(
+    {
+        "token",
+        "tokens",
+        "github_token",
+        "gh_token",
+        "auth.json",
+        "service_account.json",
+        "serviceaccount.json",
+        "serviceaccountkey.json",
+        "service-account.json",
+        "wp-config.php",
+        "database.yml",
+        "database.yaml",
+        "appsettings.json",
+        "dump.sql",
+        "shadow",
+        "gshadow",
+        "passwd",
+        "master.key",
+        "credentials",
+        "credentials.json",
+        "credentials.xml",
+        "credentials.yml",
+        "credentials.yaml",
+        "credentials.csv",
+        "secrets.json",
+        "secrets.yml",
+        "secrets.yaml",
+        "secrets.toml",
+        "terraform.tfvars",
+        "terraform.tfstate",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        "_netrc",
+        ".pgpass",
+        ".htpasswd",
+        ".git-credentials",
+        ".dockercfg",
+        "kubeconfig",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "keystore",
+        "local.settings.json",
+        "google-services.json",
+        "client_secret.json",
+        "client_secrets.json",
+    }
+)
+
+# File name stems (text before the first dot) that are always restricted, so that
+# ``secrets.prod.json``, ``credentials.bak`` and ``appsettings.Production.json`` match.
+_SENSITIVE_FILE_STEMS = frozenset(
+    {
+        "secrets",
+        "secret",
+        "credentials",
+        "credential",
+        "creds",
+        "appsettings",
+        "shadow",
+        "passwd",
+        "htpasswd",
+        "token",
+        "tokens",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+    }
+)
+
+_SENSITIVE_EXTENSIONS_EXTRA = frozenset(
+    {
+        ".keystore",
+        ".truststore",
+        ".bks",
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".bak",
+        ".backup",
+        ".dump",
+        ".gpg",
+        ".asc",
+        ".ovpn",
+        ".pub",
+        ".p8",
+        ".p7b",
+        ".csr",
+        ".age",
+        ".sops",
+        ".secret",
+        ".secrets",
+        ".token",
+        ".cred",
+        ".creds",
+        ".mdb",
+        ".kdb",
+        ".old",
+        ".orig",
+        ".swp",
+    }
+)
+
+# Directory segments (normalised) that make everything below them restricted.
+_SENSITIVE_DIR_SEGMENTS_EXTRA = frozenset(
+    {
+        ".git",
+        ".m2",
+        ".gradle",
+        ".gcloud",
+        ".azure",
+        ".terraform",
+        ".vault",
+        ".password-store",
+        ".pki",
+        ".cert",
+        ".certs",
+        "keys",
+        "key",
+        "tokens",
+        "token",
+        "passwords",
+        "password",
+        "api_key",
+        "api_keys",
+        "apikey",
+        "apikeys",
+        "api-keys",
+        "private_keys",
+        "private-keys",
+        "ssh",
+        "certs",
+        "certificates",
+        "keystore",
+        "keystores",
+        "vault",
+        "backups",
+        "backup",
+        "dumps",
+    }
+)
+
+# Single tokens that mark any resource name as restricted (all categories).
+_SENSITIVE_TOKENS = frozenset(
+    {
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+        "cred",
+        "creds",
+        "password",
+        "passwords",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "token",
+        "tokens",
+        "apikey",
+        "apikeys",
+        "privatekey",
+        "privatekeys",
+        "shadow",
+        "ssn",
+        "htpasswd",
+        "netrc",
+        "pgpass",
+        "npmrc",
+        "pypirc",
+        "kubeconfig",
+        "tfstate",
+        "tfvars",
+        "keystore",
+        "dockercfg",
+    }
+)
+
+# Additional single tokens that mark DATA (table/doc/queue column or field) names as restricted.
+_SENSITIVE_DATA_TOKENS = frozenset(
+    {
+        "ssn",
+        "sin",
+        "nino",
+        "taxid",
+        "tin",
+        "ein",
+        "passport",
+        "dob",
+        "birthdate",
+        "birthday",
+        "cvv",
+        "cvv2",
+        "cvc",
+        "cvc2",
+        "pan",
+        "iban",
+        "bic",
+        "swift",
+        "ccnum",
+        "ccn",
+        "salt",
+        "otp",
+        "totp",
+        "hotp",
+        "mfa",
+        "2fa",
+        "pin",
+        "session",
+        "sessions",
+        "cookie",
+        "cookies",
+        "bearer",
+        "jwt",
+        "biometric",
+        "fingerprint",
+    }
+)
+
+# Contiguous token phrases (all categories).
+_SENSITIVE_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("api", "key"),
+    ("api", "keys"),
+    ("private", "key"),
+    ("private", "keys"),
+    ("secret", "key"),
+    ("access", "key"),
+    ("access", "token"),
+    ("refresh", "token"),
+    ("auth", "token"),
+    ("id", "token"),
+    ("bearer", "token"),
+    ("client", "secret"),
+    ("service", "account"),
+    ("account", "key"),
+    ("master", "key"),
+    ("signing", "key"),
+    ("signing", "keys"),
+    ("encryption", "key"),
+    ("ssh", "key"),
+    ("id", "rsa"),
+    ("id", "dsa"),
+    ("id", "ecdsa"),
+    ("id", "ed25519"),
+    ("wp", "config"),
+)
+
+# Contiguous token phrases that mark DATA names as restricted.
+_SENSITIVE_DATA_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("social", "security"),
+    ("national", "id"),
+    ("national", "insurance"),
+    ("tax", "id"),
+    ("tax", "number"),
+    ("date", "of", "birth"),
+    ("birth", "date"),
+    ("card", "no"),
+    ("card", "num"),
+    ("card", "number"),
+    ("cc", "num"),
+    ("cc", "number"),
+    ("cc", "no"),
+    ("credit", "card"),
+    ("debit", "card"),
+    ("account", "number"),
+    ("account", "no"),
+    ("account", "num"),
+    ("acct", "number"),
+    ("acct", "num"),
+    ("acct", "no"),
+    ("routing", "number"),
+    ("routing", "no"),
+    ("sort", "code"),
+    ("bank", "account"),
+    ("driver", "license"),
+    ("drivers", "license"),
+    ("driving", "licence"),
+    ("license", "number"),
+    ("security", "code"),
+    ("security", "answer"),
+    ("mother", "maiden"),
+    ("recovery", "code"),
+    ("recovery", "codes"),
+    ("backup", "code"),
+    ("backup", "codes"),
+    ("two", "factor"),
+    ("two", "fa"),
+    ("2", "fa"),
+)
+
+# Protected control-plane table/resource names (normalised compact form, i.e. with
+# non-alphanumerics removed). Any token ``audit`` anywhere is also protected.
+_PROTECTED_CONTROL_PLANE_NAMES = frozenset(
+    {
+        "auditlog",
+        "auditlogs",
+        "audittrail",
+        "audittrails",
+        "auditevents",
+        "eventlog",
+        "eventlogs",
+        "racgrants",
+        "grants",
+        "grantnodes",
+        "approvals",
+        "revocations",
+        "revocationlist",
+        "signingkeys",
+        "approverkeys",
+        "trustedkeys",
+        "permissions",
+        "policies",
+        "accesspolicies",
+    }
+)
+
+
+def _has_phrase(tokens: list[str], phrases: tuple[tuple[str, ...], ...]) -> bool:
+    for phrase in phrases:
+        n = len(phrase)
+        for i in range(len(tokens) - n + 1):
+            if tuple(tokens[i : i + n]) == phrase:
+                return True
+    return False
 
 
 def resource_key_to_node_iri(resource: str) -> str:
@@ -262,17 +803,21 @@ def classify_mcp_tool_mode(
 ) -> str:
     """Classify an MCP tool into ``read``, ``write``, ``read-write``, ``delete``, or ``admin``.
 
-    Fails closed (C2): non-ASCII/homoglyph names and unrecognized tool names
-    default to ``write``, never ``read``.
+    Fails closed (C2/E3): non-ASCII/homoglyph names and unrecognized tool names default to
+    ``write``. ``read`` is returned ONLY for names of the exact form ``<readverb>`` or
+    ``<readverb>_<noun...>`` (snake_case, camelCase, kebab-case or dotted), where no later
+    token is a verb or a conjunction (so ``fetch_and_install`` or ``status_restart`` is
+    never read). Server-supplied ``readOnlyHint`` annotations never upgrade a tool to read.
     """
     ann = annotations or {}
     if ann.get("destructiveHint") is True:
         return "delete"
 
-    low = (tool_name or "").strip().lower()
+    raw = (tool_name or "").strip() if isinstance(tool_name, str) else ""
     # C2: Reject non-ASCII homoglyphs (e.g., Cyrillic 'е' in dеlete_repo) by failing closed to write
-    if not low or not _ASCII_TOOL_RE.match(low):
+    if not raw or not _ASCII_TOOL_NAME_RE.match(raw):
         return "write"
+    low = raw.lower()
 
     if any(tok in low for tok in _ADMIN_TOOL_HINTS):
         return "admin"
@@ -282,27 +827,61 @@ def classify_mcp_tool_mode(
         return "read-write"
     if any(tok in low for tok in _WRITE_TOOL_HINTS):
         return "write"
-    if ann.get("readOnlyHint") is True:
-        return "read"
-    if low in _SAFE_READ_TOOL_EXACT or low.startswith(_SAFE_READ_TOOL_PREFIXES):
+    if is_strict_read_tool_name(raw):
         return "read"
     # Fail closed: any unknown tool name defaults to write
     return "write"
 
 
+def _name_tokens(resource: str) -> list[str]:
+    """Tokens of the normalised (but not casefolded) resource, so camelCase splits."""
+    raw = resource if isinstance(resource, str) else str(resource or "")
+    decoded = _percent_decode_until_stable(raw)
+    cur = decoded if decoded is not None else raw
+    cur = unicodedata.normalize("NFKC", cur)
+    cur = "".join(ch for ch in cur if unicodedata.category(ch) not in _REJECTED_UNICODE_CATEGORIES)
+    return tokenize_name(cur)
+
+
+_SENSITIVE_COMPACT_SUBSTRINGS = (
+    "apikey",
+    "privatekey",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "clientsecret",
+    "serviceaccount",
+    "socialsecurity",
+    "nationalid",
+    "creditcard",
+    "cardnumber",
+    "accountnumber",
+    "routingnumber",
+    "totpseed",
+    "pwdhash",
+    "passwordhash",
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+)
+
+_DATA_CATEGORIES = frozenset({"table", "doc", "queue"})
+
+
 def resource_sensitivity(resource: str) -> SensitivityLevel:
-    """Derive the sensitivity tier of a specific resource node (C8: fail-closed for sensitive/unlisted files)."""
-    low = (resource or "").strip().lower()
-    alnum = re.sub(r"[^a-z0-9]", "", low)
-    if (
-        low == "*"
-        or low == "permissions"
-        or low.startswith("permissions/")
-        or "auditlog" in alnum
-    ):
+    """Derive the sensitivity tier of a specific resource node.
+
+    Fail-closed for sensitive/unlisted files (C8/E8). Matching is name based and best
+    effort: the resource is normalised first (repeated percent-decode, NFKC, removal of
+    zero-width/bidi/control characters, casefold) and matched on whole names, path
+    segments, extensions and tokenised words (so ``user_pwd_hash`` and ``PwdHash`` match).
+    """
+    low = normalize_for_matching(resource or "").strip()
+    if low == "*" or is_protected_control_plane(resource or ""):
         return SensitivityLevel.CONTROL_PLANE
 
-    cat_spec = VOCABULARY.classify_resource(resource)
+    cat_spec = VOCABULARY.classify_resource(low)
     base = cat_spec.default_sensitivity
 
     def _restrict() -> SensitivityLevel:
@@ -314,40 +893,81 @@ def resource_sensitivity(resource: str) -> SensitivityLevel:
 
     if any(pat in low for pat in _SENSITIVE_LEAF_PATTERNS):
         return _restrict()
+    alnum = re.sub(r"[^a-z0-9]", "", low)
+    if any(sub in alnum for sub in _SENSITIVE_COMPACT_SUBSTRINGS):
+        return _restrict()
 
-    # Check path segments & file names for code/doc resources
-    if "/" in low:
-        _, rest = low.split("/", 1)
-        path_only = rest.split("::", 1)[0]
-        segs = [s for s in path_only.split("/") if s]
-        if any(s in _SENSITIVE_DIR_SEGMENTS for s in segs):
+    tokens = _name_tokens(resource or "")
+    if any(tok in _SENSITIVE_TOKENS for tok in tokens) or _has_phrase(tokens, _SENSITIVE_PHRASES):
+        return _restrict()
+    if cat_spec.name in _DATA_CATEGORIES and (
+        any(tok in _SENSITIVE_DATA_TOKENS for tok in tokens)
+        or _has_phrase(tokens, _SENSITIVE_DATA_PHRASES)
+    ):
+        return _restrict()
+
+    path_only = low.split("::", 1)[0]
+    segs = [s for s in re.split(r"[/\\]", path_only) if s]
+    all_dirs = _SENSITIVE_DIR_SEGMENTS | _SENSITIVE_DIR_SEGMENTS_EXTRA
+    if any(s in all_dirs for s in segs):
+        return _restrict()
+
+    if len(segs) >= 2 and cat_spec.name != "table":
+        leaf = segs[-1]
+        stem = leaf.split(".", 1)[0]
+        ext = ("." + leaf.rsplit(".", 1)[1]) if "." in leaf.lstrip(".") else ""
+        if leaf in _SENSITIVE_FILE_NAMES or stem in _SENSITIVE_FILE_STEMS:
             return _restrict()
-        if segs and cat_spec.name == "code":
-            leaf = segs[-1]
+        if ext and (ext in _SENSITIVE_EXTENSIONS or ext in _SENSITIVE_EXTENSIONS_EXTRA):
+            return _restrict()
+        if leaf.startswith("id_") and (not ext or ext in (".pub", ".key", ".pem")):
+            return _restrict()
+        if cat_spec.name == "code":
             # Any dotfile (except benign repo config) is restricted
             if leaf.startswith(".") and leaf not in _BENIGN_DOTFILES:
                 return _restrict()
-            # Explicit sensitive extensions
-            if any(leaf.endswith(ext) for ext in _SENSITIVE_EXTENSIONS):
-                return _restrict()
             # Unlisted file extensions on code/* leaves fail closed as restricted
             if "." in leaf:
-                ext = "." + leaf.rsplit(".", 1)[1]
-                if ext not in _SAFE_CODE_EXTENSIONS:
+                ext_any = "." + leaf.rsplit(".", 1)[1]
+                if ext_any not in _SAFE_CODE_EXTENSIONS:
                     return _restrict()
 
     return base
 
 
 def is_protected_control_plane(resource: str) -> bool:
-    """Return True if *resource* is protected by hard safety invariants (audit_log, permissions/*)."""
-    low = (resource or "").strip().lower()
+    """Return True if *resource* is protected by hard safety invariants.
+
+    Covers ``permissions/*``, anything whose name contains the word ``audit``
+    (``audit``, ``audit_log``, ``AuditTrail``...), and control-plane tables such as
+    ``event_log``, ``rac_grants``, ``approvals``, ``revocations`` and ``signing_keys``.
+    Input is normalised (percent-decoding, NFKC, format-character removal, casefold).
+    Exported for use by :mod:`agent_rac.invariants`.
+    """
+    low = normalize_for_matching(resource or "").strip()
+    if not low:
+        return False
+    if low == "permissions" or low.startswith("permissions/"):
+        return True
     alnum = re.sub(r"[^a-z0-9]", "", low)
-    return (
-        low == "permissions"
-        or low.startswith("permissions/")
-        or "auditlog" in alnum
-    )
+    if "auditlog" in alnum or "audittrail" in alnum:
+        return True
+    tokens = _name_tokens(resource or "")
+    if any(tok in ("audit", "audits", "auditing", "auditlog", "audittrail") for tok in tokens):
+        return True
+    if "/" in low:
+        head, rest = low.split("/", 1)
+    else:
+        head, rest = "", low
+    is_table = (head and VOCABULARY.is_known_prefix(head) and VOCABULARY.resolve_category(head).name == "table")
+    if is_table or not head:
+        for part in re.split(r"[/.]", rest):
+            compact = re.sub(r"[^a-z0-9]", "", part)
+            if compact in _PROTECTED_CONTROL_PLANE_NAMES:
+                return True
+            if part.startswith(("rac_", "rac-")) or compact.startswith("racgrant"):
+                return True
+    return False
 
 
 def derive_parent_chain(resource: str) -> list[tuple[str, str]]:
@@ -458,8 +1078,13 @@ def materialize_resource_hierarchy(
     *,
     tool_mode: str | None = None,
     sensitivity: SensitivityLevel | str | None = None,
+    declare_tool_mode: bool = True,
 ) -> list[tuple[str, str]]:
-    """Persist ``perm:parent``, ``perm:resourceKind``, ``perm:toolMode``, and ``perm:sensitivity`` quads."""
+    """Persist ``perm:parent``, ``perm:resourceKind``, ``perm:toolMode``, and ``perm:sensitivity`` quads.
+
+    ``declare_tool_mode=False`` (used for unapproved proposals) writes no tool mode at
+    all, so an agent proposal can never make an MCP tool look like a declared read tool.
+    """
     chain = derive_parent_chain(resource)[:MAX_HIERARCHY_DEPTH]
     if not chain:
         return []
@@ -470,6 +1095,7 @@ def materialize_resource_hierarchy(
     p_sens = pyoxigraph.NamedNode(P_RESOURCE_SENSITIVITY)
     p_key = pyoxigraph.NamedNode(P_RESOURCE_KEY)
     p_mode = pyoxigraph.NamedNode(P_TOOL_MODE)
+    p_declared = pyoxigraph.NamedNode(P_DECLARED_TOOL_MODE)
 
     quads: list[pyoxigraph.Quad] = []
     for idx, (res_key, kind) in enumerate(chain):
@@ -493,9 +1119,14 @@ def materialize_resource_hierarchy(
             parent_node = pyoxigraph.NamedNode(resource_key_to_node_iri(parent_key))
             quads.append(pyoxigraph.Quad(node, p_parent, parent_node, graph_node))
 
-        if idx == len(chain) - 1 and kind == "mcp_tool":
-            resolved_mode = tool_mode or classify_mcp_tool_mode(res_key.rsplit("/", 1)[-1])
+        if declare_tool_mode and idx == len(chain) - 1 and kind == "mcp_tool":
+            resolved_mode = (tool_mode or classify_mcp_tool_mode(res_key.rsplit("/", 1)[-1])).strip().lower()
+            if resolved_mode not in _TOOL_MODE_RANKS:
+                resolved_mode = "admin"
             quads.append(pyoxigraph.Quad(node, p_mode, pyoxigraph.Literal(resolved_mode), graph_node))
+            quads.append(
+                pyoxigraph.Quad(node, p_declared, pyoxigraph.Literal(resolved_mode), graph_node)
+            )
 
     store.extend(quads)
     return chain
@@ -538,30 +1169,47 @@ def ancestors_for_resource(store: Any, resource: str) -> list[str]:
     return found
 
 
+_TOOL_MODE_RANKS = {"read": 1, "write": 2, "read-write": 3, "delete": 4, "admin": 5}
+
+
 def get_declared_tool_mode(store: Any, resource: str) -> str | None:
-    """Look up explicitly materialized ``perm:toolMode`` for an MCP tool (returns None if undeclared, C2)."""
+    """Look up the trusted declared tool mode for an MCP tool (None if undeclared, C2/E3).
+
+    Only ``perm:declaredToolMode`` quads count; these are never written by agent
+    proposals. If several modes were declared, the most dangerous one wins, and an
+    unrecognised mode is treated as ``admin`` (fail closed).
+    """
+    if validate_request_resource(resource) is None:
+        return None
     cat = VOCABULARY.classify_resource(resource).name
     if cat != "mcp":
         return None
     parts = [p for p in resource.strip("/").split("/") if p]
     if len(parts) < 3:
         return None
+    best: str | None = None
     try:
         node_iri = resource_key_to_node_iri(resource)
         q = f"""
         SELECT ?mode WHERE {{
           GRAPH <{GRAPH_IRI}> {{
-            <{node_iri}> <{P_TOOL_MODE}> ?mode .
+            <{node_iri}> <{P_DECLARED_TOOL_MODE}> ?mode .
           }}
         }}
         """
         for row in store.query(q):
             term = row["mode"]
-            if term is not None:
-                return str(term.value) if hasattr(term, "value") else str(term)
+            if term is None:
+                continue
+            mode = (str(term.value) if hasattr(term, "value") else str(term)).strip().lower()
+            if mode not in _TOOL_MODE_RANKS:
+                mode = "admin"
+            if best is None or _TOOL_MODE_RANKS[mode] > _TOOL_MODE_RANKS[best]:
+                best = mode
     except Exception:
         logger.debug("Declared tool mode lookup failed for %r", resource, exc_info=True)
-    return None
+        return None
+    return best
 
 
 def get_tool_mode(store: Any, resource: str) -> str | None:
@@ -618,8 +1266,9 @@ def can_inherit_from_parent(
         return (
             False,
             (
-                f"Not covered by parent grant on {p_clean}. Granting a parent never automatically "
-                f"exposes {child_sens.value} items. Approve this item explicitly if needed."
+                f"Not covered by parent grant on {p_clean}. This item was detected as "
+                f"{child_sens.value} by name (best-effort detection), so it is excluded from "
+                "parent grants. Approve this item explicitly if needed."
             ),
         )
 
@@ -689,7 +1338,7 @@ def build_resource_tree(
         OPTIONAL {{ ?res <{P_PARENT}> ?parent }}
         OPTIONAL {{ ?res <{P_RESOURCE_KIND}> ?kind }}
         OPTIONAL {{ ?res <{P_RESOURCE_SENSITIVITY}> ?sens }}
-        OPTIONAL {{ ?res <{P_TOOL_MODE}> ?mode }}
+        OPTIONAL {{ ?res <{P_DECLARED_TOOL_MODE}> ?mode }}
       }}
     }}
     """
@@ -721,6 +1370,7 @@ def build_resource_tree(
                 "kind": _s(row, "kind") or "resource",
                 "sensitivity": _s(row, "sens") or resource_sensitivity(key).value,
                 "tool_mode": _s(row, "mode") or None,
+                "tool_mode_declared": bool(_s(row, "mode")),
                 "protected": is_protected_control_plane(key),
                 "direct_grants": [],
                 "inherited_from": None,
@@ -749,6 +1399,7 @@ def build_resource_tree(
                     "tool_mode": (
                         classify_mcp_tool_mode(rk.rsplit("/", 1)[-1]) if kind == "mcp_tool" else None
                     ),
+                    "tool_mode_declared": False,
                     "protected": is_protected_control_plane(rk),
                     "direct_grants": [],
                     "inherited_from": None,
@@ -809,6 +1460,7 @@ def build_resource_tree(
                 res,
                 granted_action=parent_act,
                 child_tool_mode=node.get("tool_mode"),
+                tool_mode_declared=bool(node.get("tool_mode_declared")),
             )
             if ok:
                 node["inherited_from"] = parent_res
@@ -843,6 +1495,7 @@ def build_resource_tree(
 __all__ = [
     "MAX_HIERARCHY_DEPTH",
     "MAX_RESOURCE_LENGTH",
+    "P_DECLARED_TOOL_MODE",
     "P_PARENT",
     "P_RESOURCE_KEY",
     "P_RESOURCE_KIND",
@@ -856,8 +1509,12 @@ __all__ = [
     "get_declared_tool_mode",
     "get_tool_mode",
     "is_protected_control_plane",
+    "is_strict_read_tool_name",
     "materialize_resource_hierarchy",
     "node_iri_to_resource_key",
+    "normalize_for_matching",
     "resource_key_to_node_iri",
     "resource_sensitivity",
+    "tokenize_name",
+    "validate_request_resource",
 ]

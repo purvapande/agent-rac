@@ -472,6 +472,8 @@ def _check_no_audit_tampering(store: pyoxigraph.Store) -> None:
         )
         raise PermissionInvariantViolation(msg)
 
+    from .hierarchy import is_protected_control_plane  # round 4 E8: shared protected-name matcher
+
     for g in _load_active_approved_grants(store):
         subj = g["subject"]
         act = g["action"]
@@ -485,6 +487,7 @@ def _check_no_audit_tampering(store: pyoxigraph.Store) -> None:
                 or _invariant_resource_matches(res, "db/audit_log")
                 or "auditlog" in res_alnum
                 or (sens == "control_plane" and "audit" in res_low)
+                or is_protected_control_plane(res)
             ):
                 msg = (
                     f"Invariant 'no-audit-tampering' failed: subject {subj!r} cannot hold "

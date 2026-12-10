@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -247,23 +248,51 @@ class VocabularyRegistry:
         default_sensitivity: SensitivityLevel = SensitivityLevel.INTERNAL,
         description: str = "",
     ) -> CategorySpec:
-        """Register an enterprise-custom resource category."""
-        norm = name.strip().lower()
-        if not _NAME_RE.match(norm):
+        """Register an enterprise-custom resource category.
+
+        B27: built-in category names and aliases (``cred``, ``secret``, ``table``,
+        ``code``, ``mcp``, ``api``...) can never be redefined, in any case or with
+        surrounding whitespace or Unicode look-alikes, and an existing custom category
+        can never be re-registered with a lower sensitivity or have its aliases taken.
+        """
+        if not isinstance(name, str):
+            msg = f"Invalid category name: {name!r}"
+            raise TypeError(msg)
+        norm = unicodedata.normalize("NFKC", name).strip().casefold()
+        if not _NAME_RE.match(norm) or not norm.isascii():
             msg = f"Invalid category name: {name!r}"
             raise ValueError(msg)
+        if not isinstance(default_sensitivity, SensitivityLevel):
+            default_sensitivity = SensitivityLevel(str(default_sensitivity).strip().lower())
         builtin_names = {c.name for c in BUILTIN_CATEGORIES}
         builtin_aliases = {a for c in BUILTIN_CATEGORIES for a in c.aliases} | builtin_names
-        if norm in builtin_names:
-            msg = f"Cannot override built-in resource category: {norm!r}"
+        if norm in builtin_aliases:
+            msg = f"Cannot override built-in resource category or alias: {norm!r}"
             raise ValueError(msg)
-        norm_aliases = tuple(a.strip().lower() for a in aliases if a.strip())
+        existing = self._categories.get(norm)
+        owner = self._category_aliases.get(norm)
+        if owner is not None and owner != norm:
+            msg = f"Category name {norm!r} is already an alias of {owner!r}"
+            raise ValueError(msg)
+        if existing is not None and default_sensitivity.rank < existing.default_sensitivity.rank:
+            msg = (
+                f"Cannot lower sensitivity of registered category {norm!r} "
+                f"({existing.default_sensitivity.value} -> {default_sensitivity.value})"
+            )
+            raise ValueError(msg)
+        norm_aliases = tuple(
+            unicodedata.normalize("NFKC", a).strip().casefold() for a in aliases if a.strip()
+        )
         for alias in norm_aliases:
-            if not _NAME_RE.match(alias):
+            if not _NAME_RE.match(alias) or not alias.isascii():
                 msg = f"Invalid category alias: {alias!r}"
                 raise ValueError(msg)
             if alias in builtin_aliases:
                 msg = f"Cannot hijack built-in resource category or alias: {alias!r}"
+                raise ValueError(msg)
+            alias_owner = self._category_aliases.get(alias)
+            if alias_owner is not None and alias_owner != norm:
+                msg = f"Alias {alias!r} already belongs to category {alias_owner!r}"
                 raise ValueError(msg)
         spec = CategorySpec(
             name=norm,

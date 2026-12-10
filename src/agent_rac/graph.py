@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -81,6 +82,7 @@ def _action_iri(action: str) -> str:
 
 
 _DISALLOWED_IRI_CHARS = frozenset('<>"{}|^`\\')
+_DISALLOWED_UNICODE_CATEGORIES = frozenset({"Cc", "Cs", "Cf", "Co", "Cn", "Zl", "Zp"})
 
 
 def _validate_resource_key(resource: str) -> str:
@@ -90,6 +92,11 @@ def _validate_resource_key(resource: str) -> str:
         raise ValueError(msg)
     if any(ch.isspace() or ord(ch) < 32 or ch in _DISALLOWED_IRI_CHARS for ch in cleaned):
         msg = f"Invalid resource (disallowed IRI characters): {resource!r}"
+        raise ValueError(msg)
+    # E4: DEL, C1 controls, lone surrogates, format (zero-width/bidi), private-use and
+    # unassigned code points are never valid in a resource key.
+    if any(unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES for ch in cleaned):
+        msg = f"Invalid resource (disallowed control/format characters): {resource!r}"
         raise ValueError(msg)
     return cleaned
 
@@ -411,9 +418,14 @@ class PermissionGraph:
         Supports two-hop role inheritance:
             user:{id}  --has_role-->  role:{name}  --{action}-->  resource
         """
-        s = _subject_iri(subject)
-        p = _action_iri(action)
-        o = _resource_iri(resource)
+        try:
+            s = _subject_iri(subject)
+            p = _action_iri(action)
+            o = _resource_iri(resource)
+        except (ValueError, TypeError, UnicodeError):
+            # E4: malformed subject/action/resource (controls, surrogates, IRI-unsafe
+            # characters) is a deny, never an exception.
+            return False
         has_role_iri = _action_iri("has_role")
         q = f"""
         ASK WHERE {{
@@ -425,7 +437,10 @@ class PermissionGraph:
           }}
         }}
         """
-        return sparql_ask_bool(self.store, q)
+        try:
+            return sparql_ask_bool(self.store, q)
+        except (ValueError, UnicodeError):
+            return False
 
     # ── Read helpers ───────────────────────────────────────────────────────
 
