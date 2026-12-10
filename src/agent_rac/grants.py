@@ -1,0 +1,927 @@
+"""Reified temporal Grant Nodes and immutable permission lifecycle engine.
+
+Every permission grant is stored as an RDF node ``<{_BASE}/grant/{uuid}>`` inside
+``GRAPH <{GRAPH_IRI}>``. Lifecycle transitions (approve, reject, revoke, supersede)
+are strictly append-only: triples are never deleted from committed grants, so
+``can_act(..., at=past_timestamp)`` and ``list_grants(as_of=past_timestamp)``
+reconstruct historical access decisions accurately.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any
+
+import pyoxigraph
+from pydantic import BaseModel, Field
+
+from .invariants import _BASE, GRAPH_IRI, run_all_invariants
+from .vocabulary import ActionTier, SensitivityLevel, action_satisfies, normalize_action
+
+if TYPE_CHECKING:
+    from .graph import PermissionGraph
+    from .sparql_store import SparqlStore
+
+_GRANT_NS = f"{_BASE}/grant"
+_GP = f"{_BASE}/grant/prop"
+_RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+_GRANT_CLASS = f"{_BASE}/Grant"
+_XSD_DATETIME = pyoxigraph.NamedNode("http://www.w3.org/2001/XMLSchema#dateTime")
+
+# Grant node property IRIs
+P_SUBJECT = f"{_GP}/subject"
+P_ACTION = f"{_GP}/action"
+P_RESOURCE = f"{_GP}/resource"
+P_STATUS = f"{_GP}/status"
+P_EFFECTIVE_FROM = f"{_GP}/effectiveFrom"
+P_EFFECTIVE_UNTIL = f"{_GP}/effectiveUntil"
+P_PROPOSED_BY = f"{_GP}/proposedBy"
+P_PROPOSED_AT = f"{_GP}/proposedAt"
+P_APPROVED_BY = f"{_GP}/approvedBy"
+P_APPROVED_AT = f"{_GP}/approvedAt"
+P_REVOKED_BY = f"{_GP}/revokedBy"
+P_REVOKED_AT = f"{_GP}/revokedAt"
+P_REJECTED_BY = f"{_GP}/rejectedBy"
+P_REJECTED_AT = f"{_GP}/rejectedAt"
+P_REJECTION_REASON = f"{_GP}/rejectionReason"
+P_SUPERSEDES = f"{_GP}/supersedes"
+P_SUPERSEDED_BY = f"{_GP}/supersededBy"
+P_RISK_LEVEL = f"{_GP}/riskLevel"
+P_EVIDENCE = f"{_GP}/evidence"
+P_REASONING = f"{_GP}/reasoning"
+P_SENSITIVITY = f"{_GP}/sensitivity"
+
+
+class GrantStatus(StrEnum):
+    PROPOSED = "proposed"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    REVOKED = "revoked"
+
+
+class RiskLevel(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class GrantNode(BaseModel):
+    """Pydantic representation of a reified temporal RDF Grant Node."""
+
+    grant_id: str
+    iri: str
+    subject: str
+    action: str
+    resource: str
+    status: GrantStatus = GrantStatus.PROPOSED
+    effective_from: datetime | None = None
+    effective_until: datetime | None = None
+    proposed_by: str
+    proposed_at: datetime
+    approved_by: str | None = None
+    approved_at: datetime | None = None
+    revoked_by: str | None = None
+    revoked_at: datetime | None = None
+    rejected_by: str | None = None
+    rejected_at: datetime | None = None
+    rejection_reason: str | None = None
+    supersedes: str | None = None
+    superseded_by: str | None = None
+    risk_level: RiskLevel = RiskLevel.MEDIUM
+    evidence: str | None = None
+    reasoning: str | None = None
+    sensitivity: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def status_as_of(self, at: datetime) -> GrantStatus | None:
+        """Return this grant's status at timestamp *at*, or None if not yet proposed."""
+        t = _ensure_utc(at)
+        if _ensure_utc(self.proposed_at) > t:
+            return None
+        if self.revoked_at is not None and _ensure_utc(self.revoked_at) <= t:
+            return GrantStatus.REVOKED
+        if self.rejected_at is not None and _ensure_utc(self.rejected_at) <= t:
+            return GrantStatus.REJECTED
+        if self.approved_at is not None and _ensure_utc(self.approved_at) <= t:
+            return GrantStatus.APPROVED
+        return GrantStatus.PROPOSED
+
+    def is_active_at(self, at: datetime) -> bool:
+        """Return True iff this grant is approved and effective at timestamp *at*."""
+        t = _ensure_utc(at)
+        if self.approved_at is None or self.rejected_at is not None:
+            return False
+        if self.revoked_at is not None and _ensure_utc(self.revoked_at) <= t:
+            return False
+        start = _ensure_utc(self.effective_from or self.approved_at)
+        if t < start:
+            return False
+        return not (self.effective_until is not None and t >= _ensure_utc(self.effective_until))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _iso(dt: datetime) -> str:
+    return _ensure_utc(dt).isoformat()
+
+
+def _parse_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    dt = datetime.fromisoformat(raw)
+    return _ensure_utc(dt)
+
+
+def _normalize_subject(subject: str) -> str:
+    s = subject.strip()
+    if not s:
+        msg = "subject must not be empty"
+        raise ValueError(msg)
+    if ":" in s:
+        return s
+    return f"agent:{s}"
+
+
+def _validate_human_approver(approver_id: str) -> str:
+    cleaned = (approver_id or "").strip()
+    if not cleaned:
+        msg = "approver_id must be a non-empty human identifier"
+        raise ValueError(msg)
+    if cleaned.lower().startswith("agent:"):
+        msg = f"Agents cannot approve grants: {approver_id!r}"
+        raise ValueError(msg)
+    return cleaned
+
+
+def _grant_iri(grant_id: str) -> str:
+    if grant_id.startswith(f"{_GRANT_NS}/"):
+        return grant_id
+    return f"{_GRANT_NS}/{grant_id}"
+
+
+def _extract_grant_id(iri: str) -> str:
+    prefix = f"{_GRANT_NS}/"
+    if iri.startswith(prefix):
+        return iri.removeprefix(prefix)
+    return iri.rsplit("/", 1)[-1]
+
+
+def _lit(val: str) -> pyoxigraph.Literal:
+    return pyoxigraph.Literal(val)
+
+
+def _dt_lit(dt: datetime) -> pyoxigraph.Literal:
+    return pyoxigraph.Literal(_iso(dt), datatype=_XSD_DATETIME)
+
+
+def _term_str(term: Any) -> str:
+    return str(term.value) if hasattr(term, "value") else str(term)
+
+
+def _resource_matches(granted: str, requested: str) -> bool:
+    """Match exact resource, wildcard (``*``, ``cat/*``, ``db.*``, ``http.*``), or directory prefix."""
+    g = granted.strip()
+    r = requested.strip()
+    if g == r or g == "*":
+        return True
+    if g == "db.*" and (r.startswith(("table/", "db/"))):
+        return True
+    if g == "http.*" and (r.startswith(("api/", "http/"))):
+        return True
+    if g.endswith("/*"):
+        prefix = g[:-1]  # keep trailing slash
+        if r.startswith(prefix):
+            return True
+    return bool(g.endswith("/") and r.startswith(g))
+
+
+class GrantStore:
+    """Temporal reified grant lifecycle manager backed by an Oxigraph store."""
+
+    def __init__(self, graph: PermissionGraph) -> None:
+        self._graph = graph
+
+    @property
+    def _store(self) -> SparqlStore:
+        return self._graph.store
+
+    def _add_quads_atomic(
+        self,
+        quads: list[pyoxigraph.Quad],
+        *,
+        check_invariants: bool = False,
+    ) -> None:
+        """Append quads and optionally validate invariants with atomic rollback."""
+        self._store.extend(quads)
+        if check_invariants:
+            try:
+                run_all_invariants(self._store)  # type: ignore[arg-type]
+            except Exception:
+                for q in quads:
+                    self._store.remove(q)
+                raise
+
+    # ── Lifecycle operations ───────────────────────────────────────────────
+
+    def propose_grant(
+        self,
+        subject: str,
+        action: str,
+        resource: str,
+        *,
+        proposed_by: str,
+        risk_level: RiskLevel | str = RiskLevel.MEDIUM,
+        evidence: str | None = None,
+        reasoning: str | None = None,
+        sensitivity: SensitivityLevel | str | None = None,
+        effective_from: datetime | None = None,
+        effective_until: datetime | None = None,
+        supersedes: str | None = None,
+        proposed_at: datetime | None = None,
+    ) -> GrantNode:
+        """Stage a new Grant Node with ``status='proposed'`` (never active until approved)."""
+        norm_subject = _normalize_subject(subject)
+        norm_action = normalize_action(action).value
+        norm_resource = resource.strip()
+        if not norm_resource:
+            msg = "resource must not be empty"
+            raise ValueError(msg)
+        if not (proposed_by or "").strip():
+            msg = "proposed_by must not be empty"
+            raise ValueError(msg)
+
+        risk = risk_level if isinstance(risk_level, RiskLevel) else RiskLevel(risk_level.lower())
+        sens_val = (
+            sensitivity.value
+            if isinstance(sensitivity, SensitivityLevel)
+            else (SensitivityLevel(sensitivity.lower()).value if sensitivity else None)
+        )
+        now = _ensure_utc(proposed_at or _utcnow())
+        grant_id = str(uuid.uuid4())
+        g_iri = _grant_iri(grant_id)
+        g_node = pyoxigraph.NamedNode(g_iri)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+
+        quads: list[pyoxigraph.Quad] = [
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(_RDF_TYPE), pyoxigraph.NamedNode(_GRANT_CLASS), graph_node
+            ),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_SUBJECT), _lit(norm_subject), graph_node),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_ACTION), _lit(norm_action), graph_node),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_RESOURCE), _lit(norm_resource), graph_node),
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_STATUS), _lit(GrantStatus.PROPOSED.value), graph_node
+            ),
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_PROPOSED_BY), _lit(proposed_by.strip()), graph_node
+            ),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_PROPOSED_AT), _dt_lit(now), graph_node),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_RISK_LEVEL), _lit(risk.value), graph_node),
+        ]
+        if effective_from is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_EFFECTIVE_FROM), _dt_lit(effective_from), graph_node
+                )
+            )
+        if effective_until is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node,
+                    pyoxigraph.NamedNode(P_EFFECTIVE_UNTIL),
+                    _dt_lit(effective_until),
+                    graph_node,
+                )
+            )
+        if evidence:
+            quads.append(
+                pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_EVIDENCE), _lit(evidence), graph_node)
+            )
+        if reasoning:
+            quads.append(
+                pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_REASONING), _lit(reasoning), graph_node)
+            )
+        if sens_val:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(sens_val), graph_node
+                )
+            )
+        if supersedes:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node,
+                    pyoxigraph.NamedNode(P_SUPERSEDES),
+                    pyoxigraph.NamedNode(_grant_iri(supersedes)),
+                    graph_node,
+                )
+            )
+
+        self._add_quads_atomic(quads, check_invariants=False)
+        node = self.get_grant(grant_id)
+        assert node is not None
+        return node
+
+    def approve_grant(
+        self,
+        grant_id: str,
+        approver_id: str,
+        *,
+        effective_from: datetime | None = None,
+        effective_until: datetime | None = None,
+        ttl_seconds: int | None = None,
+        approved_at: datetime | None = None,
+    ) -> GrantNode:
+        """Approve a proposed grant (append-only, never deletes triples)."""
+        approver = _validate_human_approver(approver_id)
+        existing = self.get_grant(grant_id)
+        if existing is None:
+            msg = f"Grant not found: {grant_id!r}"
+            raise LookupError(msg)
+        if existing.status != GrantStatus.PROPOSED:
+            msg = f"Only proposed grants can be approved (current status: {existing.status.value})"
+            raise ValueError(msg)
+
+        now = _ensure_utc(approved_at or _utcnow())
+        eff_from = _ensure_utc(effective_from or existing.effective_from or now)
+        if ttl_seconds is not None:
+            if ttl_seconds <= 0:
+                msg = "ttl_seconds must be positive"
+                raise ValueError(msg)
+            eff_until: datetime | None = eff_from + timedelta(seconds=ttl_seconds)
+        elif effective_until is not None:
+            eff_until = _ensure_utc(effective_until)
+        else:
+            eff_until = existing.effective_until
+
+        if eff_until is not None and eff_until <= eff_from:
+            msg = "effective_until must be after effective_from"
+            raise ValueError(msg)
+
+        g_node = pyoxigraph.NamedNode(existing.iri)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        quads: list[pyoxigraph.Quad] = [
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_STATUS), _lit(GrantStatus.APPROVED.value), graph_node
+            ),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_APPROVED_BY), _lit(approver), graph_node),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_APPROVED_AT), _dt_lit(now), graph_node),
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_EFFECTIVE_FROM), _dt_lit(eff_from), graph_node
+            ),
+        ]
+        if eff_until is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_EFFECTIVE_UNTIL), _dt_lit(eff_until), graph_node
+                )
+            )
+
+        self._add_quads_atomic(quads, check_invariants=True)
+        updated = self.get_grant(grant_id)
+        assert updated is not None
+        return updated
+
+    def reject_grant(
+        self,
+        grant_id: str,
+        reviewer_id: str,
+        *,
+        reason: str = "",
+        rejected_at: datetime | None = None,
+    ) -> GrantNode:
+        """Reject a proposed grant (append-only)."""
+        reviewer = _validate_human_approver(reviewer_id)
+        existing = self.get_grant(grant_id)
+        if existing is None:
+            msg = f"Grant not found: {grant_id!r}"
+            raise LookupError(msg)
+        if existing.status != GrantStatus.PROPOSED:
+            msg = f"Only proposed grants can be rejected (current status: {existing.status.value})"
+            raise ValueError(msg)
+
+        now = _ensure_utc(rejected_at or _utcnow())
+        g_node = pyoxigraph.NamedNode(existing.iri)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        quads = [
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_STATUS), _lit(GrantStatus.REJECTED.value), graph_node
+            ),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_REJECTED_BY), _lit(reviewer), graph_node),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_REJECTED_AT), _dt_lit(now), graph_node),
+        ]
+        if reason:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_REJECTION_REASON), _lit(reason), graph_node
+                )
+            )
+        self._add_quads_atomic(quads, check_invariants=False)
+        updated = self.get_grant(grant_id)
+        assert updated is not None
+        return updated
+
+    def revoke_grant(
+        self,
+        grant_id: str,
+        revoker_id: str,
+        *,
+        reason: str = "",
+        revoked_at: datetime | None = None,
+    ) -> GrantNode:
+        """Revoke an approved grant by closing ``effectiveUntil = now`` (never deletes triples)."""
+        revoker = _validate_human_approver(revoker_id)
+        existing = self.get_grant(grant_id)
+        if existing is None:
+            msg = f"Grant not found: {grant_id!r}"
+            raise LookupError(msg)
+        if existing.status != GrantStatus.APPROVED:
+            msg = f"Only approved grants can be revoked (current status: {existing.status.value})"
+            raise ValueError(msg)
+
+        now = _ensure_utc(revoked_at or _utcnow())
+        g_node = pyoxigraph.NamedNode(existing.iri)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        quads = [
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_STATUS), _lit(GrantStatus.REVOKED.value), graph_node
+            ),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_REVOKED_BY), _lit(revoker), graph_node),
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_REVOKED_AT), _dt_lit(now), graph_node),
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_EFFECTIVE_UNTIL), _dt_lit(now), graph_node
+            ),
+        ]
+        if reason:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_REJECTION_REASON), _lit(reason), graph_node
+                )
+            )
+        self._add_quads_atomic(quads, check_invariants=False)
+        updated = self.get_grant(grant_id)
+        assert updated is not None
+        return updated
+
+    def edit_and_supersede_grant(
+        self,
+        grant_id: str,
+        approver_id: str,
+        *,
+        action: str | None = None,
+        resource: str | None = None,
+        effective_from: datetime | None = None,
+        effective_until: datetime | None = None,
+        ttl_seconds: int | None = None,
+        risk_level: RiskLevel | str | None = None,
+        reasoning: str | None = None,
+        sensitivity: SensitivityLevel | str | None = None,
+        at: datetime | None = None,
+    ) -> GrantNode:
+        """Close *grant_id* and append a new approved Grant Node with ``supersedes`` link.
+
+        Never deletes any triples from the original grant node. If invariants fail
+        on the replacement grant, both the close quads and the new node are rolled back.
+        """
+        approver = _validate_human_approver(approver_id)
+        existing = self.get_grant(grant_id)
+        if existing is None:
+            msg = f"Grant not found: {grant_id!r}"
+            raise LookupError(msg)
+        if existing.status not in (GrantStatus.PROPOSED, GrantStatus.APPROVED):
+            msg = f"Cannot supersede grant in status {existing.status.value!r}"
+            raise ValueError(msg)
+
+        now = _ensure_utc(at or _utcnow())
+        new_action = normalize_action(action or existing.action).value
+        new_resource = (resource or existing.resource).strip()
+        if not new_resource:
+            msg = "resource must not be empty"
+            raise ValueError(msg)
+        new_risk = (
+            risk_level
+            if isinstance(risk_level, RiskLevel)
+            else (RiskLevel(risk_level.lower()) if risk_level else existing.risk_level)
+        )
+        new_sens = (
+            sensitivity.value
+            if isinstance(sensitivity, SensitivityLevel)
+            else (SensitivityLevel(sensitivity.lower()).value if sensitivity else existing.sensitivity)
+        )
+
+        eff_from = _ensure_utc(effective_from or now)
+        if ttl_seconds is not None:
+            if ttl_seconds <= 0:
+                msg = "ttl_seconds must be positive"
+                raise ValueError(msg)
+            eff_until: datetime | None = eff_from + timedelta(seconds=ttl_seconds)
+        else:
+            eff_until = _ensure_utc(effective_until) if effective_until is not None else None
+        if eff_until is not None and eff_until <= eff_from:
+            msg = "effective_until must be after effective_from"
+            raise ValueError(msg)
+
+        new_id = str(uuid.uuid4())
+        new_iri = _grant_iri(new_id)
+        old_node = pyoxigraph.NamedNode(existing.iri)
+        new_node = pyoxigraph.NamedNode(new_iri)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+
+        quads: list[pyoxigraph.Quad] = []
+
+        # 1. Close old grant without deleting triples
+        quads.append(
+            pyoxigraph.Quad(old_node, pyoxigraph.NamedNode(P_SUPERSEDED_BY), new_node, graph_node)
+        )
+        if existing.status == GrantStatus.APPROVED:
+            quads.extend(
+                [
+                    pyoxigraph.Quad(
+                        old_node,
+                        pyoxigraph.NamedNode(P_STATUS),
+                        _lit(GrantStatus.REVOKED.value),
+                        graph_node,
+                    ),
+                    pyoxigraph.Quad(
+                        old_node, pyoxigraph.NamedNode(P_REVOKED_BY), _lit(approver), graph_node
+                    ),
+                    pyoxigraph.Quad(
+                        old_node, pyoxigraph.NamedNode(P_REVOKED_AT), _dt_lit(now), graph_node
+                    ),
+                    pyoxigraph.Quad(
+                        old_node, pyoxigraph.NamedNode(P_EFFECTIVE_UNTIL), _dt_lit(now), graph_node
+                    ),
+                ]
+            )
+        else:
+            quads.extend(
+                [
+                    pyoxigraph.Quad(
+                        old_node,
+                        pyoxigraph.NamedNode(P_STATUS),
+                        _lit(GrantStatus.REJECTED.value),
+                        graph_node,
+                    ),
+                    pyoxigraph.Quad(
+                        old_node, pyoxigraph.NamedNode(P_REJECTED_BY), _lit(approver), graph_node
+                    ),
+                    pyoxigraph.Quad(
+                        old_node, pyoxigraph.NamedNode(P_REJECTED_AT), _dt_lit(now), graph_node
+                    ),
+                    pyoxigraph.Quad(
+                        old_node,
+                        pyoxigraph.NamedNode(P_REJECTION_REASON),
+                        _lit(f"Superseded by {new_id}"),
+                        graph_node,
+                    ),
+                ]
+            )
+
+        # 2. Append new approved grant node with supersedes pointer
+        quads.extend(
+            [
+                pyoxigraph.Quad(
+                    new_node,
+                    pyoxigraph.NamedNode(_RDF_TYPE),
+                    pyoxigraph.NamedNode(_GRANT_CLASS),
+                    graph_node,
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_SUBJECT), _lit(existing.subject), graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_ACTION), _lit(new_action), graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_RESOURCE), _lit(new_resource), graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node,
+                    pyoxigraph.NamedNode(P_STATUS),
+                    _lit(GrantStatus.APPROVED.value),
+                    graph_node,
+                ),
+                pyoxigraph.Quad(
+                    new_node,
+                    pyoxigraph.NamedNode(P_PROPOSED_BY),
+                    _lit(existing.proposed_by),
+                    graph_node,
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_PROPOSED_AT), _dt_lit(now), graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_APPROVED_BY), _lit(approver), graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_APPROVED_AT), _dt_lit(now), graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_EFFECTIVE_FROM), _dt_lit(eff_from), graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_SUPERSEDES), old_node, graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_RISK_LEVEL), _lit(new_risk.value), graph_node
+                ),
+            ]
+        )
+        if eff_until is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    new_node,
+                    pyoxigraph.NamedNode(P_EFFECTIVE_UNTIL),
+                    _dt_lit(eff_until),
+                    graph_node,
+                )
+            )
+        if existing.evidence:
+            quads.append(
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_EVIDENCE), _lit(existing.evidence), graph_node
+                )
+            )
+        final_reasoning = reasoning if reasoning is not None else existing.reasoning
+        if final_reasoning:
+            quads.append(
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_REASONING), _lit(final_reasoning), graph_node
+                )
+            )
+        if new_sens:
+            quads.append(
+                pyoxigraph.Quad(
+                    new_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(new_sens), graph_node
+                )
+            )
+        self._add_quads_atomic(quads, check_invariants=True)
+        created = self.get_grant(new_id)
+        assert created is not None
+        return created
+
+    # ── Read & History Queries ─────────────────────────────────────────────
+
+    def _hydrate_grants(self, grant_iris: list[str] | None = None) -> list[GrantNode]:
+        """Load GrantNodes from Oxigraph."""
+        filter_clause = ""
+        if grant_iris is not None:
+            if not grant_iris:
+                return []
+            values = " ".join(f"<{iri}>" for iri in grant_iris)
+            filter_clause = f"VALUES ?g {{ {values} }}"
+
+        q = f"""
+        SELECT ?g ?p ?o WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            {filter_clause}
+            ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
+            ?g ?p ?o .
+          }}
+        }}
+        """
+        grouped: dict[str, dict[str, list[str]]] = {}
+        for row in self._store.query(q):
+            g_iri = _term_str(row["g"])
+            p_iri = _term_str(row["p"])
+            o_val = _term_str(row["o"])
+            grouped.setdefault(g_iri, {}).setdefault(p_iri, []).append(o_val)
+
+        if not grouped:
+            return []
+
+        out: list[GrantNode] = []
+        for g_iri, props in grouped.items():
+            subject = (props.get(P_SUBJECT) or [""])[0]
+            action = (props.get(P_ACTION) or [""])[0]
+            resource = (props.get(P_RESOURCE) or [""])[0]
+            proposed_by = (props.get(P_PROPOSED_BY) or ["unknown"])[0]
+            proposed_at = _parse_dt((props.get(P_PROPOSED_AT) or [None])[0]) or _utcnow()
+
+            approved_by = (props.get(P_APPROVED_BY) or [None])[0]
+            approved_at = _parse_dt((props.get(P_APPROVED_AT) or [None])[0])
+            revoked_by = (props.get(P_REVOKED_BY) or [None])[0]
+            revoked_at = _parse_dt((props.get(P_REVOKED_AT) or [None])[0])
+            rejected_by = (props.get(P_REJECTED_BY) or [None])[0]
+            rejected_at = _parse_dt((props.get(P_REJECTED_AT) or [None])[0])
+
+            # Because triples are append-only, multiple effectiveFrom/effectiveUntil may exist:
+            # take the latest effectiveFrom and the earliest effectiveUntil (revocation closes it).
+            eff_from_dts = [d for v in props.get(P_EFFECTIVE_FROM, []) if (d := _parse_dt(v))]
+            eff_until_dts = [d for v in props.get(P_EFFECTIVE_UNTIL, []) if (d := _parse_dt(v))]
+            eff_from = max(eff_from_dts) if eff_from_dts else None
+            eff_until = min(eff_until_dts) if eff_until_dts else None
+
+            # Derive canonical current status from immutable lifecycle timestamps
+            if revoked_at is not None:
+                status = GrantStatus.REVOKED
+            elif rejected_at is not None:
+                status = GrantStatus.REJECTED
+            elif approved_at is not None:
+                status = GrantStatus.APPROVED
+            else:
+                status = GrantStatus.PROPOSED
+
+            supersedes_raw = (props.get(P_SUPERSEDES) or [None])[0]
+            superseded_by_raw = (props.get(P_SUPERSEDED_BY) or [None])[0]
+            risk_raw = (props.get(P_RISK_LEVEL) or [RiskLevel.MEDIUM.value])[0]
+
+            out.append(
+                GrantNode(
+                    grant_id=_extract_grant_id(g_iri),
+                    iri=g_iri,
+                    subject=subject,
+                    action=action,
+                    resource=resource,
+                    status=status,
+                    effective_from=eff_from,
+                    effective_until=eff_until,
+                    proposed_by=proposed_by,
+                    proposed_at=proposed_at,
+                    approved_by=approved_by,
+                    approved_at=approved_at,
+                    revoked_by=revoked_by,
+                    revoked_at=revoked_at,
+                    rejected_by=rejected_by,
+                    rejected_at=rejected_at,
+                    rejection_reason=(props.get(P_REJECTION_REASON) or [None])[0],
+                    supersedes=_extract_grant_id(supersedes_raw) if supersedes_raw else None,
+                    superseded_by=(
+                        _extract_grant_id(superseded_by_raw) if superseded_by_raw else None
+                    ),
+                    risk_level=RiskLevel(risk_raw),
+                    evidence=(props.get(P_EVIDENCE) or [None])[0],
+                    reasoning=(props.get(P_REASONING) or [None])[0],
+                    sensitivity=(props.get(P_SENSITIVITY) or [None])[0],
+                )
+            )
+        out.sort(key=lambda g: g.proposed_at, reverse=True)
+        return out
+
+    def get_grant(self, grant_id: str) -> GrantNode | None:
+        grants = self._hydrate_grants([_grant_iri(grant_id)])
+        return grants[0] if grants else None
+
+    def list_grants(
+        self,
+        *,
+        status: GrantStatus | str | None = None,
+        subject: str | None = None,
+        risk_level: RiskLevel | str | None = None,
+        as_of: datetime | None = None,
+    ) -> list[GrantNode]:
+        """List grants with optional status, subject, risk_level, and as_of filters."""
+        all_grants = self._hydrate_grants()
+        norm_subj = _normalize_subject(subject) if subject else None
+        target_status = (
+            status
+            if isinstance(status, GrantStatus)
+            else (GrantStatus(status.lower()) if status else None)
+        )
+        target_risk = (
+            risk_level
+            if isinstance(risk_level, RiskLevel)
+            else (RiskLevel(risk_level.lower()) if risk_level else None)
+        )
+        t = _ensure_utc(as_of) if as_of is not None else None
+
+        filtered: list[GrantNode] = []
+        for g in all_grants:
+            if norm_subj and g.subject != norm_subj:
+                continue
+            if target_risk and g.risk_level != target_risk:
+                continue
+            if t is not None:
+                hist_status = g.status_as_of(t)
+                if hist_status is None:
+                    continue
+                if target_status and hist_status != target_status:
+                    continue
+                filtered.append(g.model_copy(update={"status": hist_status}))
+            else:
+                if target_status and g.status != target_status:
+                    continue
+                filtered.append(g)
+        return filtered
+
+    def get_supersedes_chain(self, grant_id: str) -> list[GrantNode]:
+        """Return the ordered lineage chain (oldest -> newest) containing *grant_id*."""
+        start = self.get_grant(grant_id)
+        if start is None:
+            return []
+
+        # Walk backward via supersedes
+        back: list[GrantNode] = [start]
+        seen = {start.grant_id}
+        curr = start
+        while curr.supersedes and curr.supersedes not in seen:
+            prev = self.get_grant(curr.supersedes)
+            if prev is None:
+                break
+            back.append(prev)
+            seen.add(prev.grant_id)
+            curr = prev
+        back.reverse()
+
+        # Walk forward via superseded_by
+        curr = start
+        while curr.superseded_by and curr.superseded_by not in seen:
+            nxt = self.get_grant(curr.superseded_by)
+            if nxt is None:
+                break
+            back.append(nxt)
+            seen.add(nxt.grant_id)
+            curr = nxt
+
+        return back
+
+    # ── Runtime Evaluation ─────────────────────────────────────────────────
+
+    def _subject_has_grant_at(
+        self,
+        subject: str,
+        action: ActionTier,
+        resource: str,
+        t: datetime,
+    ) -> bool:
+        norm_subject = _normalize_subject(subject)
+        for g in self._hydrate_grants():
+            if g.subject != norm_subject:
+                continue
+            if not g.is_active_at(t):
+                continue
+            if not action_satisfies(g.action, action):
+                continue
+            if _resource_matches(g.resource, resource):
+                return True
+        return False
+
+    def can_act(
+        self,
+        agent: str,
+        action: str | ActionTier,
+        resource: str,
+        *,
+        on_behalf_of: str | None = None,
+        at: datetime | None = None,
+    ) -> bool:
+        """Evaluate whether *agent* can perform *action* on *resource* at timestamp *at*.
+
+        - Only ``approved`` grants with ``effectiveFrom <= t < effectiveUntil`` qualify.
+        - ``proposed``, ``rejected``, ``revoked``, and expired grants always return ``False``.
+        - When ``on_behalf_of`` is specified, both the agent AND the delegating user
+          must hold active access to the resource (intersection / least privilege).
+        """
+        t = _ensure_utc(at or _utcnow())
+        req_action = normalize_action(action)
+        agent_ok = self._subject_has_grant_at(agent, req_action, resource, t)
+        if not agent_ok:
+            return False
+        if on_behalf_of is None:
+            return True
+
+        user_subj = on_behalf_of if on_behalf_of.startswith("user:") else f"user:{on_behalf_of}"
+        if self._subject_has_grant_at(user_subj, req_action, resource, t):
+            return True
+        # Fall back to role/direct triples in PermissionGraph (e.g. role:superadmin)
+        return bool(self._graph.can(user_subj, req_action.value, resource))
+
+
+__all__ = [
+    "P_ACTION",
+    "P_APPROVED_AT",
+    "P_APPROVED_BY",
+    "P_EFFECTIVE_FROM",
+    "P_EFFECTIVE_UNTIL",
+    "P_EVIDENCE",
+    "P_PROPOSED_AT",
+    "P_PROPOSED_BY",
+    "P_REASONING",
+    "P_REJECTED_AT",
+    "P_REJECTED_BY",
+    "P_REJECTION_REASON",
+    "P_RESOURCE",
+    "P_REVOKED_AT",
+    "P_REVOKED_BY",
+    "P_RISK_LEVEL",
+    "P_SENSITIVITY",
+    "P_STATUS",
+    "P_SUBJECT",
+    "P_SUPERSEDED_BY",
+    "P_SUPERSEDES",
+    "GrantNode",
+    "GrantStatus",
+    "GrantStore",
+    "RiskLevel",
+]

@@ -1,0 +1,51 @@
+"""First-party Agent RAC integrations (agent frameworks and local JSONL telemetry)."""
+
+from .frameworks import (
+    GuardedCrewAITool,
+    GuardedLangChainTool,
+    GuardedOpenAITool,
+    GuardrailDecision,
+    LangGraphToolGuard,
+    guard_crewai_tool,
+    guard_langchain_tool,
+    guard_langchain_tools,
+    guard_openai_tool,
+    guard_pydantic_ai_tool,
+    guard_tools,
+    make_adk_before_tool_callback,
+    make_openai_tool_guardrail,
+)
+from .telemetry import (
+    AuditSink,
+    JsonlAuditSink,
+    MultiAuditSink,
+    TelemetryEvent,
+    build_audit_sink_from_env,
+    emit_grant_event,
+    make_guard_audit_hook,
+    make_mcp_proxy_audit_hook,
+)
+
+__all__ = [
+    "AuditSink",
+    "GuardedCrewAITool",
+    "GuardedLangChainTool",
+    "GuardedOpenAITool",
+    "GuardrailDecision",
+    "JsonlAuditSink",
+    "LangGraphToolGuard",
+    "MultiAuditSink",
+    "TelemetryEvent",
+    "build_audit_sink_from_env",
+    "emit_grant_event",
+    "guard_crewai_tool",
+    "guard_langchain_tool",
+    "guard_langchain_tools",
+    "guard_openai_tool",
+    "guard_pydantic_ai_tool",
+    "guard_tools",
+    "make_adk_before_tool_callback",
+    "make_guard_audit_hook",
+    "make_mcp_proxy_audit_hook",
+    "make_openai_tool_guardrail",
+]

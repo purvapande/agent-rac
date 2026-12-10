@@ -1,0 +1,1127 @@
+"""Zero-dependency agent framework tool adapters for ``RacGuard``.
+
+Provides duck-typed / protocol-based runtime authorization wrappers and
+middleware for popular Python agent frameworks without requiring any
+third-party framework package to be installed:
+
+- **LangChain / LangGraph**: :func:`guard_langchain_tool`,
+  :func:`guard_langchain_tools`, and :class:`LangGraphToolGuard`.
+- **Google ADK**: :func:`make_adk_before_tool_callback`.
+- **OpenAI Agents SDK**: :func:`guard_openai_tool` and
+  :func:`make_openai_tool_guardrail`.
+- **CrewAI**: :func:`guard_crewai_tool`.
+- **PydanticAI**: :func:`guard_pydantic_ai_tool`.
+- **Universal**: :func:`guard_tools` with ``framework="auto"`` detection.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import json
+import logging
+import os
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
+
+from pydantic import BaseModel
+
+from ..guard import (
+    AccessDeniedError,
+    GuardEvent,
+    GuardMode,
+    OnBehalfOfResolver,
+    RacGuard,
+    ResourceExtractor,
+    _build_extractor_kwargs,
+    _norm_action,
+    _resolve_on_behalf_of,
+    extract_file_resource,
+    extract_http_resource,
+    extract_sql_resource,
+)
+
+logger = logging.getLogger(__name__)
+
+ResourceMapping = Mapping[str, str | tuple[str, str]]
+
+_FILE_WRITE_HINTS = ("write", "edit", "save", "create", "update", "append", "patch")
+_FILE_DELETE_HINTS = ("delete", "remove", "unlink", "rm", "purge")
+
+
+class GuardrailDecision(BaseModel):
+    """Structured authorization decision returned by OpenAI tool guardrails."""
+
+    allowed: bool
+    tripwire_triggered: bool
+    reason: str = ""
+    action: str
+    resource: str
+
+
+# ── Resource derivation & authorization helpers ────────────────────────────
+
+
+def _merge_call_kwargs(
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Flatten a single dict/mapping positional input with explicit kwargs."""
+    merged: dict[str, Any] = {}
+    if len(args) == 1 and isinstance(args[0], Mapping):
+        merged.update(args[0])
+    if kwargs:
+        merged.update(kwargs)
+    return merged
+
+
+def _infer_file_action(tool_name: str, default_action: str) -> str:
+    norm_default = _norm_action(default_action)
+    if norm_default != "execute":
+        return norm_default
+    lower = tool_name.lower()
+    if any(hint in lower for hint in _FILE_DELETE_HINTS):
+        return "delete"
+    if any(hint in lower for hint in _FILE_WRITE_HINTS):
+        return "write"
+    return "read"
+
+
+def _derive_tool_action_resource(
+    tool_name: str,
+    args: tuple[Any, ...] = (),
+    kwargs: Mapping[str, Any] | None = None,
+    *,
+    server_name: str = "tools",
+    default_action: str = "execute",
+    resource_map: ResourceMapping | None = None,
+    extractor: ResourceExtractor | None = None,
+) -> tuple[str, str]:
+    """Deterministically derive ``(action, resource)`` for a framework tool call.
+
+    Resolution order:
+    1. Explicit ``extractor(args, merged_kwargs)`` if provided.
+    2. Explicit ``resource_map[tool_name]`` entry (``resource`` or ``(action, resource)``).
+    3. Argument inspection for ``sql``/``query`` (SQL), ``url``/``endpoint`` (HTTP),
+       and ``path``/``file_path``/``filepath`` (filesystem).
+    4. Fallback to ``mcp/{server_name}/{tool_name}`` (or ``mcp/{tool_name}`` when
+       ``server_name`` is empty).
+    """
+    kw = _merge_call_kwargs(args, kwargs)
+    norm_default = _norm_action(default_action)
+
+    if extractor is not None:
+        raw_action, raw_resource = extractor(args, kw)
+        return _norm_action(raw_action), raw_resource.strip()
+
+    if resource_map and tool_name in resource_map:
+        mapped = resource_map[tool_name]
+        if isinstance(mapped, tuple):
+            return _norm_action(mapped[0]), mapped[1].strip()
+        return norm_default, mapped.strip()
+
+    for sql_key in ("sql", "query"):
+        val = kw.get(sql_key)
+        if isinstance(val, str) and val.strip():
+            try:
+                raw_action, raw_resource = extract_sql_resource(sql_key)((), kw)
+                return _norm_action(raw_action), raw_resource
+            except (ValueError, TypeError):
+                pass
+
+    for url_key in ("url", "endpoint"):
+        val = kw.get(url_key)
+        if isinstance(val, str) and val.strip():
+            try:
+                raw_action, raw_resource = extract_http_resource(
+                    url_key,
+                    action=norm_default,
+                )((), kw)
+                return _norm_action(raw_action), raw_resource
+            except (ValueError, TypeError):
+                pass
+
+    for path_key in ("path", "file_path", "filepath"):
+        val = kw.get(path_key)
+        if isinstance(val, (str, os.PathLike)) and os.fspath(val).strip():
+            try:
+                file_action = _infer_file_action(tool_name, norm_default)
+                raw_action, raw_resource = extract_file_resource(
+                    path_key,
+                    action=file_action,
+                )((), kw)
+                return _norm_action(raw_action), raw_resource
+            except (ValueError, TypeError):
+                pass
+
+    clean_name = tool_name.strip() or "unknown_tool"
+    clean_server = (server_name or "").strip()
+    fallback_resource = f"mcp/{clean_server}/{clean_name}" if clean_server else f"mcp/{clean_name}"
+    return norm_default, fallback_resource
+
+
+def _get_tool_name(tool: Any) -> str:
+    if isinstance(tool, str):
+        return tool
+    for attr in ("name", "__name__"):
+        val = getattr(tool, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return type(tool).__name__
+
+
+def _extract_user_id_from_context(ctx: Any) -> str | None:
+    """Best-effort extraction of ``user_id`` from framework context objects."""
+    if ctx is None:
+        return None
+    if isinstance(ctx, Mapping):
+        uid = ctx.get("user_id")
+        return str(uid) if isinstance(uid, str) and uid.strip() else None
+
+    uid = getattr(ctx, "user_id", None)
+    if isinstance(uid, str) and uid.strip():
+        return uid.strip()
+
+    state = getattr(ctx, "state", None)
+    if isinstance(state, Mapping):
+        state_uid = state.get("user_id")
+        if isinstance(state_uid, str) and state_uid.strip():
+            return state_uid.strip()
+
+    for nested_attr in ("deps", "context"):
+        nested = getattr(ctx, nested_attr, None)
+        if nested is not None and nested is not ctx:
+            nested_uid = _extract_user_id_from_context(nested)
+            if nested_uid:
+                return nested_uid
+    return None
+
+
+def _parse_json_or_mapping(raw: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    if raw is None:
+        return (), {}
+    if isinstance(raw, Mapping):
+        return (), dict(raw)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return (), parsed
+            except json.JSONDecodeError:
+                pass
+        return (raw,), {}
+    return (raw,), {}
+
+
+def _evaluate_tool_call(
+    guard: RacGuard,
+    tool_name: str,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any] | None,
+    *,
+    action: str = "execute",
+    resource: str | None = None,
+    extractor: ResourceExtractor | None = None,
+    resource_map: ResourceMapping | None = None,
+    server_name: str = "tools",
+    on_behalf_of: OnBehalfOfResolver = None,
+    context_user_id: str | None = None,
+) -> tuple[bool, bool, str, str, str | None, str | None]:
+    """Evaluate a tool call against ``guard`` and emit a ``GuardEvent``.
+
+    Returns ``(allowed, should_block, derived_action, derived_resource, resolved_obo, reason)``.
+    """
+    merged_kwargs = _merge_call_kwargs(args, kwargs)
+    if resource is not None and extractor is None:
+        derived_action = _norm_action(action)
+        derived_resource = resource.strip()
+    else:
+        derived_action, derived_resource = _derive_tool_action_resource(
+            tool_name,
+            args,
+            merged_kwargs,
+            server_name=server_name,
+            default_action=action,
+            resource_map=resource_map,
+            extractor=extractor,
+        )
+
+    if on_behalf_of is not None:
+        resolved_obo = _resolve_on_behalf_of(on_behalf_of, args, merged_kwargs)
+    elif context_user_id is not None:
+        resolved_obo = context_user_id
+    else:
+        resolved_obo = _resolve_on_behalf_of(guard._default_on_behalf_of, args, merged_kwargs)
+
+    allowed = guard._check_graph(
+        derived_action,
+        derived_resource,
+        on_behalf_of=resolved_obo,
+    )
+
+    if allowed:
+        event = GuardEvent(
+            agent_id=guard.agent_id,
+            action=derived_action,
+            resource=derived_resource,
+            on_behalf_of=resolved_obo,
+            mode=guard.mode,
+            outcome="allow",
+            allowed=True,
+            function_name=tool_name,
+        )
+        guard._emit_event(event)
+        return True, False, derived_action, derived_resource, resolved_obo, None
+
+    reason = (
+        f"Agent {guard.agent_id!r} denied {derived_action!r} on {derived_resource!r}"
+        + (f" (on_behalf_of={resolved_obo!r})" if resolved_obo else "")
+    )
+    if guard.mode == "shadow":
+        event = GuardEvent(
+            agent_id=guard.agent_id,
+            action=derived_action,
+            resource=derived_resource,
+            on_behalf_of=resolved_obo,
+            mode="shadow",
+            outcome="shadow_deny",
+            allowed=False,
+            function_name=tool_name,
+            reason=reason,
+        )
+        guard._emit_event(event)
+        logger.warning("RAC shadow denial: %s", reason)
+        return False, False, derived_action, derived_resource, resolved_obo, reason
+
+    event = GuardEvent(
+        agent_id=guard.agent_id,
+        action=derived_action,
+        resource=derived_resource,
+        on_behalf_of=resolved_obo,
+        mode="enforce",
+        outcome="deny",
+        allowed=False,
+        function_name=tool_name,
+        reason=reason,
+    )
+    guard._emit_event(event)
+    logger.warning("RAC access denied: %s", reason)
+    return False, True, derived_action, derived_resource, resolved_obo, reason
+
+
+def _enforce_or_raise(
+    guard: RacGuard,
+    tool_name: str,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any] | None,
+    *,
+    action: str = "execute",
+    resource: str | None = None,
+    extractor: ResourceExtractor | None = None,
+    resource_map: ResourceMapping | None = None,
+    server_name: str = "tools",
+    on_behalf_of: OnBehalfOfResolver = None,
+    context_user_id: str | None = None,
+) -> None:
+    _, should_block, derived_action, derived_resource, resolved_obo, reason = _evaluate_tool_call(
+        guard,
+        tool_name,
+        args,
+        kwargs,
+        action=action,
+        resource=resource,
+        extractor=extractor,
+        resource_map=resource_map,
+        server_name=server_name,
+        on_behalf_of=on_behalf_of,
+        context_user_id=context_user_id,
+    )
+    if should_block:
+        raise AccessDeniedError(
+            reason or f"Access denied for {guard.agent_id!r}",
+            agent_id=guard.agent_id,
+            action=derived_action,
+            resource=derived_resource,
+            on_behalf_of=resolved_obo,
+        )
+
+
+# ── LangChain / LangGraph ──────────────────────────────────────────────────
+
+
+class GuardedLangChainTool:
+    """Proxy wrapping a LangChain ``BaseTool``-like object with ``RacGuard``."""
+
+    def __init__(
+        self,
+        tool: Any,
+        guard: RacGuard,
+        *,
+        action: str = "execute",
+        resource: str | None = None,
+        extractor: ResourceExtractor | None = None,
+        on_behalf_of: OnBehalfOfResolver = None,
+        server_name: str = "langchain",
+        resource_map: ResourceMapping | None = None,
+    ) -> None:
+        self._tool = tool
+        self._rac_guard = guard
+        self._action = action
+        self._resource = resource
+        self._extractor = extractor
+        self._on_behalf_of = on_behalf_of
+        self._server_name = server_name
+        self._resource_map = resource_map
+
+        self.name: str = _get_tool_name(tool)
+        self.description: str = getattr(tool, "description", "") or ""
+        self.args_schema: Any = getattr(tool, "args_schema", None)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._tool, attr)
+
+    def _authorize(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> None:
+        _enforce_or_raise(
+            self._rac_guard,
+            self.name,
+            args,
+            kwargs,
+            action=self._action,
+            resource=self._resource,
+            extractor=self._extractor,
+            resource_map=self._resource_map,
+            server_name=self._server_name,
+            on_behalf_of=self._on_behalf_of,
+        )
+
+    def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        auth_args, auth_kwargs = _parse_json_or_mapping(input)
+        auth_kwargs.update(kwargs)
+        self._authorize(auth_args, auth_kwargs)
+        if hasattr(self._tool, "invoke"):
+            if config is not None:
+                return self._tool.invoke(input, config, **kwargs)
+            return self._tool.invoke(input, **kwargs)
+        if hasattr(self._tool, "run"):
+            return self._tool.run(input, **kwargs)
+        if isinstance(input, Mapping):
+            return self._tool._run(**input, **kwargs)
+        return self._tool._run(input, **kwargs)
+
+    async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        auth_args, auth_kwargs = _parse_json_or_mapping(input)
+        auth_kwargs.update(kwargs)
+        self._authorize(auth_args, auth_kwargs)
+        if hasattr(self._tool, "ainvoke"):
+            if config is not None:
+                return await self._tool.ainvoke(input, config, **kwargs)
+            return await self._tool.ainvoke(input, **kwargs)
+        if hasattr(self._tool, "_arun"):
+            if isinstance(input, Mapping):
+                return await self._tool._arun(**input, **kwargs)
+            return await self._tool._arun(input, **kwargs)
+        return self.invoke(input, config, **kwargs)
+
+    def _run(self, *args: Any, **kwargs: Any) -> Any:
+        self._authorize(args, kwargs)
+        return self._tool._run(*args, **kwargs)
+
+    async def _arun(self, *args: Any, **kwargs: Any) -> Any:
+        self._authorize(args, kwargs)
+        if hasattr(self._tool, "_arun"):
+            return await self._tool._arun(*args, **kwargs)
+        return self._tool._run(*args, **kwargs)
+
+    def run(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        auth_args, auth_kwargs = _parse_json_or_mapping(tool_input)
+        auth_args = auth_args + args
+        auth_kwargs.update(kwargs)
+        self._authorize(auth_args, auth_kwargs)
+        if hasattr(self._tool, "run"):
+            return self._tool.run(tool_input, *args, **kwargs)
+        if isinstance(tool_input, Mapping):
+            return self._tool._run(*args, **tool_input, **kwargs)
+        return self._tool._run(tool_input, *args, **kwargs)
+
+    async def arun(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        auth_args, auth_kwargs = _parse_json_or_mapping(tool_input)
+        auth_args = auth_args + args
+        auth_kwargs.update(kwargs)
+        self._authorize(auth_args, auth_kwargs)
+        if hasattr(self._tool, "arun"):
+            return await self._tool.arun(tool_input, *args, **kwargs)
+        if hasattr(self._tool, "_arun"):
+            if isinstance(tool_input, Mapping):
+                return await self._tool._arun(*args, **tool_input, **kwargs)
+            return await self._tool._arun(tool_input, *args, **kwargs)
+        return self.run(tool_input, *args, **kwargs)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._authorize(args, kwargs)
+        if callable(self._tool):
+            return self._tool(*args, **kwargs)
+        if hasattr(self._tool, "invoke") and len(args) == 1 and not kwargs:
+            return self._tool.invoke(args[0])
+        return self._tool._run(*args, **kwargs)
+
+
+def guard_langchain_tool(
+    tool: Any,
+    guard: RacGuard,
+    *,
+    action: str = "execute",
+    resource: str | None = None,
+    extractor: ResourceExtractor | None = None,
+    on_behalf_of: OnBehalfOfResolver = None,
+    server_name: str = "langchain",
+    resource_map: ResourceMapping | None = None,
+) -> GuardedLangChainTool:
+    """Wrap a LangChain ``BaseTool``-like object with ``RacGuard`` enforcement."""
+    return GuardedLangChainTool(
+        tool,
+        guard,
+        action=action,
+        resource=resource,
+        extractor=extractor,
+        on_behalf_of=on_behalf_of,
+        server_name=server_name,
+        resource_map=resource_map,
+    )
+
+
+def guard_langchain_tools(
+    tools: Iterable[Any],
+    guard: RacGuard,
+    *,
+    action: str = "execute",
+    resource_map: ResourceMapping | None = None,
+    extractor: ResourceExtractor | None = None,
+    on_behalf_of: OnBehalfOfResolver = None,
+    server_name: str = "langchain",
+) -> list[GuardedLangChainTool]:
+    """Wrap an iterable of LangChain ``BaseTool``-like objects with ``RacGuard``."""
+    return [
+        guard_langchain_tool(
+            t,
+            guard,
+            action=action,
+            extractor=extractor,
+            on_behalf_of=on_behalf_of,
+            server_name=server_name,
+            resource_map=resource_map,
+        )
+        for t in tools
+    ]
+
+
+def _parse_langgraph_request(request: Any) -> tuple[str, tuple[Any, ...], dict[str, Any], str | None]:
+    """Extract ``(tool_name, args, kwargs, context_user_id)`` from a LangGraph request."""
+    context_user_id = _extract_user_id_from_context(request)
+
+    tool_call = getattr(request, "tool_call", None)
+    if isinstance(tool_call, Mapping):
+        tool_name = str(tool_call.get("name") or _get_tool_name(getattr(request, "tool", "tool")))
+        raw_args = tool_call.get("args")
+        if raw_args is None:
+            raw_args = tool_call.get("arguments")
+        args, kwargs = _parse_json_or_mapping(raw_args)
+        return tool_name, args, kwargs, context_user_id
+
+    if isinstance(request, Mapping):
+        if "tool_call" in request and isinstance(request["tool_call"], Mapping):
+            tc = request["tool_call"]
+            tool_name = str(tc.get("name", "unknown_tool"))
+            raw_args = tc.get("args", tc.get("arguments"))
+            args, kwargs = _parse_json_or_mapping(raw_args)
+            return tool_name, args, kwargs, context_user_id
+        tool_name = str(request.get("name", "unknown_tool"))
+        raw_args = request.get("args", request.get("arguments"))
+        args, kwargs = _parse_json_or_mapping(raw_args)
+        return tool_name, args, kwargs, context_user_id
+
+    tool_name = _get_tool_name(request)
+    raw_args = getattr(request, "args", getattr(request, "arguments", None))
+    args, kwargs = _parse_json_or_mapping(raw_args)
+    return tool_name, args, kwargs, context_user_id
+
+
+class LangGraphToolGuard:
+    """Middleware callable for LangGraph ``ToolNode`` / tool-call execution hooks."""
+
+    def __init__(
+        self,
+        guard: RacGuard,
+        *,
+        action: str = "execute",
+        resource_map: ResourceMapping | None = None,
+        extractor: ResourceExtractor | None = None,
+        on_behalf_of: OnBehalfOfResolver = None,
+        server_name: str = "langgraph",
+    ) -> None:
+        self._rac_guard = guard
+        self._action = action
+        self._resource_map = resource_map
+        self._extractor = extractor
+        self._on_behalf_of = on_behalf_of
+        self._server_name = server_name
+
+    def _authorize_request(self, tool_call_request: Any) -> None:
+        tool_name, args, kwargs, ctx_uid = _parse_langgraph_request(tool_call_request)
+        _enforce_or_raise(
+            self._rac_guard,
+            tool_name,
+            args,
+            kwargs,
+            action=self._action,
+            extractor=self._extractor,
+            resource_map=self._resource_map,
+            server_name=self._server_name,
+            on_behalf_of=self._on_behalf_of,
+            context_user_id=ctx_uid,
+        )
+
+    def wrap_tool_call(
+        self,
+        tool_call_request: Any,
+        execute_next: Callable[[Any], Any],
+    ) -> Any:
+        """Authorize a LangGraph tool call before invoking ``execute_next``.
+
+        Supports both synchronous and asynchronous ``execute_next`` callables:
+        when ``execute_next`` is async, returns the awaitable from ``execute_next``
+        after authorization succeeds.
+        """
+        self._authorize_request(tool_call_request)
+        return execute_next(tool_call_request)
+
+    async def awrap_tool_call(
+        self,
+        tool_call_request: Any,
+        execute_next: Callable[[Any], Any],
+    ) -> Any:
+        """Async variant of :meth:`wrap_tool_call`."""
+        self._authorize_request(tool_call_request)
+        result = execute_next(tool_call_request)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    def __call__(
+        self,
+        tool_call_request: Any,
+        execute_next: Callable[[Any], Any],
+    ) -> Any:
+        return self.wrap_tool_call(tool_call_request, execute_next)
+
+
+# ── Google ADK ─────────────────────────────────────────────────────────────
+
+
+def make_adk_before_tool_callback(
+    guard: RacGuard,
+    *,
+    resource_map: ResourceMapping | None = None,
+    extractor: ResourceExtractor | None = None,
+    server_name: str = "adk",
+    default_action: str = "execute",
+    on_behalf_of: OnBehalfOfResolver = None,
+) -> Callable[[Any, dict[str, Any] | None, Any], dict[str, Any] | None]:
+    """Return a Google ADK ``before_tool_callback`` enforcing ``guard``.
+
+    Follows the Google ADK callback contract:
+    - Returns ``None`` when the tool call is permitted (or in ``shadow`` mode).
+    - Returns a structured error dict when denied in ``enforce`` mode so ADK
+      short-circuits tool execution cleanly.
+    - Extracts ``on_behalf_of`` from ``tool_context.user_id`` or
+      ``tool_context.state.get("user_id")`` when present.
+    """
+
+    def before_tool_callback(
+        tool: Any,
+        args: dict[str, Any] | None,
+        tool_context: Any = None,
+    ) -> dict[str, Any] | None:
+        tool_name = _get_tool_name(tool)
+        call_args, call_kwargs = _parse_json_or_mapping(args)
+        ctx_uid = _extract_user_id_from_context(tool_context)
+
+        _, should_block, derived_action, derived_resource, _, reason = _evaluate_tool_call(
+            guard,
+            tool_name,
+            call_args,
+            call_kwargs,
+            action=default_action,
+            extractor=extractor,
+            resource_map=resource_map,
+            server_name=server_name,
+            on_behalf_of=on_behalf_of,
+            context_user_id=ctx_uid,
+        )
+        if not should_block:
+            return None
+        return {
+            "error": "access_denied",
+            "message": reason or f"Access denied for {guard.agent_id!r}",
+            "agent": guard.agent_id,
+            "action": derived_action,
+            "resource": derived_resource,
+        }
+
+    return before_tool_callback
+
+
+# ── OpenAI Agents SDK ──────────────────────────────────────────────────────
+
+
+class GuardedOpenAITool:
+    """Proxy wrapping an OpenAI Agents SDK ``FunctionTool``-like object."""
+
+    def __init__(
+        self,
+        tool: Any,
+        guard: RacGuard,
+        *,
+        action: str = "execute",
+        resource: str | None = None,
+        extractor: ResourceExtractor | None = None,
+        on_behalf_of: OnBehalfOfResolver = None,
+        server_name: str = "openai",
+        resource_map: ResourceMapping | None = None,
+    ) -> None:
+        self._tool = tool
+        self._rac_guard = guard
+        self._action = action
+        self._resource = resource
+        self._extractor = extractor
+        self._on_behalf_of = on_behalf_of
+        self._server_name = server_name
+        self._resource_map = resource_map
+
+        self.name: str = _get_tool_name(tool)
+        self.description: str = getattr(tool, "description", "") or ""
+        self.params_json_schema: Any = getattr(tool, "params_json_schema", None)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._tool, attr)
+
+    def on_invoke_tool(self, ctx: Any, args_input: Any, *extra: Any, **extra_kwargs: Any) -> Any:
+        auth_args, auth_kwargs = _parse_json_or_mapping(args_input)
+        auth_kwargs.update(extra_kwargs)
+        ctx_uid = _extract_user_id_from_context(ctx)
+        _enforce_or_raise(
+            self._rac_guard,
+            self.name,
+            auth_args,
+            auth_kwargs,
+            action=self._action,
+            resource=self._resource,
+            extractor=self._extractor,
+            resource_map=self._resource_map,
+            server_name=self._server_name,
+            on_behalf_of=self._on_behalf_of,
+            context_user_id=ctx_uid,
+        )
+        return self._tool.on_invoke_tool(ctx, args_input, *extra, **extra_kwargs)
+
+
+def _wrap_callable_tool(
+    fn: Callable[..., Any],
+    guard: RacGuard,
+    *,
+    action: str = "execute",
+    resource: str | None = None,
+    extractor: ResourceExtractor | None = None,
+    on_behalf_of: OnBehalfOfResolver = None,
+    server_name: str = "tools",
+    resource_map: ResourceMapping | None = None,
+    extract_run_context: bool = False,
+) -> Callable[..., Any]:
+    sig = inspect.signature(fn)
+    tool_name = _get_tool_name(fn)
+
+    def _authorize(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        merged_kwargs = _build_extractor_kwargs(sig, args, kwargs)
+        ctx_uid: str | None = None
+        if extract_run_context:
+            if args and hasattr(args[0], "deps"):
+                ctx_uid = _extract_user_id_from_context(args[0])
+            elif "ctx" in kwargs and hasattr(kwargs["ctx"], "deps"):
+                ctx_uid = _extract_user_id_from_context(kwargs["ctx"])
+            elif "context" in kwargs and hasattr(kwargs["context"], "deps"):
+                ctx_uid = _extract_user_id_from_context(kwargs["context"])
+        _enforce_or_raise(
+            guard,
+            tool_name,
+            args,
+            merged_kwargs,
+            action=action,
+            resource=resource,
+            extractor=extractor,
+            resource_map=resource_map,
+            server_name=server_name,
+            on_behalf_of=on_behalf_of,
+            context_user_id=ctx_uid,
+        )
+
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _authorize(args, kwargs)
+            return await fn(*args, **kwargs)
+
+        async_wrapper._rac_guard = guard  # type: ignore[attr-defined]
+        return async_wrapper
+
+    @functools.wraps(fn)
+    def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+        _authorize(args, kwargs)
+        return fn(*args, **kwargs)
+
+    sync_wrapper._rac_guard = guard  # type: ignore[attr-defined]
+    return sync_wrapper
+
+
+def guard_openai_tool(
+    func_or_tool: Any,
+    guard: RacGuard,
+    *,
+    action: str = "execute",
+    resource: str | None = None,
+    extractor: ResourceExtractor | None = None,
+    on_behalf_of: OnBehalfOfResolver = None,
+    server_name: str = "openai",
+    resource_map: ResourceMapping | None = None,
+) -> Any:
+    """Wrap an OpenAI Agents SDK ``@function_tool`` object or plain sync/async callable."""
+    if hasattr(func_or_tool, "on_invoke_tool"):
+        return GuardedOpenAITool(
+            func_or_tool,
+            guard,
+            action=action,
+            resource=resource,
+            extractor=extractor,
+            on_behalf_of=on_behalf_of,
+            server_name=server_name,
+            resource_map=resource_map,
+        )
+    if callable(func_or_tool):
+        return _wrap_callable_tool(
+            func_or_tool,
+            guard,
+            action=action,
+            resource=resource,
+            extractor=extractor,
+            on_behalf_of=on_behalf_of,
+            server_name=server_name,
+            resource_map=resource_map,
+        )
+    msg = f"Expected an OpenAI FunctionTool-like object or callable, got {type(func_or_tool).__name__}"
+    raise TypeError(msg)
+
+
+def make_openai_tool_guardrail(
+    guard: RacGuard,
+    *,
+    resource_map: ResourceMapping | None = None,
+    extractor: ResourceExtractor | None = None,
+    server_name: str = "openai",
+    default_action: str = "execute",
+    on_behalf_of: OnBehalfOfResolver = None,
+) -> Callable[[Any, str, Any], GuardrailDecision]:
+    """Return an OpenAI Agents SDK tool guardrail ``(ctx, tool_name, tool_args) -> GuardrailDecision``."""
+
+    def guardrail(ctx: Any, tool_name: str, tool_args: Any) -> GuardrailDecision:
+        call_args, call_kwargs = _parse_json_or_mapping(tool_args)
+        ctx_uid = _extract_user_id_from_context(ctx)
+
+        allowed, should_block, derived_action, derived_resource, _, reason = _evaluate_tool_call(
+            guard,
+            tool_name,
+            call_args,
+            call_kwargs,
+            action=default_action,
+            extractor=extractor,
+            resource_map=resource_map,
+            server_name=server_name,
+            on_behalf_of=on_behalf_of,
+            context_user_id=ctx_uid,
+        )
+        return GuardrailDecision(
+            allowed=allowed,
+            tripwire_triggered=should_block,
+            reason=reason or "",
+            action=derived_action,
+            resource=derived_resource,
+        )
+
+    return guardrail
+
+
+# ── CrewAI & PydanticAI ────────────────────────────────────────────────────
+
+
+class GuardedCrewAITool:
+    """Proxy wrapping a CrewAI ``BaseTool``-like object with ``RacGuard``."""
+
+    def __init__(
+        self,
+        tool: Any,
+        guard: RacGuard,
+        *,
+        action: str = "execute",
+        resource: str | None = None,
+        extractor: ResourceExtractor | None = None,
+        on_behalf_of: OnBehalfOfResolver = None,
+        server_name: str = "crewai",
+        resource_map: ResourceMapping | None = None,
+    ) -> None:
+        self._tool = tool
+        self._rac_guard = guard
+        self._action = action
+        self._resource = resource
+        self._extractor = extractor
+        self._on_behalf_of = on_behalf_of
+        self._server_name = server_name
+        self._resource_map = resource_map
+
+        self.name: str = _get_tool_name(tool)
+        self.description: str = getattr(tool, "description", "") or ""
+        self.args_schema: Any = getattr(tool, "args_schema", None)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._tool, attr)
+
+    def _authorize(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> None:
+        _enforce_or_raise(
+            self._rac_guard,
+            self.name,
+            args,
+            kwargs,
+            action=self._action,
+            resource=self._resource,
+            extractor=self._extractor,
+            resource_map=self._resource_map,
+            server_name=self._server_name,
+            on_behalf_of=self._on_behalf_of,
+        )
+
+    def _run(self, *args: Any, **kwargs: Any) -> Any:
+        self._authorize(args, kwargs)
+        return self._tool._run(*args, **kwargs)
+
+    async def _arun(self, *args: Any, **kwargs: Any) -> Any:
+        self._authorize(args, kwargs)
+        if hasattr(self._tool, "_arun"):
+            return await self._tool._arun(*args, **kwargs)
+        return self._tool._run(*args, **kwargs)
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        self._authorize(args, kwargs)
+        if hasattr(self._tool, "run"):
+            return self._tool.run(*args, **kwargs)
+        return self._tool._run(*args, **kwargs)
+
+    async def arun(self, *args: Any, **kwargs: Any) -> Any:
+        self._authorize(args, kwargs)
+        if hasattr(self._tool, "arun"):
+            return await self._tool.arun(*args, **kwargs)
+        if hasattr(self._tool, "_arun"):
+            return await self._tool._arun(*args, **kwargs)
+        return self.run(*args, **kwargs)
+
+
+def guard_crewai_tool(
+    tool: Any,
+    guard: RacGuard,
+    *,
+    action: str = "execute",
+    resource: str | None = None,
+    extractor: ResourceExtractor | None = None,
+    on_behalf_of: OnBehalfOfResolver = None,
+    server_name: str = "crewai",
+    resource_map: ResourceMapping | None = None,
+) -> GuardedCrewAITool:
+    """Wrap a CrewAI ``BaseTool``-like object (``_run`` / ``run``) with ``RacGuard``."""
+    return GuardedCrewAITool(
+        tool,
+        guard,
+        action=action,
+        resource=resource,
+        extractor=extractor,
+        on_behalf_of=on_behalf_of,
+        server_name=server_name,
+        resource_map=resource_map,
+    )
+
+
+def guard_pydantic_ai_tool(
+    fn: Callable[..., Any],
+    guard: RacGuard,
+    *,
+    action: str = "execute",
+    resource: str | None = None,
+    extractor: ResourceExtractor | None = None,
+    on_behalf_of: OnBehalfOfResolver = None,
+    server_name: str = "pydantic_ai",
+    resource_map: ResourceMapping | None = None,
+) -> Callable[..., Any]:
+    """Wrap a PydanticAI tool function (sync or async) with ``RacGuard``.
+
+    Automatically extracts ``on_behalf_of`` from a ``RunContext``-like first
+    argument (``ctx.deps.user_id``) when present.
+    """
+    if not callable(fn):
+        msg = f"Expected a callable PydanticAI tool function, got {type(fn).__name__}"
+        raise TypeError(msg)
+    return _wrap_callable_tool(
+        fn,
+        guard,
+        action=action,
+        resource=resource,
+        extractor=extractor,
+        on_behalf_of=on_behalf_of,
+        server_name=server_name,
+        resource_map=resource_map,
+        extract_run_context=True,
+    )
+
+
+# ── Universal convenience helper ───────────────────────────────────────────
+
+
+def _looks_like_pydantic_ai_fn(fn: Callable[..., Any]) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if not params:
+        return False
+    first = params[0]
+    if first.name in ("ctx", "context"):
+        return True
+    ann = first.annotation
+    return ann is not inspect.Parameter.empty and "RunContext" in str(ann)
+
+
+def _detect_framework(tool: Any) -> str:
+    if hasattr(tool, "on_invoke_tool"):
+        return "openai"
+    if hasattr(tool, "invoke") or hasattr(tool, "ainvoke"):
+        return "langchain"
+    if hasattr(tool, "_run") or (hasattr(tool, "run") and hasattr(tool, "name")):
+        return "crewai"
+    if callable(tool):
+        return "pydantic_ai" if _looks_like_pydantic_ai_fn(tool) else "openai"
+    msg = f"Could not auto-detect framework for tool of type {type(tool).__name__}"
+    raise TypeError(msg)
+
+
+def guard_tools(
+    tools: Iterable[Any],
+    graph: Any,
+    *,
+    agent_id: str,
+    mode: GuardMode = "enforce",
+    framework: str = "auto",
+    action: str = "execute",
+    resource_map: ResourceMapping | None = None,
+    extractor: ResourceExtractor | None = None,
+    on_behalf_of: OnBehalfOfResolver = None,
+    audit_hook: Callable[[GuardEvent], Any] | None = None,
+    server_name: str | None = None,
+) -> list[Any]:
+    """Auto-detect and wrap a collection of framework tools with ``RacGuard``."""
+    rac_guard = (
+        graph
+        if isinstance(graph, RacGuard)
+        else RacGuard(
+            graph,
+            agent_id=agent_id,
+            mode=mode,
+            on_behalf_of=on_behalf_of,
+            audit_hook=audit_hook,
+        )
+    )
+
+    norm_fw = framework.strip().lower().replace("-", "_")
+    valid_frameworks = {"auto", "langchain", "langgraph", "openai", "crewai", "pydantic_ai", "pydanticai"}
+    if norm_fw not in valid_frameworks:
+        msg = f"Unsupported framework: {framework!r}"
+        raise ValueError(msg)
+    if norm_fw == "pydanticai":
+        norm_fw = "pydantic_ai"
+
+    wrapped: list[Any] = []
+    for tool in tools:
+        target_fw = _detect_framework(tool) if norm_fw == "auto" else norm_fw
+        if target_fw in ("langchain", "langgraph"):
+            wrapped.append(
+                guard_langchain_tool(
+                    tool,
+                    rac_guard,
+                    action=action,
+                    extractor=extractor,
+                    on_behalf_of=on_behalf_of,
+                    server_name=server_name if server_name is not None else "langchain",
+                    resource_map=resource_map,
+                )
+            )
+        elif target_fw == "openai":
+            wrapped.append(
+                guard_openai_tool(
+                    tool,
+                    rac_guard,
+                    action=action,
+                    extractor=extractor,
+                    on_behalf_of=on_behalf_of,
+                    server_name=server_name if server_name is not None else "openai",
+                    resource_map=resource_map,
+                )
+            )
+        elif target_fw == "crewai":
+            wrapped.append(
+                guard_crewai_tool(
+                    tool,
+                    rac_guard,
+                    action=action,
+                    extractor=extractor,
+                    on_behalf_of=on_behalf_of,
+                    server_name=server_name if server_name is not None else "crewai",
+                    resource_map=resource_map,
+                )
+            )
+        elif target_fw == "pydantic_ai":
+            wrapped.append(
+                guard_pydantic_ai_tool(
+                    tool,
+                    rac_guard,
+                    action=action,
+                    extractor=extractor,
+                    on_behalf_of=on_behalf_of,
+                    server_name=server_name if server_name is not None else "pydantic_ai",
+                    resource_map=resource_map,
+                )
+            )
+    return wrapped
+
+
+__all__ = [
+    "GuardedCrewAITool",
+    "GuardedLangChainTool",
+    "GuardedOpenAITool",
+    "GuardrailDecision",
+    "LangGraphToolGuard",
+    "ResourceMapping",
+    "_derive_tool_action_resource",
+    "guard_crewai_tool",
+    "guard_langchain_tool",
+    "guard_langchain_tools",
+    "guard_openai_tool",
+    "guard_pydantic_ai_tool",
+    "guard_tools",
+    "make_adk_before_tool_callback",
+    "make_openai_tool_guardrail",
+]

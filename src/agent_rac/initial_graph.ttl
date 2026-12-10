@@ -1,0 +1,47 @@
+# Baseline permission graph.
+# Loaded into named graph <urn:agent-rac/permissions> on first startup.
+# For existing stores use the seeder (seeder.py) which appends missing triples safely.
+#
+# Prefixes with slash-free local parts:
+#   agent:, user:, role:, perm:, feature:, group:, rdfs:
+# Resources with slashes in their paths use full <...> IRIs.
+
+@prefix agent:   <urn:agent-rac/agent/> .
+@prefix user:    <urn:agent-rac/user/> .
+@prefix role:    <urn:agent-rac/role/> .
+@prefix perm:    <urn:agent-rac/permission/> .
+@prefix feature: <urn:agent-rac/resource/feature/> .
+@prefix group:   <urn:agent-rac/resource/group/> .
+@prefix tool:    <urn:agent-rac/resource/tool/> .
+@prefix org:     <urn:agent-rac/org/> .
+@prefix team:    <urn:agent-rac/team/> .
+@prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
+
+# ── Generic Admin Features ─────────────────────────────────────────────────
+
+feature:user_types       rdfs:label "User types" .
+feature:audit_view       rdfs:label "View the audit trail" .
+feature:user_management  rdfs:label "User management" .
+feature:resource_groups  rdfs:label "Resource groups" .
+
+# ── Bootstrap: default admin identity ──────────────────────────────────────
+
+user:admin perm:has_role role:superadmin .
+
+# ── Core membership & provenance predicates ────────────────────────────────
+
+perm:memberOf
+    rdfs:label   "is member of" ;
+    rdfs:comment "User -> team, user -> org, team -> org. Used for transitive membership via SPARQL property path 'perm:memberOf+'." .
+
+perm:can_access
+    rdfs:label   "can access (derived view)" ;
+    rdfs:comment "Logical contract: user U can_access subject S iff <user/U> perm:memberOf+ <S>, OR S is public. Not materialised; computed at query time." .
+
+perm:admin_of
+    rdfs:label   "is admin of" ;
+    rdfs:comment "Grants org-wide administrative visibility. Independent of perm:memberOf." .
+
+perm:managedBy
+    rdfs:label   "Managed by" ;
+    rdfs:comment "Provenance of a user type's grants: 'seed' or 'admin'." .
