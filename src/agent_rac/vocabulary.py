@@ -252,17 +252,25 @@ class VocabularyRegistry:
         if not _NAME_RE.match(norm):
             msg = f"Invalid category name: {name!r}"
             raise ValueError(msg)
+        builtin_names = {c.name for c in BUILTIN_CATEGORIES}
+        builtin_aliases = {a for c in BUILTIN_CATEGORIES for a in c.aliases} | builtin_names
+        if norm in builtin_names:
+            msg = f"Cannot override built-in resource category: {norm!r}"
+            raise ValueError(msg)
         norm_aliases = tuple(a.strip().lower() for a in aliases if a.strip())
         for alias in norm_aliases:
             if not _NAME_RE.match(alias):
                 msg = f"Invalid category alias: {alias!r}"
+                raise ValueError(msg)
+            if alias in builtin_aliases:
+                msg = f"Cannot hijack built-in resource category or alias: {alias!r}"
                 raise ValueError(msg)
         spec = CategorySpec(
             name=norm,
             aliases=norm_aliases,
             default_sensitivity=default_sensitivity,
             description=description,
-            custom=norm not in {c.name for c in BUILTIN_CATEGORIES},
+            custom=True,
         )
         self._categories[norm] = spec
         self._category_aliases[norm] = norm

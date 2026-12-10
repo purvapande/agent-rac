@@ -80,6 +80,20 @@ def _action_iri(action: str) -> str:
     return f"{_BASE}/permission/{action}"
 
 
+_DISALLOWED_IRI_CHARS = frozenset('<>"{}|^`\\')
+
+
+def _validate_resource_key(resource: str) -> str:
+    cleaned = (resource or "").strip()
+    if not cleaned:
+        msg = "Invalid resource: must not be empty"
+        raise ValueError(msg)
+    if any(ch.isspace() or ord(ch) < 32 or ch in _DISALLOWED_IRI_CHARS for ch in cleaned):
+        msg = f"Invalid resource (disallowed IRI characters): {resource!r}"
+        raise ValueError(msg)
+    return cleaned
+
+
 def _resource_iri(resource: str) -> str:
     """Map a short resource key to its full IRI.
 
@@ -93,6 +107,7 @@ def _resource_iri(resource: str) -> str:
     """
     from .vocabulary import VOCABULARY
 
+    resource = _validate_resource_key(resource)
     if resource == "db.*":
         return f"{_BASE}/resource/dbwildcard"
     if resource == "http.*":
@@ -696,29 +711,58 @@ class PermissionGraph:
 
     # ── Write helpers ──────────────────────────────────────────────────────
 
+    def _make_quad(self, s_iri: str, p_iri: str, o_iri: str) -> pyoxigraph.Quad:
+        return pyoxigraph.Quad(
+            pyoxigraph.NamedNode(s_iri),
+            pyoxigraph.NamedNode(p_iri),
+            pyoxigraph.NamedNode(o_iri),
+            pyoxigraph.NamedNode(GRAPH_IRI),
+        )
+
+    def _make_label_quad(self, s_iri: str, label: str) -> pyoxigraph.Quad:
+        return pyoxigraph.Quad(
+            pyoxigraph.NamedNode(s_iri),
+            pyoxigraph.NamedNode("http://www.w3.org/2000/01/rdf-schema#label"),
+            pyoxigraph.Literal(label),
+            pyoxigraph.NamedNode(GRAPH_IRI),
+        )
+
+    def _apply_mutation_atomic(
+        self,
+        *,
+        add_quads: list[pyoxigraph.Quad] | None = None,
+        remove_quads: list[pyoxigraph.Quad] | None = None,
+        check_invariants: bool = True,
+    ) -> None:
+        """Apply quad removals/additions and roll back atomically if any invariant fails (A4)."""
+        to_remove = list(remove_quads or [])
+        to_add = list(add_quads or [])
+        # Track only quads not already present so rollback doesn't delete pre-existing triples
+        actually_added: list[pyoxigraph.Quad] = []
+        removed_set = set(to_remove)
+        for q in to_remove:
+            self.store.remove(q)
+        for q in to_add:
+            if q in removed_set or q not in self.store:
+                actually_added.append(q)
+            self.store.add(q)
+        if check_invariants:
+            try:
+                run_all_invariants(self.store)  # type: ignore[arg-type]
+            except Exception:
+                for q in actually_added:
+                    self.store.remove(q)
+                for q in to_remove:
+                    self.store.add(q)
+                raise
+
     def _add_quad(self, s_iri: str, p_iri: str, o_iri: str) -> None:
         """Add a triple to the named graph (IRI objects only)."""
-        graph = pyoxigraph.NamedNode(GRAPH_IRI)
-        self.store.add(
-            pyoxigraph.Quad(
-                pyoxigraph.NamedNode(s_iri),
-                pyoxigraph.NamedNode(p_iri),
-                pyoxigraph.NamedNode(o_iri),
-                graph,
-            )
-        )
+        self.store.add(self._make_quad(s_iri, p_iri, o_iri))
 
     def _add_label(self, s_iri: str, label: str) -> None:
         """Add an rdfs:label literal triple to the named graph."""
-        graph = pyoxigraph.NamedNode(GRAPH_IRI)
-        self.store.add(
-            pyoxigraph.Quad(
-                pyoxigraph.NamedNode(s_iri),
-                pyoxigraph.NamedNode("http://www.w3.org/2000/01/rdf-schema#label"),
-                pyoxigraph.Literal(label),
-                graph,
-            )
-        )
+        self.store.add(self._make_label_quad(s_iri, label))
 
     async def write_triple(
         self,
@@ -727,7 +771,7 @@ class PermissionGraph:
         *,
         approver_id: str,
     ) -> None:
-        """Write a permission triple to the graph and emit an audit event.
+        """Write a permission triple to the graph with atomic invariant rollback and emit an audit event.
 
         The *subject* field supports ``user:``, ``role:``, and bare agent IDs.
         """
@@ -737,7 +781,10 @@ class PermissionGraph:
         s_iri = _subject_iri(triple.subject)
         p_iri = _action_iri(triple.predicate)
         o_iri = _resource_iri(triple.object)
-        self._add_quad(s_iri, p_iri, o_iri)
+        self._apply_mutation_atomic(
+            add_quads=[self._make_quad(s_iri, p_iri, o_iri)],
+            check_invariants=True,
+        )
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -746,7 +793,6 @@ class PermissionGraph:
                 payload={"triple": triple.model_dump(), "approver_id": approver_id},
                 audit_model=self._audit_model,
             )
-        run_all_invariants(self.store)
 
     async def revoke_triple(
         self,
@@ -762,15 +808,7 @@ class PermissionGraph:
         s_iri = _subject_iri(triple.subject)
         p_iri = _action_iri(triple.predicate)
         o_iri = _resource_iri(triple.object)
-        graph = pyoxigraph.NamedNode(GRAPH_IRI)
-        self.store.remove(
-            pyoxigraph.Quad(
-                pyoxigraph.NamedNode(s_iri),
-                pyoxigraph.NamedNode(p_iri),
-                pyoxigraph.NamedNode(o_iri),
-                graph,
-            )
-        )
+        self.store.remove(self._make_quad(s_iri, p_iri, o_iri))
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -800,7 +838,10 @@ class PermissionGraph:
         s_iri = _user_iri(user_id)
         p_iri = _action_iri("has_role")
         o_iri = _role_iri(role_name)
-        self._add_quad(s_iri, p_iri, o_iri)
+        self._apply_mutation_atomic(
+            add_quads=[self._make_quad(s_iri, p_iri, o_iri)],
+            check_invariants=True,
+        )
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -830,15 +871,7 @@ class PermissionGraph:
         s_iri = _user_iri(user_id)
         p_iri = _action_iri("has_role")
         o_iri = _role_iri(role_name)
-        graph = pyoxigraph.NamedNode(GRAPH_IRI)
-        self.store.remove(
-            pyoxigraph.Quad(
-                pyoxigraph.NamedNode(s_iri),
-                pyoxigraph.NamedNode(p_iri),
-                pyoxigraph.NamedNode(o_iri),
-                graph,
-            )
-        )
+        self.store.remove(self._make_quad(s_iri, p_iri, o_iri))
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -867,12 +900,13 @@ class PermissionGraph:
             msg = "approver_id is required"
             raise ValueError(msg)
         role_iri = _role_iri(role_name)
-        self._add_label(role_iri, label)
+        add_quads: list[pyoxigraph.Quad] = [self._make_label_quad(role_iri, label)]
         for feature_name, actions in feature_actions.items():
             feat_iri = _resource_iri(f"feature/{feature_name}")
             for action in actions:
                 p_iri = _action_iri(action)
-                self._add_quad(role_iri, p_iri, feat_iri)
+                add_quads.append(self._make_quad(role_iri, p_iri, feat_iri))
+        self._apply_mutation_atomic(add_quads=add_quads, check_invariants=True)
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -887,7 +921,6 @@ class PermissionGraph:
                 },
                 audit_model=self._audit_model,
             )
-        run_all_invariants(self.store)
 
     async def update_user_type_features(
         self,
@@ -904,7 +937,6 @@ class PermissionGraph:
         role_iri = _role_iri(role_name)
         feature_prefix = f"{_BASE}/resource/feature/"
         graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
-        # Remove existing feature-action triples for this role
         existing = list(
             self.store.quads_for_pattern(
                 pyoxigraph.NamedNode(role_iri),
@@ -913,17 +945,23 @@ class PermissionGraph:
                 graph_node,
             )
         )
+        remove_quads: list[pyoxigraph.Quad] = []
         for quad in existing:
             obj_val = _term_value(quad.object)
             pred_val = _term_value(quad.predicate)
             if obj_val.startswith(feature_prefix) and "label" not in pred_val:
-                self.store.remove(quad)
-        # Add new triples
+                remove_quads.append(quad)
+        add_quads: list[pyoxigraph.Quad] = []
         for feature_name, actions in feature_actions.items():
             feat_iri = _resource_iri(f"feature/{feature_name}")
             for action in actions:
                 p_iri = _action_iri(action)
-                self._add_quad(role_iri, p_iri, feat_iri)
+                add_quads.append(self._make_quad(role_iri, p_iri, feat_iri))
+        self._apply_mutation_atomic(
+            add_quads=add_quads,
+            remove_quads=remove_quads,
+            check_invariants=True,
+        )
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -937,7 +975,6 @@ class PermissionGraph:
                 },
                 audit_model=self._audit_model,
             )
-        run_all_invariants(self.store)
 
     async def update_user_type(
         self,
@@ -961,9 +998,13 @@ class PermissionGraph:
         old_role_iri = _role_iri(role_name)
         new_role_iri = _role_iri(final_name)
         graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        feature_prefix = f"{_BASE}/resource/feature/"
+        label_iri_str = "http://www.w3.org/2000/01/rdf-schema#label"
+
+        remove_quads: list[pyoxigraph.Quad] = []
+        add_quads: list[pyoxigraph.Quad] = []
 
         if final_name != role_name:
-            # Move subject triples old_role -> new_role
             old_subject_quads = list(
                 self.store.quads_for_pattern(
                     pyoxigraph.NamedNode(old_role_iri),
@@ -973,8 +1014,14 @@ class PermissionGraph:
                 )
             )
             for quad in old_subject_quads:
-                self.store.remove(quad)
-                self.store.add(
+                remove_quads.append(quad)
+                obj_val = _term_value(quad.object)
+                pred_val = _term_value(quad.predicate)
+                if obj_val.startswith(feature_prefix) and "label" not in pred_val:
+                    continue
+                if new_label and new_label.strip() and pred_val == label_iri_str:
+                    continue
+                add_quads.append(
                     pyoxigraph.Quad(
                         pyoxigraph.NamedNode(new_role_iri),
                         quad.predicate,
@@ -983,7 +1030,6 @@ class PermissionGraph:
                     )
                 )
 
-            # Move user has_role references old_role -> new_role
             has_role_node = pyoxigraph.NamedNode(_action_iri("has_role"))
             old_object_quads = list(
                 self.store.quads_for_pattern(
@@ -994,8 +1040,8 @@ class PermissionGraph:
                 )
             )
             for quad in old_object_quads:
-                self.store.remove(quad)
-                self.store.add(
+                remove_quads.append(quad)
+                add_quads.append(
                     pyoxigraph.Quad(
                         quad.subject,
                         has_role_node,
@@ -1003,28 +1049,50 @@ class PermissionGraph:
                         graph_node,
                     )
                 )
-
-        # Update label if provided
-        if new_label and new_label.strip():
-            label_iri = pyoxigraph.NamedNode("http://www.w3.org/2000/01/rdf-schema#label")
-            existing_labels = list(
+        else:
+            existing_role_quads = list(
                 self.store.quads_for_pattern(
-                    pyoxigraph.NamedNode(new_role_iri),
-                    label_iri,
+                    pyoxigraph.NamedNode(old_role_iri),
+                    None,
                     None,
                     graph_node,
                 )
             )
-            for quad in existing_labels:
-                self.store.remove(quad)
-            self._add_label(new_role_iri, new_label.strip())
+            for quad in existing_role_quads:
+                obj_val = _term_value(quad.object)
+                pred_val = _term_value(quad.predicate)
+                if (obj_val.startswith(feature_prefix) and "label" not in pred_val) or (
+                    new_label and new_label.strip() and pred_val == label_iri_str
+                ):
+                    remove_quads.append(quad)
 
-        await self.update_user_type_features(
-            final_name,
-            feature_actions,
-            session,
-            approver_id=approver_id,
+        if new_label and new_label.strip():
+            add_quads.append(self._make_label_quad(new_role_iri, new_label.strip()))
+
+        for feature_name, actions in feature_actions.items():
+            feat_iri = _resource_iri(f"feature/{feature_name}")
+            for action in actions:
+                p_iri = _action_iri(action)
+                add_quads.append(self._make_quad(new_role_iri, p_iri, feat_iri))
+
+        self._apply_mutation_atomic(
+            add_quads=add_quads,
+            remove_quads=remove_quads,
+            check_invariants=True,
         )
+        if self._audit_model is not None:
+            await write_audit_event(
+                session,
+                AuditEventType.PERMISSION_TRIPLE_WRITTEN,
+                agent_id=None,
+                payload={
+                    "action": "update_user_type",
+                    "role": final_name,
+                    "feature_actions": feature_actions,
+                    "approver_id": approver_id,
+                },
+                audit_model=self._audit_model,
+            )
         return final_name
 
     async def delete_user_type(
@@ -1078,10 +1146,11 @@ class PermissionGraph:
             raise ValueError(msg)
         grp_iri = _group_iri(group_name)
         has_member_iri = _action_iri("has_member")
-        self._add_label(grp_iri, label)
+        add_quads: list[pyoxigraph.Quad] = [self._make_label_quad(grp_iri, label)]
         for res_path in member_resources:
             member_iri = _resource_iri(res_path)
-            self._add_quad(grp_iri, has_member_iri, member_iri)
+            add_quads.append(self._make_quad(grp_iri, has_member_iri, member_iri))
+        self._apply_mutation_atomic(add_quads=add_quads, check_invariants=True)
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -1113,7 +1182,7 @@ class PermissionGraph:
         has_member_iri = _action_iri("has_member")
         has_member_node = pyoxigraph.NamedNode(has_member_iri)
         graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
-        existing = list(
+        remove_quads = list(
             self.store.quads_for_pattern(
                 pyoxigraph.NamedNode(grp_iri),
                 has_member_node,
@@ -1121,11 +1190,15 @@ class PermissionGraph:
                 graph_node,
             )
         )
-        for quad in existing:
-            self.store.remove(quad)
-        for res_path in member_resources:
-            member_iri = _resource_iri(res_path)
-            self._add_quad(grp_iri, has_member_iri, member_iri)
+        add_quads = [
+            self._make_quad(grp_iri, has_member_iri, _resource_iri(res_path))
+            for res_path in member_resources
+        ]
+        self._apply_mutation_atomic(
+            add_quads=add_quads,
+            remove_quads=remove_quads,
+            check_invariants=True,
+        )
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -1159,10 +1232,11 @@ class PermissionGraph:
         grp_iri = _group_iri(group_name)
         grp_node = pyoxigraph.NamedNode(grp_iri)
         graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
-        # Remove existing agent permissions on this group for mentioned agents
+        remove_quads: list[pyoxigraph.Quad] = []
+        add_quads: list[pyoxigraph.Quad] = []
         for entry in agent_permissions:
             agent_iri = _agent_iri(entry["agent"])
-            existing = list(
+            remove_quads.extend(
                 self.store.quads_for_pattern(
                     pyoxigraph.NamedNode(agent_iri),
                     None,
@@ -1170,14 +1244,14 @@ class PermissionGraph:
                     graph_node,
                 )
             )
-            for quad in existing:
-                self.store.remove(quad)
-        # Add new permissions
-        for entry in agent_permissions:
-            agent_iri = _agent_iri(entry["agent"])
             for action in entry.get("actions", []):
                 p_iri = _action_iri(action)
-                self._add_quad(agent_iri, p_iri, grp_iri)
+                add_quads.append(self._make_quad(agent_iri, p_iri, grp_iri))
+        self._apply_mutation_atomic(
+            add_quads=add_quads,
+            remove_quads=remove_quads,
+            check_invariants=True,
+        )
         if self._audit_model is not None:
             await write_audit_event(
                 session,
@@ -1191,7 +1265,6 @@ class PermissionGraph:
                 },
                 audit_model=self._audit_model,
             )
-        run_all_invariants(self.store)
 
     async def delete_resource_group(
         self,

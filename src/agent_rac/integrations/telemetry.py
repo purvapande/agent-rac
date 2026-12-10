@@ -160,24 +160,147 @@ class AuditSink(Protocol):
         ...
 
 
-class JsonlAuditSink:
-    """Thread-safe append-only newline-delimited JSON (JSONL) audit sink."""
+_GENESIS_HASH = "0" * 64
 
-    def __init__(self, path: str | Path, *, ensure_parent: bool = True) -> None:
+
+def _compute_chain_hash(
+    prev_hash: str,
+    event_dict: dict[str, Any],
+    *,
+    hmac_key: bytes | None = None,
+) -> str:
+    import hashlib
+    import hmac as _hmac
+    import json
+
+    canonical = json.dumps(
+        {"prev_hash": prev_hash, "event": event_dict},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if hmac_key is not None:
+        return _hmac.new(hmac_key, canonical, hashlib.sha256).hexdigest()
+    return hashlib.sha256(canonical).hexdigest()
+
+
+class JsonlAuditSink:
+    """Thread-safe append-only, hash-chained newline-delimited JSON (JSONL) audit sink (A15)."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        ensure_parent: bool = True,
+        hmac_key: str | bytes | None = None,
+    ) -> None:
         self.path = Path(path)
         if ensure_parent:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._hmac_key = (
+            hmac_key.encode("utf-8")
+            if isinstance(hmac_key, str)
+            else (bytes(hmac_key) if hmac_key is not None else None)
+        )
         self._lock = threading.Lock()
+        self._last_hash = self._recover_tail_hash()
+
+    def _recover_tail_hash(self) -> str:
+        import json
+
+        if not self.path.is_file():
+            return _GENESIS_HASH
+        last_line = ""
+        try:
+            with self.path.open("r", encoding="utf-8") as fh:
+                for raw in fh:
+                    if raw.strip():
+                        last_line = raw.strip()
+        except OSError:
+            return _GENESIS_HASH
+        if not last_line:
+            return _GENESIS_HASH
+        try:
+            obj = json.loads(last_line)
+            if isinstance(obj, dict) and isinstance(obj.get("entry_hash"), str):
+                return obj["entry_hash"]
+        except json.JSONDecodeError:
+            pass
+        return _GENESIS_HASH
 
     def emit(self, event: TelemetryEvent) -> None:
-        line = event.model_dump_json() + "\n"
-        with self._lock, self.path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
+        import json
+
+        with self._lock:
+            payload = json.loads(event.model_dump_json())
+            prev_hash = self._last_hash
+            entry_hash = _compute_chain_hash(prev_hash, payload, hmac_key=self._hmac_key)
+            record = dict(payload)
+            record["prev_hash"] = prev_hash
+            record["entry_hash"] = entry_hash
+            line = json.dumps(record, separators=(",", ":")) + "\n"
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+            self._last_hash = entry_hash
 
     def flush(self) -> None:
         with self._lock:
             return
+
+
+def verify_jsonl_audit_log(
+    path: str | Path,
+    *,
+    hmac_key: str | bytes | None = None,
+) -> tuple[bool, int, str | None]:
+    """Verify integrity of a hash-chained JSONL audit log produced by ``JsonlAuditSink``.
+
+    Returns ``(ok, verified_count, error_message)``.
+    """
+    import hmac as _hmac
+    import json
+
+    key_bytes = (
+        hmac_key.encode("utf-8")
+        if isinstance(hmac_key, str)
+        else (bytes(hmac_key) if hmac_key is not None else None)
+    )
+    p = Path(path)
+    if not p.is_file():
+        return False, 0, f"Audit log file not found: {p}"
+
+    expected_prev = _GENESIS_HASH
+    count = 0
+    with p.open("r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                return False, count, f"Line {lineno}: invalid JSON ({exc})"
+            if not isinstance(record, dict):
+                return False, count, f"Line {lineno}: expected JSON object"
+            prev_hash = record.get("prev_hash")
+            entry_hash = record.get("entry_hash")
+            if not isinstance(prev_hash, str) or not isinstance(entry_hash, str):
+                return False, count, f"Line {lineno}: missing hash-chain fields"
+            if not _hmac.compare_digest(prev_hash, expected_prev):
+                return (
+                    False,
+                    count,
+                    f"Line {lineno}: chain break (prev_hash mismatch; possible deletion/reordering)",
+                )
+            event_payload = {
+                k: v for k, v in record.items() if k not in ("prev_hash", "entry_hash")
+            }
+            computed = _compute_chain_hash(prev_hash, event_payload, hmac_key=key_bytes)
+            if not _hmac.compare_digest(entry_hash, computed):
+                return False, count, f"Line {lineno}: entry_hash mismatch (possible tampering)"
+            expected_prev = entry_hash
+            count += 1
+    return True, count, None
 
 
 class MultiAuditSink:

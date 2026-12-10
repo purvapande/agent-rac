@@ -125,6 +125,9 @@ class GrantNode(BaseModel):
             approved_at=self.approved_at,
             effective_from=self.effective_from,
             approved_effective_until=self.approved_effective_until,
+            risk_level=self.risk_level.value,
+            sensitivity=self.sensitivity,
+            status=GrantStatus.APPROVED.value,
         )
         return verify_approval_signature(
             payload,
@@ -196,21 +199,58 @@ def _normalize_subject(subject: str) -> str:
     return f"agent:{s}"
 
 
-def _validate_human_approver(approver_id: str) -> str:
+def _validate_human_approver(approver_id: str, *, grant_subject: str | None = None) -> str:
+    from .invariants import _is_valid_human_approver
+
     cleaned = (approver_id or "").strip()
     if not cleaned:
         msg = "approver_id must be a non-empty human identifier"
         raise ValueError(msg)
-    if cleaned.lower().startswith("agent:"):
-        msg = f"Agents cannot approve grants: {approver_id!r}"
+    if not _is_valid_human_approver(cleaned, grant_subject=grant_subject):
+        msg = (
+            "Agents cannot approve grants; invalid or non-human approver "
+            f"(only human:/user:/admin: or bare human IDs allowed): {approver_id!r}"
+        )
         raise ValueError(msg)
     return cleaned
 
 
+def _derive_sensitivity(
+    resource: str,
+    requested: SensitivityLevel | str | None = None,
+) -> str:
+    """Compute server-side sensitivity floor for *resource* and never allow downgrades (A5)."""
+    from .vocabulary import VOCABULARY
+
+    res_low = (resource or "").strip().lower()
+    if (
+        res_low == "*"
+        or res_low == "permissions"
+        or res_low.startswith("permissions/")
+        or "audit_log" in res_low
+    ):
+        floor = SensitivityLevel.CONTROL_PLANE
+    else:
+        floor = VOCABULARY.classify_resource(resource).default_sensitivity
+
+    if requested is None:
+        return floor.value
+    req_level = (
+        requested
+        if isinstance(requested, SensitivityLevel)
+        else SensitivityLevel(requested.strip().lower())
+    )
+    return req_level.value if req_level.rank >= floor.rank else floor.value
+
+
 def _grant_iri(grant_id: str) -> str:
-    if grant_id.startswith(f"{_GRANT_NS}/"):
-        return grant_id
-    return f"{_GRANT_NS}/{grant_id}"
+    cleaned = (grant_id or "").strip()
+    if not cleaned or any(ch.isspace() or ch in '<>"{}|^`\\' for ch in cleaned):
+        msg = f"Invalid grant_id: {grant_id!r}"
+        raise ValueError(msg)
+    if cleaned.startswith(f"{_GRANT_NS}/"):
+        return cleaned
+    return f"{_GRANT_NS}/{cleaned}"
 
 
 def _extract_grant_id(iri: str) -> str:
@@ -305,11 +345,7 @@ class GrantStore:
             raise ValueError(msg)
 
         risk = risk_level if isinstance(risk_level, RiskLevel) else RiskLevel(risk_level.lower())
-        sens_val = (
-            sensitivity.value
-            if isinstance(sensitivity, SensitivityLevel)
-            else (SensitivityLevel(sensitivity.lower()).value if sensitivity else None)
-        )
+        sens_val = _derive_sensitivity(norm_resource, sensitivity)
         now = _ensure_utc(proposed_at or _utcnow())
         grant_id = str(uuid.uuid4())
         g_iri = _grant_iri(grant_id)
@@ -388,11 +424,11 @@ class GrantStore:
         signer: Any = None,
     ) -> GrantNode:
         """Approve a proposed grant (append-only, never deletes triples)."""
-        approver = _validate_human_approver(approver_id)
         existing = self.get_grant(grant_id)
         if existing is None:
             msg = f"Grant not found: {grant_id!r}"
             raise LookupError(msg)
+        approver = _validate_human_approver(approver_id, grant_subject=existing.subject)
         if existing.status != GrantStatus.PROPOSED:
             msg = f"Only proposed grants can be approved (current status: {existing.status.value})"
             raise ValueError(msg)
@@ -413,6 +449,8 @@ class GrantStore:
             msg = "effective_until must be after effective_from"
             raise ValueError(msg)
 
+        eff_sens = _derive_sensitivity(existing.resource, existing.sensitivity)
+
         g_node = pyoxigraph.NamedNode(existing.iri)
         graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
         quads: list[pyoxigraph.Quad] = [
@@ -425,6 +463,12 @@ class GrantStore:
                 g_node, pyoxigraph.NamedNode(P_EFFECTIVE_FROM), _dt_lit(eff_from), graph_node
             ),
         ]
+        if existing.sensitivity is None:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(eff_sens), graph_node
+                )
+            )
         if eff_until is not None:
             quads.append(
                 pyoxigraph.Quad(
@@ -453,6 +497,9 @@ class GrantStore:
                 approved_at=now,
                 effective_from=eff_from,
                 approved_effective_until=eff_until,
+                risk_level=existing.risk_level.value,
+                sensitivity=eff_sens,
+                status=GrantStatus.APPROVED.value,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -583,11 +630,11 @@ class GrantStore:
         Never deletes any triples from the original grant node. If invariants fail
         on the replacement grant, both the close quads and the new node are rolled back.
         """
-        approver = _validate_human_approver(approver_id)
         existing = self.get_grant(grant_id)
         if existing is None:
             msg = f"Grant not found: {grant_id!r}"
             raise LookupError(msg)
+        approver = _validate_human_approver(approver_id, grant_subject=existing.subject)
         if existing.status not in (GrantStatus.PROPOSED, GrantStatus.APPROVED):
             msg = f"Cannot supersede grant in status {existing.status.value!r}"
             raise ValueError(msg)
@@ -603,10 +650,9 @@ class GrantStore:
             if isinstance(risk_level, RiskLevel)
             else (RiskLevel(risk_level.lower()) if risk_level else existing.risk_level)
         )
-        new_sens = (
-            sensitivity.value
-            if isinstance(sensitivity, SensitivityLevel)
-            else (SensitivityLevel(sensitivity.lower()).value if sensitivity else existing.sensitivity)
+        new_sens = _derive_sensitivity(
+            new_resource,
+            sensitivity if sensitivity is not None else existing.sensitivity,
         )
 
         eff_from = _ensure_utc(effective_from or now)
@@ -776,6 +822,9 @@ class GrantStore:
                 approved_at=now,
                 effective_from=eff_from,
                 approved_effective_until=eff_until,
+                risk_level=new_risk.value,
+                sensitivity=new_sens,
+                status=GrantStatus.APPROVED.value,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -877,6 +926,8 @@ class GrantStore:
                 P_APPROVED_EFFECTIVE_UNTIL,
                 P_APPROVAL_SIGNATURE,
                 P_APPROVAL_KEY_ID,
+                P_RISK_LEVEL,
+                P_SENSITIVITY,
             )
             tampered = any(len(set(props.get(p, []))) > 1 for p in single_valued_signed)
 
@@ -1161,7 +1212,10 @@ class GrantStore:
         if self._subject_has_grant_at(user_subj, req_action, resource, t):
             return True
         # Fall back to role/direct triples in PermissionGraph (e.g. role:superadmin)
-        return bool(self._graph.can(user_subj, req_action.value, resource))
+        try:
+            return bool(self._graph.can(user_subj, req_action.value, resource))
+        except ValueError:
+            return False
 
 
 __all__ = [

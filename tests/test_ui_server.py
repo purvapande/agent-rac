@@ -134,13 +134,13 @@ def test_security_cookie_bootstrap_csrf_and_origin_host_checks(
     proposal = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by="scanner")
 
     with httpx.Client(base_url=base_url, follow_redirects=False, timeout=5.0) as browser:
-        # Invalid bootstrap token rejected
-        assert browser.get("/?token=wrong-token").status_code == 403
+        # Query-string ?token= unlock is disabled (A14) so tokens never leak via URL/history
+        assert browser.get("/?token=wrong-token").status_code == 400
+        assert browser.get(f"/?token={token}").status_code == 400
 
-        # Valid bootstrap token sets HttpOnly SameSite=Strict cookie and redirects to /
-        r_boot = browser.get(f"/?token={token}")
-        assert r_boot.status_code == 302
-        assert r_boot.headers["location"] == "/"
+        # Valid POST /api/auth/unlock sets HttpOnly SameSite=Strict cookie
+        r_boot = browser.post("/api/auth/unlock", json={"token": token})
+        assert r_boot.status_code == 200
         set_cookie = r_boot.headers.get("set-cookie", "")
         assert "HttpOnly" in set_cookie
         assert "SameSite=Strict" in set_cookie

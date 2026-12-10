@@ -227,6 +227,9 @@ def canonical_approval_payload(
     approved_at: datetime,
     effective_from: datetime | None,
     approved_effective_until: datetime | None,
+    risk_level: str | None = None,
+    sensitivity: str | None = None,
+    status: str = "approved",
 ) -> bytes:
     """Build the canonical, domain-separated byte payload signed for a grant approval."""
     obj = {
@@ -238,6 +241,9 @@ def canonical_approval_payload(
         "approved_at": _iso_utc(approved_at),
         "effective_from": _iso_utc(effective_from),
         "approved_effective_until": _iso_utc(approved_effective_until),
+        "risk_level": risk_level,
+        "sensitivity": sensitivity,
+        "status": status,
     }
     encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return _DOMAIN_PREFIX + encoded

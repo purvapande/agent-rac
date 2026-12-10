@@ -401,13 +401,15 @@ def _register_custom_categories(spec: PolicySpec) -> None:
 
 
 def _grant_spec_to_normalized(spec: GrantSpec) -> NormalizedGrant:
+    from .grants import _derive_sensitivity
+
     assert spec.subject is not None
     return NormalizedGrant(
         subject=_normalize_subject(spec.subject),
         action=normalize_action(spec.action).value,
         resource=spec.resource.strip(),
         risk_level=spec.risk_level,
-        sensitivity=spec.sensitivity.value if spec.sensitivity is not None else None,
+        sensitivity=_derive_sensitivity(spec.resource, spec.sensitivity),
         effective_from=_ensure_utc(spec.effective_from),
         effective_until=_ensure_utc(spec.effective_until),
         status=spec.status,

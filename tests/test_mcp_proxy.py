@@ -379,9 +379,17 @@ def test_passthrough_other_mcp_methods(oxigraph_tmp_path: Path) -> None:
 
     assert init_resp is not None and init_resp["result"]["serverInfo"]["name"] == "mock-mcp"
     assert ping_resp is not None and ping_resp["result"] == {}
-    assert prompts_resp is not None and prompts_resp["result"]["prompts"] == [{"name": "triage"}]
+    # prompts/list is policy-filtered (A10): unprivileged bot sees no prompts
+    assert prompts_resp is not None and prompts_resp["result"]["prompts"] == []
     assert notif_resp is None
     assert len(server.received) == 4
+
+    # Once granted read on the prompt, prompts/list exposes it
+    _grant_approved(pg, "unprivileged-bot", "read", "mcp/github/prompt/triage")
+    prompts_resp_after = proxy.handle_message({"jsonrpc": "2.0", "id": 4, "method": "prompts/list"})
+    assert prompts_resp_after is not None and prompts_resp_after["result"]["prompts"] == [
+        {"name": "triage"}
+    ]
 
 
 # ── Shadow mode ────────────────────────────────────────────────────────────

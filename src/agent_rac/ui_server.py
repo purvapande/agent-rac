@@ -263,21 +263,16 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
 
             try:
                 if path in ("/", "/index.html"):
-                    # Bootstrap session when human opens tokenized terminal URL: /?token=...
-                    token_param = (qs.get("token") or [None])[0]
-                    if token_param is not None:
-                        if not hmac.compare_digest(token_param.strip(), state.auth_token):
-                            self._send_json({"detail": "Invalid session token"}, HTTPStatus.FORBIDDEN)
-                            return
-                        sid, _csrf = state.create_session()
-                        self.send_response(HTTPStatus.FOUND)
-                        self.send_header(
-                            "Set-Cookie",
-                            f"{_SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/",
+                    if "token" in qs:
+                        self._send_json(
+                            {
+                                "detail": (
+                                    "Query-string token unlock (?token=...) is disabled to "
+                                    "prevent browser history and log leakage. Use POST /api/auth/unlock."
+                                )
+                            },
+                            HTTPStatus.BAD_REQUEST,
                         )
-                        self.send_header("Location", "/")
-                        self.send_header("Cache-Control", "no-store")
-                        self.end_headers()
                         return
 
                     if not _INDEX_HTML.is_file():

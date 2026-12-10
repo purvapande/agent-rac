@@ -38,7 +38,8 @@ from ..guard import (
     _resolve_on_behalf_of,
     extract_file_resource,
     extract_http_resource,
-    extract_sql_resource,
+    looks_like_sql,
+    parse_sql_resources,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,6 +88,94 @@ def _infer_file_action(tool_name: str, default_action: str) -> str:
     return "read"
 
 
+_SQL_TOOL_HINTS = (
+    "sql",
+    "db",
+    "database",
+    "postgres",
+    "postgresql",
+    "sqlite",
+    "mysql",
+    "mariadb",
+    "duckdb",
+    "snowflake",
+    "bigquery",
+    "clickhouse",
+    "query_db",
+    "run_query",
+    "execute_query",
+)
+
+
+def _derive_all_tool_action_resources(
+    tool_name: str,
+    args: tuple[Any, ...] = (),
+    kwargs: Mapping[str, Any] | None = None,
+    *,
+    server_name: str = "tools",
+    default_action: str = "execute",
+    resource_map: ResourceMapping | None = None,
+    extractor: ResourceExtractor | None = None,
+) -> list[tuple[str, str]]:
+    """Deterministically derive ALL ``(action, resource)`` pairs for a framework tool call (A7)."""
+    kw = _merge_call_kwargs(args, kwargs)
+    norm_default = _norm_action(default_action)
+
+    if extractor is not None:
+        extract_all = getattr(extractor, "_extract_all", None)
+        if callable(extract_all):
+            return [(_norm_action(a), r.strip()) for a, r in extract_all(args, kw)]
+        raw_action, raw_resource = extractor(args, kw)
+        return [(_norm_action(raw_action), raw_resource.strip())]
+
+    if resource_map and tool_name in resource_map:
+        mapped = resource_map[tool_name]
+        if isinstance(mapped, tuple):
+            return [(_norm_action(mapped[0]), mapped[1].strip())]
+        return [(norm_default, mapped.strip())]
+
+    sql_tool = any(h in (tool_name or "").strip().lower() for h in _SQL_TOOL_HINTS)
+    for sql_key in ("sql", "query", "statement"):
+        val = kw.get(sql_key)
+        if isinstance(val, str) and val.strip():
+            strict_sql = sql_key in ("sql", "statement") or sql_tool or looks_like_sql(val)
+            if strict_sql:
+                return [(_norm_action(a), r) for a, r in parse_sql_resources(val)]
+
+    for url_key in ("url", "endpoint"):
+        val = kw.get(url_key)
+        if isinstance(val, str) and val.strip():
+            if val.strip().lower().startswith(("http://", "https://")):
+                raw_action, raw_resource = extract_http_resource(
+                    url_key,
+                    action=norm_default,
+                )((), kw)
+                return [(_norm_action(raw_action), raw_resource)]
+            try:
+                raw_action, raw_resource = extract_http_resource(
+                    url_key,
+                    action=norm_default,
+                )((), kw)
+                return [(_norm_action(raw_action), raw_resource)]
+            except (ValueError, TypeError):
+                pass
+
+    for path_key in ("path", "file_path", "filepath"):
+        val = kw.get(path_key)
+        if isinstance(val, (str, os.PathLike)) and os.fspath(val).strip():
+            file_action = _infer_file_action(tool_name, norm_default)
+            raw_action, raw_resource = extract_file_resource(
+                path_key,
+                action=file_action,
+            )((), kw)
+            return [(_norm_action(raw_action), raw_resource)]
+
+    clean_name = tool_name.strip() or "unknown_tool"
+    clean_server = (server_name or "").strip()
+    fallback_resource = f"mcp/{clean_server}/{clean_name}" if clean_server else f"mcp/{clean_name}"
+    return [(norm_default, fallback_resource)]
+
+
 def _derive_tool_action_resource(
     tool_name: str,
     args: tuple[Any, ...] = (),
@@ -97,67 +186,16 @@ def _derive_tool_action_resource(
     resource_map: ResourceMapping | None = None,
     extractor: ResourceExtractor | None = None,
 ) -> tuple[str, str]:
-    """Deterministically derive ``(action, resource)`` for a framework tool call.
-
-    Resolution order:
-    1. Explicit ``extractor(args, merged_kwargs)`` if provided.
-    2. Explicit ``resource_map[tool_name]`` entry (``resource`` or ``(action, resource)``).
-    3. Argument inspection for ``sql``/``query`` (SQL), ``url``/``endpoint`` (HTTP),
-       and ``path``/``file_path``/``filepath`` (filesystem).
-    4. Fallback to ``mcp/{server_name}/{tool_name}`` (or ``mcp/{tool_name}`` when
-       ``server_name`` is empty).
-    """
-    kw = _merge_call_kwargs(args, kwargs)
-    norm_default = _norm_action(default_action)
-
-    if extractor is not None:
-        raw_action, raw_resource = extractor(args, kw)
-        return _norm_action(raw_action), raw_resource.strip()
-
-    if resource_map and tool_name in resource_map:
-        mapped = resource_map[tool_name]
-        if isinstance(mapped, tuple):
-            return _norm_action(mapped[0]), mapped[1].strip()
-        return norm_default, mapped.strip()
-
-    for sql_key in ("sql", "query"):
-        val = kw.get(sql_key)
-        if isinstance(val, str) and val.strip():
-            try:
-                raw_action, raw_resource = extract_sql_resource(sql_key)((), kw)
-                return _norm_action(raw_action), raw_resource
-            except (ValueError, TypeError):
-                pass
-
-    for url_key in ("url", "endpoint"):
-        val = kw.get(url_key)
-        if isinstance(val, str) and val.strip():
-            try:
-                raw_action, raw_resource = extract_http_resource(
-                    url_key,
-                    action=norm_default,
-                )((), kw)
-                return _norm_action(raw_action), raw_resource
-            except (ValueError, TypeError):
-                pass
-
-    for path_key in ("path", "file_path", "filepath"):
-        val = kw.get(path_key)
-        if isinstance(val, (str, os.PathLike)) and os.fspath(val).strip():
-            try:
-                file_action = _infer_file_action(tool_name, norm_default)
-                raw_action, raw_resource = extract_file_resource(
-                    path_key,
-                    action=file_action,
-                )((), kw)
-                return _norm_action(raw_action), raw_resource
-            except (ValueError, TypeError):
-                pass
-
-    clean_name = tool_name.strip() or "unknown_tool"
-    clean_server = (server_name or "").strip()
-    fallback_resource = f"mcp/{clean_server}/{clean_name}" if clean_server else f"mcp/{clean_name}"
-    return norm_default, fallback_resource
+    """Deterministically derive ``(action, resource)`` for a framework tool call."""
+    return _derive_all_tool_action_resources(
+        tool_name,
+        args,
+        kwargs,
+        server_name=server_name,
+        default_action=default_action,
+        resource_map=resource_map,
+        extractor=extractor,
+    )[0]
 
 
 def _get_tool_name(tool: Any) -> str:
@@ -234,20 +272,6 @@ def _evaluate_tool_call(
     Returns ``(allowed, should_block, derived_action, derived_resource, resolved_obo, reason)``.
     """
     merged_kwargs = _merge_call_kwargs(args, kwargs)
-    if resource is not None and extractor is None:
-        derived_action = _norm_action(action)
-        derived_resource = resource.strip()
-    else:
-        derived_action, derived_resource = _derive_tool_action_resource(
-            tool_name,
-            args,
-            merged_kwargs,
-            server_name=server_name,
-            default_action=action,
-            resource_map=resource_map,
-            extractor=extractor,
-        )
-
     if on_behalf_of is not None:
         resolved_obo = _resolve_on_behalf_of(on_behalf_of, args, merged_kwargs)
     elif context_user_id is not None:
@@ -255,13 +279,43 @@ def _evaluate_tool_call(
     else:
         resolved_obo = _resolve_on_behalf_of(guard._default_on_behalf_of, args, merged_kwargs)
 
-    allowed = guard._check_graph(
-        derived_action,
-        derived_resource,
-        on_behalf_of=resolved_obo,
-    )
+    parse_error_reason: str | None = None
+    derived_pairs: list[tuple[str, str]]
+    if resource is not None and extractor is None:
+        derived_pairs = [(_norm_action(action), resource.strip())]
+    else:
+        try:
+            derived_pairs = _derive_all_tool_action_resources(
+                tool_name,
+                args,
+                merged_kwargs,
+                server_name=server_name,
+                default_action=action,
+                resource_map=resource_map,
+                extractor=extractor,
+            )
+        except (ValueError, TypeError) as exc:
+            clean_name = tool_name.strip() or "unknown_tool"
+            clean_server = (server_name or "").strip()
+            fallback_res = (
+                f"mcp/{clean_server}/{clean_name}" if clean_server else f"mcp/{clean_name}"
+            )
+            derived_pairs = [(_norm_action(action), fallback_res)]
+            parse_error_reason = (
+                f"Failed to deterministically parse tool arguments (fail-closed): {exc}"
+            )
 
-    if allowed:
+    denied_pair: tuple[str, str] | None = None
+    if parse_error_reason is not None:
+        denied_pair = derived_pairs[0]
+    else:
+        for req_act, req_res in derived_pairs:
+            if not guard._check_graph(req_act, req_res, on_behalf_of=resolved_obo):
+                denied_pair = (req_act, req_res)
+                break
+
+    if denied_pair is None:
+        derived_action, derived_resource = derived_pairs[0]
         event = GuardEvent(
             agent_id=guard.agent_id,
             action=derived_action,
@@ -275,7 +329,8 @@ def _evaluate_tool_call(
         guard._emit_event(event)
         return True, False, derived_action, derived_resource, resolved_obo, None
 
-    reason = (
+    derived_action, derived_resource = denied_pair
+    reason = parse_error_reason or (
         f"Agent {guard.agent_id!r} denied {derived_action!r} on {derived_resource!r}"
         + (f" (on_behalf_of={resolved_obo!r})" if resolved_obo else "")
     )

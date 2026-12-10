@@ -186,34 +186,181 @@ def extract_http_resource(
     return _extractor
 
 
-_SQL_LEADING_COMMENT_RE = re.compile(r"^(?:\s|--[^\n]*\n|/\*.*?\*/)+", re.DOTALL)
+_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+_SQL_STRING_LIT_RE = re.compile(r"'(?:''|[^'])*'")
 _IDENT_PART = r'(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[a-zA-Z_][a-zA-Z0-9_$]*)'
 _TABLE_IDENT = rf"({_IDENT_PART}(?:\s*\.\s*{_IDENT_PART})*)"
 
-_SQL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(rf"^SELECT\b.*?\bFROM\s+{_TABLE_IDENT}", re.IGNORECASE | re.DOTALL), "read"),
-    (re.compile(rf"^INSERT\s+(?:INTO\s+)?{_TABLE_IDENT}", re.IGNORECASE), "write"),
-    (re.compile(rf"^UPDATE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
-    (re.compile(rf"^DELETE\s+(?:FROM\s+)?{_TABLE_IDENT}", re.IGNORECASE), "delete"),
+_SQL_FORBIDDEN_LEADING_RE = re.compile(
+    r"^(?:EXPLAIN|MERGE|CALL|EXEC|EXECUTE|DO|COPY|ATTACH|DETACH|PRAGMA|LOAD|GRANT|REVOKE|SET|VACUUM|REINDEX|PREPARE|DEALLOCATE)\b",
+    re.IGNORECASE,
+)
+_SQL_ALLOWED_TOP_RE = re.compile(
+    r"^(?:WITH|SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE)\b",
+    re.IGNORECASE,
+)
+_SQL_CTE_NAME_RE = re.compile(
+    r"(?:\bWITH(?:\s+RECURSIVE)?|,)\s*(" + _IDENT_PART + r")\s*(?:\([^)]*\))?\s+AS\s*\(",
+    re.IGNORECASE,
+)
+
+# Mutation patterns scanned across the entire statement (including data-modifying CTEs)
+_SQL_MUTATION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(rf"\bINSERT\s+(?:INTO\s+)?{_TABLE_IDENT}", re.IGNORECASE), "write"),
+    (re.compile(rf"\bUPDATE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
+    (re.compile(rf"\bDELETE\s+(?:FROM\s+)?{_TABLE_IDENT}", re.IGNORECASE), "delete"),
     (
         re.compile(
-            rf"^DROP\s+(?:TABLE|VIEW|INDEX|MATERIALIZED\s+VIEW|DATABASE)\s+(?:IF\s+EXISTS\s+)?{_TABLE_IDENT}",
+            rf"\bDROP\s+(?:TABLE|VIEW|INDEX|MATERIALIZED\s+VIEW|DATABASE)\s+(?:IF\s+EXISTS\s+)?{_TABLE_IDENT}",
             re.IGNORECASE,
         ),
         "delete",
     ),
-    (re.compile(rf"^TRUNCATE\s+(?:TABLE\s+)?{_TABLE_IDENT}", re.IGNORECASE), "delete"),
-    (re.compile(rf"^ALTER\s+TABLE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
+    (re.compile(rf"\bTRUNCATE\s+(?:TABLE\s+)?{_TABLE_IDENT}", re.IGNORECASE), "delete"),
+    (re.compile(rf"\bALTER\s+TABLE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
     (
-        re.compile(rf"^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_TABLE_IDENT}", re.IGNORECASE),
+        re.compile(rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_TABLE_IDENT}", re.IGNORECASE),
         "write",
     ),
+)
+# Read table references: FROM <table> (not followed by '(' subquery) and JOIN <table>
+_SQL_READ_TABLE_RE = re.compile(
+    rf"\b(?:FROM|JOIN)\s+(?!\(){_TABLE_IDENT}",
+    re.IGNORECASE,
+)
+_SQL_KEYWORDS_NOT_TABLES = frozenset(
+    {
+        "select",
+        "where",
+        "set",
+        "values",
+        "into",
+        "from",
+        "join",
+        "on",
+        "using",
+        "group",
+        "order",
+        "limit",
+        "offset",
+        "union",
+        "intersect",
+        "except",
+        "lateral",
+        "unnest",
+        "generate_series",
+        "dual",
+    }
 )
 
 
 def _clean_sql_identifier(raw_ident: str) -> str:
     parts = [p.strip().strip('"`[]') for p in raw_ident.split(".")]
     return ".".join(p.lower() for p in parts if p)
+
+
+def looks_like_sql(raw: str) -> bool:
+    """Return True if *raw* begins with a SQL keyword/comment or contains multi-statement SQL."""
+    cleaned = _SQL_COMMENT_RE.sub(" ", raw or "").strip()
+    if not cleaned:
+        return False
+    if _SQL_ALLOWED_TOP_RE.match(cleaned) or _SQL_FORBIDDEN_LEADING_RE.match(cleaned):
+        return True
+    stripped_lits = _SQL_STRING_LIT_RE.sub("''", cleaned)
+    return ";" in stripped_lits and bool(
+        re.search(
+            r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|MERGE|EXPLAIN|WITH)\b",
+            stripped_lits,
+            re.IGNORECASE,
+        )
+    )
+
+
+def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
+    """Deterministically extract ALL ``(action, 'table/<name>')`` pairs from a SQL statement (A7).
+
+    Fails closed (raises ``ValueError``) on:
+    - multi-statement SQL (semicolons followed by another statement)
+    - unsupported / opaque constructs (``EXPLAIN``, ``MERGE``, ``CALL``, ``EXEC``, ``DO``,
+      ``COPY``, ``ATTACH``, ``PRAGMA``, ``GRANT``, ``REVOKE``, etc.)
+    - any statement from which no valid table targets can be extracted
+
+    Extracts EVERY referenced table across ``UNION``/``INTERSECT``/``EXCEPT``, ``JOIN``,
+    subqueries, and ``WITH`` CTEs (including data-modifying CTEs).
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        msg = "Expected non-empty SQL string"
+        raise ValueError(msg)
+
+    # Strip comments and string literals before structural analysis
+    no_comments = _SQL_COMMENT_RE.sub(" ", raw).strip()
+    sanitized = _SQL_STRING_LIT_RE.sub("''", no_comments).strip()
+    if not sanitized:
+        msg = f"Empty SQL statement after stripping comments: {raw!r}"
+        raise ValueError(msg)
+
+    # Reject multi-statement SQL (any semicolon with non-whitespace after it)
+    if ";" in sanitized:
+        parts = [p.strip() for p in sanitized.split(";") if p.strip()]
+        if len(parts) > 1:
+            msg = f"Multi-statement SQL is not permitted: {raw!r}"
+            raise ValueError(msg)
+        sanitized = parts[0] if parts else ""
+        if not sanitized:
+            msg = f"Empty SQL statement: {raw!r}"
+            raise ValueError(msg)
+
+    if _SQL_FORBIDDEN_LEADING_RE.match(sanitized):
+        msg = f"Unsupported or disallowed SQL statement (fail-closed): {raw!r}"
+        raise ValueError(msg)
+
+    if not _SQL_ALLOWED_TOP_RE.match(sanitized):
+        msg = f"Could not extract SQL action and table from query: {raw!r}"
+        raise ValueError(msg)
+
+    # Collect declared CTE names so local CTE aliases are not mistaken for physical tables
+    cte_names = {
+        _clean_sql_identifier(m.group(1))
+        for m in _SQL_CTE_NAME_RE.finditer(sanitized)
+    }
+
+    results: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(action: str, raw_table: str) -> None:
+        table = _clean_sql_identifier(raw_table)
+        if not table or table in _SQL_KEYWORDS_NOT_TABLES or table in cte_names:
+            return
+        pair = (action, f"table/{table}")
+        if pair not in seen:
+            seen.add(pair)
+            results.append(pair)
+
+    # 1. Extract all mutation targets (INSERT, UPDATE, DELETE, DROP, TRUNCATE, ALTER, CREATE)
+    for pattern, action in _SQL_MUTATION_PATTERNS:
+        for match in pattern.finditer(sanitized):
+            _add(action, match.group(1))
+
+    # 2. Extract all read targets (FROM / JOIN across main query, UNIONs, subqueries, CTEs)
+    # Skip `DELETE FROM <table>` matches since they were already recorded as `delete`
+    delete_tables = {res for act, res in results if act == "delete"}
+    for match in _SQL_READ_TABLE_RE.finditer(sanitized):
+        table = _clean_sql_identifier(match.group(1))
+        if not table or table in _SQL_KEYWORDS_NOT_TABLES or table in cte_names:
+            continue
+        res = f"table/{table}"
+        if res in delete_tables and sanitized.upper().startswith("DELETE"):
+            continue
+        pair = ("read", res)
+        if pair not in seen:
+            seen.add(pair)
+            results.append(pair)
+
+    if not results:
+        msg = f"Could not extract SQL action and table from query: {raw!r}"
+        raise ValueError(msg)
+
+    return results
 
 
 def extract_sql_resource(
@@ -224,24 +371,24 @@ def extract_sql_resource(
     """Return a deterministic extractor parsing SQL into ``(action, 'table/<name>')``.
 
     Supports ``SELECT`` (``read``), ``INSERT`` / ``UPDATE`` (``write``), and
-    ``DELETE`` / ``DROP`` (``delete``) statements (plus ``TRUNCATE`` / ``ALTER`` / ``CREATE``).
+    ``DELETE`` / ``DROP`` (``delete``) statements (plus ``TRUNCATE`` / ``ALTER`` / ``CREATE``
+    and ``WITH`` CTEs). Fails closed on multi-statement or unsupported SQL, and
+    exposes ``_extract_all`` so ``@rac.guard`` enforces EVERY referenced table across
+    ``UNION`` / ``JOIN`` / subqueries / CTEs.
     """
 
-    def _extractor(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[str, str]:
+    def _extract_all(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[tuple[str, str]]:
         raw = _extract_arg(args, kwargs, arg_name, arg_index)
         if not isinstance(raw, str) or not raw.strip():
             msg = f"Expected non-empty SQL string for {arg_name!r}"
             raise ValueError(msg)
-        cleaned = _SQL_LEADING_COMMENT_RE.sub("", raw).strip()
-        for pattern, action in _SQL_PATTERNS:
-            match = pattern.search(cleaned)
-            if match:
-                table = _clean_sql_identifier(match.group(1))
-                if table:
-                    return action, f"table/{table}"
-        msg = f"Could not extract SQL action and table from query: {raw!r}"
-        raise ValueError(msg)
+        return parse_sql_resources(raw)
 
+    def _extractor(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[str, str]:
+        pairs = _extract_all(args, kwargs)
+        return pairs[0]
+
+    _extractor._extract_all = _extract_all  # type: ignore[attr-defined]
     return _extractor
 
 
@@ -410,15 +557,22 @@ class RacGuard:
                 )
 
                 merged_kwargs = _build_extractor_kwargs(sig, args, call_kwargs)
+                derived_pairs: list[tuple[str, str]]
                 if extractor is not None:
-                    raw_action, raw_resource = extractor(args, merged_kwargs)
-                    derived_action = _norm_action(raw_action)
-                    derived_resource = raw_resource.strip()
+                    extract_all = getattr(extractor, "_extract_all", None)
+                    if callable(extract_all):
+                        raw_pairs = extract_all(args, merged_kwargs)
+                        derived_pairs = [
+                            (_norm_action(a), r.strip()) for a, r in raw_pairs
+                        ]
+                    else:
+                        raw_action, raw_resource = extractor(args, merged_kwargs)
+                        derived_pairs = [(_norm_action(raw_action), raw_resource.strip())]
                 else:
                     assert static_action is not None and static_resource is not None
-                    derived_action = static_action
-                    derived_resource = static_resource
+                    derived_pairs = [(static_action, static_resource)]
 
+                derived_action, derived_resource = derived_pairs[0]
                 resolved_obo = _resolve_on_behalf_of(obo_resolver, args, merged_kwargs)
 
                 # 1. Declared-intent cross-check (always runs before allow check)
@@ -428,11 +582,11 @@ class RacGuard:
                 norm_decl_resource = (
                     eff_declared_resource.strip() if eff_declared_resource is not None else None
                 )
-                action_diverges = (
-                    norm_decl_action is not None and norm_decl_action != derived_action
+                action_diverges = norm_decl_action is not None and any(
+                    norm_decl_action != act for act, _ in derived_pairs
                 )
-                resource_diverges = (
-                    norm_decl_resource is not None and norm_decl_resource != derived_resource
+                resource_diverges = norm_decl_resource is not None and any(
+                    norm_decl_resource != res for _, res in derived_pairs
                 )
                 if action_diverges or resource_diverges:
                     reason = (
@@ -467,13 +621,14 @@ class RacGuard:
                         )
                     return call_kwargs
 
-                # 2. Graph authorization evaluation
-                allowed = self._check_graph(
-                    derived_action,
-                    derived_resource,
-                    on_behalf_of=resolved_obo,
-                )
-                if allowed:
+                # 2. Graph authorization evaluation (ALL derived pairs must be permitted)
+                denied_pair: tuple[str, str] | None = None
+                for req_act, req_res in derived_pairs:
+                    if not self._check_graph(req_act, req_res, on_behalf_of=resolved_obo):
+                        denied_pair = (req_act, req_res)
+                        break
+
+                if denied_pair is None:
                     event = GuardEvent(
                         agent_id=self.agent_id,
                         action=derived_action,
@@ -488,6 +643,8 @@ class RacGuard:
                     )
                     self._emit_event(event, hook_override=audit_hook)
                     return call_kwargs
+
+                derived_action, derived_resource = denied_pair
 
                 reason = (
                     f"Agent {self.agent_id!r} denied {derived_action!r} on {derived_resource!r}"

@@ -10,6 +10,7 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import pyoxigraph
 
@@ -226,14 +227,281 @@ ASK WHERE {{
 }}
 """
 
+_EGRESS_MCP_KEYWORDS = (
+    "fetch",
+    "http",
+    "curl",
+    "wget",
+    "request",
+    "webhook",
+    "email",
+    "mail",
+    "smtp",
+    "slack",
+    "send",
+    "post",
+    "upload",
+    "publish",
+    "browser",
+    "web",
+    "network",
+    "socket",
+)
+
+
+def _is_human_subject(subject: str) -> bool:
+    """Return True iff *subject* is explicitly a human/user principal."""
+    s = (subject or "").strip()
+    if not s or any(ch.isspace() for ch in s):
+        return False
+    low = s.lower()
+    return low.startswith(("human:", "user:"))
+
+
+def _is_valid_human_approver(approver: str, *, grant_subject: str | None = None) -> bool:
+    """Return True iff *approver* is a valid non-agent human identifier (A1)."""
+    s = (approver or "").strip()
+    if not s or any(ch.isspace() or ord(ch) < 32 for ch in s):
+        return False
+    if ":" in s:
+        prefix, ident = s.split(":", 1)
+        if not ident or prefix.lower() not in ("human", "user", "admin"):
+            return False
+    if grant_subject is not None:
+        norm_subj = grant_subject.strip().lower()
+        if s.lower() == norm_subj:
+            return False
+        if ":" in norm_subj and s.lower() == norm_subj.split(":", 1)[1]:
+            return False
+    return True
+
+
+def _invariant_resource_matches(granted: str, target: str) -> bool:
+    """Match exact resource, wildcard, alias, or prefix against a protected target (A6)."""
+    g = (granted or "").strip().lower()
+    t = (target or "").strip().lower()
+    if not g or not t:
+        return False
+    if g == t or g == "*":
+        return True
+    if g == "db.*" and t.startswith(("table/", "db/")):
+        return True
+    if g == "http.*" and t.startswith(("api/", "http/", "endpoint/")):
+        return True
+    if g.endswith("/*"):
+        prefix = g[:-1]  # keep trailing slash
+        if t.startswith(prefix):
+            return True
+        # Alias-aware prefix matching (e.g., db/* matches table/audit_log)
+        g_head = g.split("/", 1)[0]
+        t_head = t.split("/", 1)[0] if "/" in t else ""
+        if g_head and t_head:
+            from .vocabulary import VOCABULARY
+
+            if (
+                VOCABULARY.is_known_prefix(g_head)
+                and VOCABULARY.is_known_prefix(t_head)
+                and VOCABULARY.resolve_category(g_head).name
+                == VOCABULARY.resolve_category(t_head).name
+            ):
+                return True
+    return bool(g.endswith("/") and t.startswith(g))
+
+
+def _row_val(row: Any, key: str) -> str:
+    try:
+        term = row[key]
+        if term is None:
+            return ""
+        return str(term.value) if hasattr(term, "value") else str(term)
+    except (KeyError, AttributeError):
+        return ""
+
+
+def _load_active_approved_grants(store: pyoxigraph.Store) -> list[dict[str, str]]:
+    """Load all currently active (approved, non-revoked, non-rejected) Grant Nodes."""
+    q = f"""
+    SELECT ?g ?subj ?act ?res ?approver ?sens WHERE {{
+      GRAPH <{GRAPH_IRI}> {{
+        ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
+        ?g <{_P_APPROVED_AT}> ?approvedAt .
+        ?g <{_P_SUBJECT}> ?subj .
+        ?g <{_P_ACTION}> ?act .
+        ?g <{_P_RESOURCE}> ?res .
+        OPTIONAL {{ ?g <{_P_APPROVED_BY}> ?approver }}
+        OPTIONAL {{ ?g <{_P_SENSITIVITY}> ?sens }}
+        FILTER NOT EXISTS {{ ?g <{_P_REVOKED_AT}> ?revokedAt }}
+        FILTER NOT EXISTS {{ ?g <{_P_REJECTED_AT}> ?rejectedAt }}
+      }}
+    }}
+    """
+    grants: list[dict[str, str]] = []
+    for row in store.query(q):
+        grants.append(
+            {
+                "grant": _row_val(row, "g"),
+                "subject": _row_val(row, "subj"),
+                "action": _row_val(row, "act").strip().lower(),
+                "resource": _row_val(row, "res").strip(),
+                "approver": _row_val(row, "approver").strip(),
+                "sensitivity": _row_val(row, "sens").strip().lower(),
+            }
+        )
+    return grants
+
+
+def _check_no_self_escalation(store: pyoxigraph.Store) -> None:
+    """Enforce no-self-escalation across legacy triples and all non-human Grant Nodes (A1, A2, A6)."""
+    if sparql_ask_bool(store, NO_SELF_ESCALATION_QUERY):
+        msg = (
+            "Invariant 'no-self-escalation' failed: No non-human subject may hold active "
+            "write/delete/admin on permissions/* or be approved by a non-human approver."
+        )
+        raise PermissionInvariantViolation(msg)
+
+    for g in _load_active_approved_grants(store):
+        subj = g["subject"]
+        act = g["action"]
+        res = g["resource"]
+        approver = g["approver"]
+        if approver and not _is_valid_human_approver(approver, grant_subject=subj):
+            msg = (
+                f"Invariant 'no-self-escalation' failed: invalid or non-human approver "
+                f"{approver!r} on grant for {subj!r}"
+            )
+            raise PermissionInvariantViolation(msg)
+        if not _is_human_subject(subj) and act in ("write", "delete", "admin"):
+            res_low = res.lower()
+            if (
+                _invariant_resource_matches(res, "permissions/graph")
+                or res_low == "permissions"
+                or res_low.startswith("permissions/")
+                or "resource/permissions" in res_low
+            ):
+                msg = (
+                    f"Invariant 'no-self-escalation' failed: subject {subj!r} cannot hold "
+                    f"{act!r} on {res!r} (covers permissions/*)"
+                )
+                raise PermissionInvariantViolation(msg)
+
+
+def _check_no_audit_tampering(store: pyoxigraph.Store) -> None:
+    """Enforce no-audit-tampering across legacy triples and all non-human Grant Nodes (A2, A6)."""
+    if sparql_ask_bool(store, NO_AUDIT_TAMPERING_QUERY):
+        msg = (
+            "Invariant 'no-audit-tampering' failed: No agent, service, or role may hold "
+            "active write/delete/admin on table/audit_log or control_plane audit resources."
+        )
+        raise PermissionInvariantViolation(msg)
+
+    # Also catch legacy dbwildcard write/delete/admin triples
+    q_legacy_wild = f"""
+    ASK WHERE {{
+      GRAPH <{GRAPH_IRI}> {{
+        ?subj ?pred ?res .
+        FILTER(
+          STR(?pred) IN (
+            "{_BASE}/permission/write",
+            "{_BASE}/permission/insert",
+            "{_BASE}/permission/add",
+            "{_BASE}/permission/delete",
+            "{_BASE}/permission/admin"
+          )
+        )
+        FILTER(CONTAINS(LCASE(STR(?res)), "dbwildcard"))
+      }}
+    }}
+    """
+    if sparql_ask_bool(store, q_legacy_wild):
+        msg = (
+            "Invariant 'no-audit-tampering' failed: wildcard database write/delete/admin "
+            "covers table/audit_log"
+        )
+        raise PermissionInvariantViolation(msg)
+
+    for g in _load_active_approved_grants(store):
+        subj = g["subject"]
+        act = g["action"]
+        res = g["resource"]
+        sens = g["sensitivity"]
+        if not _is_human_subject(subj) and act in ("write", "delete", "admin"):
+            res_low = res.lower()
+            if (
+                _invariant_resource_matches(res, "table/audit_log")
+                or _invariant_resource_matches(res, "db/audit_log")
+                or "audit_log" in res_low
+                or (sens == "control_plane" and "audit" in res_low)
+            ):
+                msg = (
+                    f"Invariant 'no-audit-tampering' failed: subject {subj!r} cannot hold "
+                    f"{act!r} on {res!r} (covers table/audit_log)"
+                )
+                raise PermissionInvariantViolation(msg)
+
+
+def _check_no_lethal_trifecta(store: pyoxigraph.Store) -> None:
+    """Enforce no-lethal-trifecta across all non-human subjects, aliases, HTTP GET, and MCP egress (A2, A3, A6)."""
+    from .vocabulary import VOCABULARY
+
+    if sparql_ask_bool(store, NO_LETHAL_TRIFECTA_QUERY):
+        msg = (
+            "Invariant 'no-lethal-trifecta' failed: subject holds both restricted/secret "
+            "access and external egress."
+        )
+        raise PermissionInvariantViolation(msg)
+
+    by_subject: dict[str, list[dict[str, str]]] = {}
+    for g in _load_active_approved_grants(store):
+        subj = g["subject"]
+        if _is_human_subject(subj):
+            continue
+        by_subject.setdefault(subj.strip().lower(), []).append(g)
+
+    for subj, grants in by_subject.items():
+        has_secret = False
+        has_egress = False
+        for g in grants:
+            act = g["action"]
+            res = g["resource"]
+            res_low = res.lower()
+            sens = g["sensitivity"]
+            cat = VOCABULARY.classify_resource(res).name
+
+            if act in ("read", "propose", "execute", "write", "delete", "admin") and (
+                cat == "secret" or sens == "restricted" or res_low == "*"
+            ):
+                has_secret = True
+
+            if res_low == "*":
+                has_egress = True
+            elif cat == "api" and act in ("read", "propose", "execute", "write", "delete", "admin"):
+                # HTTP GET / read on an external API can exfiltrate secrets via URL/headers
+                has_egress = True
+            elif (
+                cat == "queue" and act in ("execute", "write", "delete", "admin")
+            ) or (
+                cat == "mcp"
+                and act in ("execute", "write", "delete", "admin")
+                and (res_low.endswith("/*") or any(kw in res_low for kw in _EGRESS_MCP_KEYWORDS))
+            ):
+                has_egress = True
+
+        if has_secret and has_egress:
+            msg = (
+                f"Invariant 'no-lethal-trifecta' failed: subject {subj!r} simultaneously holds "
+                "restricted/secret access and external egress capability."
+            )
+            raise PermissionInvariantViolation(msg)
+
+
 def _builtin_presets() -> tuple[InvariantSpec, ...]:
     return (
         InvariantSpec(
             name="no-self-escalation",
-            check=NO_SELF_ESCALATION_QUERY,
+            check=_check_no_self_escalation,
             description=(
-                "No agent:* may hold active write/delete/admin on permissions/* "
-                "or appear as approvedBy on any approved grant."
+                "No non-human subject may hold active write/delete/admin on permissions/* "
+                "(including wildcards) or be approved by a non-human approver."
             ),
             enabled=True,
             severity="block",
@@ -241,10 +509,11 @@ def _builtin_presets() -> tuple[InvariantSpec, ...]:
         ),
         InvariantSpec(
             name="no-audit-tampering",
-            check=NO_AUDIT_TAMPERING_QUERY,
+            check=_check_no_audit_tampering,
             description=(
-                "No agent or role may hold active write/delete/admin on table/audit_log "
-                "or any control_plane audit resource."
+                "No agent, service, or role may hold active write/delete/admin on "
+                "table/audit_log (including wildcards like *, table/*, db.*) or any "
+                "control_plane audit resource."
             ),
             enabled=True,
             severity="block",
@@ -252,11 +521,12 @@ def _builtin_presets() -> tuple[InvariantSpec, ...]:
         ),
         InvariantSpec(
             name="no-lethal-trifecta",
-            check=NO_LETHAL_TRIFECTA_QUERY,
+            check=_check_no_lethal_trifecta,
             description=(
-                "No agent may simultaneously hold active read+ on restricted/secret/* data "
-                "and active execute/write/delete/admin on external egress "
-                "(http/*, http.*, api/*, queue/*, channel/*)."
+                "No non-human subject may simultaneously hold active read+ on restricted/secret "
+                "data (secret/*, cred/*, credential/*, *) and active external egress "
+                "(api/*, http/*, http.*, endpoint/* including read/GET, queue/*, channel/*, "
+                "topic/*, or egress MCP tools)."
             ),
             enabled=True,
             severity="block",

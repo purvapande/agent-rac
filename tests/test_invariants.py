@@ -208,12 +208,14 @@ def test_no_lethal_trifecta_blocks_secret_read_plus_external_egress(
     g_secret = pg.propose_grant("exfil-bot", "read", "secret/STRIPE_KEY", proposed_by="scanner")
     pg.approve_grant(g_secret.grant_id, "human:alice")
 
-    # Step 2: read-only on http/* is allowed (not execute/write/delete/admin)
-    g_http_read = pg.propose_grant("exfil-bot", "read", "http/status.example.com", proposed_by="scanner")
-    pg.approve_grant(g_http_read.grant_id, "human:alice")
+    # Step 2: non-egress read (e.g. local table) is allowed alongside secret read
+    g_table_read = pg.propose_grant("exfil-bot", "read", "table/orders", proposed_by="scanner")
+    pg.approve_grant(g_table_read.grant_id, "human:alice")
 
-    # Step 3: adding execute/write on external egress triggers lethal trifecta + atomic rollback
+    # Step 3: adding ANY external egress (including HTTP GET/read on http/* or api/*) triggers lethal trifecta + atomic rollback
     for act, res in [
+        ("read", "http/status.example.com"),
+        ("read", "api/evil.example.com"),
         ("execute", "http/evil.example.com"),
         ("write", "http.*"),
         ("execute", "api/webhook"),

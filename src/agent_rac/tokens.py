@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import json
+import threading
 import uuid
 from datetime import UTC, datetime
 from enum import Enum
@@ -33,6 +34,33 @@ class ExpiredTokenError(CapabilityTokenError):
 
 class InvalidTokenError(CapabilityTokenError):
     """Raised when a capability token is malformed, tampered, or mismatched."""
+
+
+class ReplayTokenError(InvalidTokenError):
+    """Raised when a single-use capability token (jti) is replayed."""
+
+
+class TokenReplayCache:
+    """Thread-safe bounded cache of consumed capability token JTIs with expiry pruning."""
+
+    def __init__(self, *, max_entries: int = 10_000) -> None:
+        self._lock = threading.Lock()
+        self._seen: dict[str, float] = {}  # jti -> exp timestamp
+        self._max_entries = max(1, max_entries)
+
+    def check_and_record(self, jti: str, exp: float, *, now_ts: float) -> None:
+        """Atomically record *jti* or raise ``ReplayTokenError`` if already consumed."""
+        with self._lock:
+            expired = [k for k, v in self._seen.items() if v <= now_ts]
+            for k in expired:
+                del self._seen[k]
+            if jti in self._seen:
+                msg = f"Capability token replay detected (jti={jti!r})"
+                raise ReplayTokenError(msg)
+            if len(self._seen) >= self._max_entries:
+                oldest = min(self._seen, key=lambda k: self._seen[k])
+                del self._seen[oldest]
+            self._seen[jti] = exp
 
 
 class CapabilityTokenPayload(BaseModel):
@@ -186,6 +214,7 @@ def verify_capability_token(
     args: tuple[Any, ...] | list[Any] | None = None,
     kwargs: dict[str, Any] | None = None,
     now: datetime | float | None = None,
+    replay_cache: TokenReplayCache | None = None,
 ) -> CapabilityTokenPayload:
     """Verify a Scoped Capability Token and return its validated payload.
 
@@ -194,6 +223,7 @@ def verify_capability_token(
       - expired tokens where ``now >= exp`` (``ExpiredTokenError``)
       - mismatched ``agent_id``, ``action``, ``resource``, or ``on_behalf_of``
       - tampered call arguments whose canonical hash does not match ``args_hash``
+      - replayed JTIs when *replay_cache* is supplied (``ReplayTokenError``)
     """
     if not isinstance(token, str) or token.count(".") != 1:
         msg = "Malformed capability token: expected '<payload>.<signature>'"
@@ -260,6 +290,9 @@ def verify_capability_token(
             msg = "Capability token arguments hash mismatch (possible argument tampering)"
             raise InvalidTokenError(msg)
 
+    if replay_cache is not None:
+        replay_cache.check_and_record(payload.jti, payload.exp, now_ts=now_ts)
+
     return payload
 
 
@@ -268,6 +301,8 @@ __all__ = [
     "CapabilityTokenPayload",
     "ExpiredTokenError",
     "InvalidTokenError",
+    "ReplayTokenError",
+    "TokenReplayCache",
     "compute_args_hash",
     "issue_capability_token",
     "verify_capability_token",
