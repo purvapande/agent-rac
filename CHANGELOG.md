@@ -5,7 +5,7 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-10
 
 ### Changed
 - **Open Source / Enterprise Split**: Extracted commercial Enterprise control-plane and organizational governance features (Next.js Admin Dashboard, FastAPI Admin API / `rac serve`, Guided Onboarding Wizard, Named Owners & Multi-Level Escalation Chains, `separation-of-duties`, OIDC/JWKS SSO, Slack/Teams ChatOps, OpenTelemetry/SIEM Webhook exporters, Team Registry/RBAC, and Polyglot Tree-sitter scanner) into the private `agent-rac-enterprise` repository.
