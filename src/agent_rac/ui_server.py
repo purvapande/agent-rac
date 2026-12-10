@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import threading
+import time
 import webbrowser
 from datetime import datetime
 from http import HTTPStatus
@@ -51,6 +52,8 @@ _INDEX_HTML = _STATIC_DIR / "index.html"
 
 _GRANT_ACTION_RE = re.compile(r"^/api/grants/([^/]+)/(approve|reject|revoke|supersede|lineage)$")
 _SESSION_COOKIE = "rac_session"
+_DEFAULT_SESSION_TTL_SECONDS = 8 * 3600
+_DEFAULT_MAX_SESSIONS = 64
 
 
 def _parse_iso_dt(raw: str | None) -> datetime | None:
@@ -83,27 +86,51 @@ class _LocalUiState:
         scan_root: Path | None = None,
         auth_token: str | None = None,
         bind_host: str = "127.0.0.1",
+        approval_signer: Any = None,
+        session_ttl_seconds: float = _DEFAULT_SESSION_TTL_SECONDS,
+        max_sessions: int = _DEFAULT_MAX_SESSIONS,
     ) -> None:
         self.graph = graph
         self.approver_id = _validate_server_approver(approver_id)
         self.scan_root = scan_root
         self.auth_token = auth_token or secrets.token_urlsafe(32)
         self.bind_host = bind_host
-        self._sessions: dict[str, str] = {}  # session_id -> csrf_token
+        self.approval_signer = approval_signer
+        self.session_ttl_seconds = max(1.0, float(session_ttl_seconds))
+        self.max_sessions = max(1, int(max_sessions))
+        self._sessions: dict[str, tuple[str, float]] = {}  # session_id -> (csrf_token, expires_at)
         self._lock = threading.Lock()
+
+    def _evict_locked(self, now: float) -> None:
+        expired = [sid for sid, (_csrf, exp) in self._sessions.items() if exp <= now]
+        for sid in expired:
+            del self._sessions[sid]
+        while len(self._sessions) >= self.max_sessions:
+            oldest_sid = next(iter(self._sessions))
+            del self._sessions[oldest_sid]
 
     def create_session(self) -> tuple[str, str]:
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(32)
+        now = time.monotonic()
         with self._lock:
-            self._sessions[sid] = csrf
+            self._evict_locked(now)
+            self._sessions[sid] = (csrf, now + self.session_ttl_seconds)
         return sid, csrf
 
     def get_csrf(self, session_id: str | None) -> str | None:
         if not session_id:
             return None
+        now = time.monotonic()
         with self._lock:
-            return self._sessions.get(session_id)
+            entry = self._sessions.get(session_id)
+            if entry is None:
+                return None
+            csrf, exp = entry
+            if exp <= now:
+                del self._sessions[session_id]
+                return None
+            return csrf
 
     def revoke_session(self, session_id: str | None) -> None:
         if not session_id:
@@ -138,7 +165,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
         def _check_host(self) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
             if not host:
-                return True
+                return False
             return host in self._allowed_hosts()
 
         def _check_origin(self) -> bool:
@@ -518,6 +545,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             ttl_seconds=int(ttl) if ttl is not None else None,
                             effective_from=_parse_iso_dt(body.get("effective_from")),
                             effective_until=_parse_iso_dt(body.get("effective_until")),
+                            signer=state.approval_signer,
                         )
                         self._send_json(_serialize_grant(node))
                         return
@@ -548,6 +576,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             effective_until=_parse_iso_dt(body.get("effective_until")),
                             risk_level=body.get("risk_level"),
                             reasoning=body.get("reasoning"),
+                            signer=state.approval_signer,
                         )
                         self._send_json(_serialize_grant(node))
                         return
@@ -587,6 +616,9 @@ def create_ui_server(
     approver_id: str = "human:local-admin",
     scan_root: Path | None = None,
     auth_token: str | None = None,
+    approval_signer: Any = None,
+    session_ttl_seconds: float = _DEFAULT_SESSION_TTL_SECONDS,
+    max_sessions: int = _DEFAULT_MAX_SESSIONS,
 ) -> LocalUiServer:
     """Instantiate a ``LocalUiServer`` serving the Agent RAC local OSS UI."""
     state = _LocalUiState(
@@ -595,6 +627,9 @@ def create_ui_server(
         scan_root=scan_root,
         auth_token=auth_token,
         bind_host=host,
+        approval_signer=approval_signer,
+        session_ttl_seconds=session_ttl_seconds,
+        max_sessions=max_sessions,
     )
     handler_cls = create_ui_handler(state)
     server = LocalUiServer((host, port), handler_cls)
@@ -609,6 +644,7 @@ def serve_ui(
     port: int = 8787,
     approver_id: str = "human:local-admin",
     scan_root: Path | None = None,
+    approval_signer: Any = None,
     open_browser: bool = True,
 ) -> None:
     """Run the local Agent RAC Open Source UI until interrupted."""
@@ -618,13 +654,15 @@ def serve_ui(
         port=port,
         approver_id=approver_id,
         scan_root=scan_root,
+        approval_signer=approval_signer,
     )
     actual_port = server.server_address[1]
     base_url = f"http://{host}:{actual_port}"
-    tokenized_url = f"{base_url}/?token={server.auth_token}"
     print(f"Agent RAC Local UI (Open Source) running at {base_url}")
-    print(f"  Authenticated URL (keep private): {tokenized_url}")
+    print(f"  Session unlock token: {server.auth_token}")
     print(f"  Approver identity: {approver_id}")
+    if approval_signer is not None:
+        print(f"  Approval signing key: {approval_signer.key_id}")
     if scan_root or get_scan_root():
         print(f"  Directory Explorer sandbox root: {scan_root or get_scan_root()}")
     else:
@@ -634,7 +672,8 @@ def serve_ui(
         )
     print("  Press Ctrl+C to stop.")
     if open_browser:
-        webbrowser.open(tokenized_url)
+        # Open base URL without putting the session token in browser process arguments
+        webbrowser.open(base_url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

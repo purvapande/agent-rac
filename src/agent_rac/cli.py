@@ -247,6 +247,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     """Launch the zero-dependency embedded local Open Source UI."""
     from pathlib import Path
 
+    from .signing import Ed25519Signer
     from .ui_server import serve_ui
 
     graph = _open_graph(args.store)
@@ -255,14 +256,46 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         print(f"Error: --scan-root is not an existing directory: {scan_root}", file=sys.stderr)
         return 2
 
+    signer = Ed25519Signer(Path(args.signing_key)) if args.signing_key else None
     serve_ui(
         graph,
         host=args.host,
         port=args.port,
         approver_id=args.approver,
         scan_root=scan_root,
+        approval_signer=signer,
         open_browser=not args.no_open,
     )
+    return 0
+
+
+def _cmd_keygen(args: argparse.Namespace) -> int:
+    """Generate an Ed25519 approver keypair for cryptographically signed approvals."""
+    import os
+    from pathlib import Path
+
+    from .signing import generate_approver_keypair
+
+    priv_pem, pub_pem, key_id = generate_approver_keypair()
+    priv_path = Path(args.out_private)
+    pub_path = Path(args.out_public)
+
+    priv_path.parent.mkdir(parents=True, exist_ok=True)
+    pub_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Write private key with restrictive 0600 permissions
+    fd = os.open(priv_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(priv_pem)
+    pub_path.write_text(pub_pem, encoding="utf-8")
+
+    print(f"Generated Ed25519 approver keypair ({key_id}):")
+    print(f"  Private key (keep out of agent reach, mode 0600): {priv_path}")
+    print(f"  Public key  (share with enforcement runtime):     {pub_path}")
+    print("\nEnable enforcement-time signature verification:")
+    print(f"  export AGENT_RAC_TRUSTED_APPROVER_PUBKEYS={pub_path.resolve()}")
+    print("\nSign approvals in local UI:")
+    print(f"  rac ui --signing-key {priv_path.resolve()}")
     return 0
 
 
@@ -413,11 +446,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Human approver ID recorded on local UI approvals (default: human:local-admin).",
     )
     p_ui.add_argument(
+        "--signing-key",
+        default=None,
+        help="Optional Ed25519 private key PEM path to cryptographically sign approvals.",
+    )
+    p_ui.add_argument(
         "--no-open",
         action="store_true",
         help="Do not automatically open the browser on startup.",
     )
     p_ui.set_defaults(func=_cmd_ui)
+
+    # rac keygen
+    p_kg = subparsers.add_parser(
+        "keygen",
+        help="Generate an Ed25519 approver keypair for cryptographically signed approvals.",
+    )
+    p_kg.add_argument(
+        "--out-private",
+        default="rac-approver-private.pem",
+        help="Destination path for Ed25519 private key PEM (mode 0600).",
+    )
+    p_kg.add_argument(
+        "--out-public",
+        default="rac-approver-public.pem",
+        help="Destination path for Ed25519 public key PEM.",
+    )
+    p_kg.set_defaults(func=_cmd_keygen)
 
     return parser
 

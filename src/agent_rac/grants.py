@@ -52,6 +52,9 @@ P_RISK_LEVEL = f"{_GP}/riskLevel"
 P_EVIDENCE = f"{_GP}/evidence"
 P_REASONING = f"{_GP}/reasoning"
 P_SENSITIVITY = f"{_GP}/sensitivity"
+P_APPROVAL_SIGNATURE = f"{_GP}/approvalSignature"
+P_APPROVAL_KEY_ID = f"{_GP}/approvalKeyId"
+P_APPROVED_EFFECTIVE_UNTIL = f"{_GP}/approvedEffectiveUntil"
 
 
 class GrantStatus(StrEnum):
@@ -94,7 +97,33 @@ class GrantNode(BaseModel):
     evidence: str | None = None
     reasoning: str | None = None
     sensitivity: str | None = None
+    approval_signature: str | None = None
+    approval_key_id: str | None = None
+    approved_effective_until: datetime | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def verify_signature(self, trusted_keys: dict[str, Any]) -> bool:
+        """Verify this grant's Ed25519 approval signature against *trusted_keys*."""
+        if not self.approval_signature or not self.approved_by or self.approved_at is None:
+            return False
+        from .signing import canonical_approval_payload, verify_approval_signature
+
+        payload = canonical_approval_payload(
+            grant_id=self.grant_id,
+            subject=self.subject,
+            action=self.action,
+            resource=self.resource,
+            approved_by=self.approved_by,
+            approved_at=self.approved_at,
+            effective_from=self.effective_from,
+            approved_effective_until=self.approved_effective_until,
+        )
+        return verify_approval_signature(
+            payload,
+            self.approval_signature,
+            trusted_keys=trusted_keys,
+            key_id=self.approval_key_id,
+        )
 
     def status_as_of(self, at: datetime) -> GrantStatus | None:
         """Return this grant's status at timestamp *at*, or None if not yet proposed."""
@@ -342,6 +371,7 @@ class GrantStore:
         effective_until: datetime | None = None,
         ttl_seconds: int | None = None,
         approved_at: datetime | None = None,
+        signer: Any = None,
     ) -> GrantNode:
         """Approve a proposed grant (append-only, never deletes triples)."""
         approver = _validate_human_approver(approver_id)
@@ -386,6 +416,46 @@ class GrantStore:
                 pyoxigraph.Quad(
                     g_node, pyoxigraph.NamedNode(P_EFFECTIVE_UNTIL), _dt_lit(eff_until), graph_node
                 )
+            )
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node,
+                    pyoxigraph.NamedNode(P_APPROVED_EFFECTIVE_UNTIL),
+                    _dt_lit(eff_until),
+                    graph_node,
+                )
+            )
+
+        eff_signer = signer or self._graph._approval_signer
+        if eff_signer is not None:
+            from .signing import canonical_approval_payload
+
+            payload = canonical_approval_payload(
+                grant_id=existing.grant_id,
+                subject=existing.subject,
+                action=existing.action,
+                resource=existing.resource,
+                approved_by=approver,
+                approved_at=now,
+                effective_from=eff_from,
+                approved_effective_until=eff_until,
+            )
+            sig_b64 = eff_signer.sign(payload)
+            quads.extend(
+                [
+                    pyoxigraph.Quad(
+                        g_node,
+                        pyoxigraph.NamedNode(P_APPROVAL_SIGNATURE),
+                        _lit(sig_b64),
+                        graph_node,
+                    ),
+                    pyoxigraph.Quad(
+                        g_node,
+                        pyoxigraph.NamedNode(P_APPROVAL_KEY_ID),
+                        _lit(eff_signer.key_id),
+                        graph_node,
+                    ),
+                ]
             )
 
         self._add_quads_atomic(quads, check_invariants=True)
@@ -488,6 +558,7 @@ class GrantStore:
         reasoning: str | None = None,
         sensitivity: SensitivityLevel | str | None = None,
         at: datetime | None = None,
+        signer: Any = None,
     ) -> GrantNode:
         """Close *grant_id* and append a new approved Grant Node with ``supersedes`` link.
 
@@ -647,6 +718,14 @@ class GrantStore:
                     graph_node,
                 )
             )
+            quads.append(
+                pyoxigraph.Quad(
+                    new_node,
+                    pyoxigraph.NamedNode(P_APPROVED_EFFECTIVE_UNTIL),
+                    _dt_lit(eff_until),
+                    graph_node,
+                )
+            )
         if existing.evidence:
             quads.append(
                 pyoxigraph.Quad(
@@ -665,6 +744,37 @@ class GrantStore:
                 pyoxigraph.Quad(
                     new_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(new_sens), graph_node
                 )
+            )
+        eff_signer = signer or self._graph._approval_signer
+        if eff_signer is not None:
+            from .signing import canonical_approval_payload
+
+            payload = canonical_approval_payload(
+                grant_id=new_id,
+                subject=existing.subject,
+                action=new_action,
+                resource=new_resource,
+                approved_by=approver,
+                approved_at=now,
+                effective_from=eff_from,
+                approved_effective_until=eff_until,
+            )
+            sig_b64 = eff_signer.sign(payload)
+            quads.extend(
+                [
+                    pyoxigraph.Quad(
+                        new_node,
+                        pyoxigraph.NamedNode(P_APPROVAL_SIGNATURE),
+                        _lit(sig_b64),
+                        graph_node,
+                    ),
+                    pyoxigraph.Quad(
+                        new_node,
+                        pyoxigraph.NamedNode(P_APPROVAL_KEY_ID),
+                        _lit(eff_signer.key_id),
+                        graph_node,
+                    ),
+                ]
             )
         self._add_quads_atomic(quads, check_invariants=True)
         created = self.get_grant(new_id)
@@ -764,6 +874,11 @@ class GrantStore:
                     evidence=(props.get(P_EVIDENCE) or [None])[0],
                     reasoning=(props.get(P_REASONING) or [None])[0],
                     sensitivity=(props.get(P_SENSITIVITY) or [None])[0],
+                    approval_signature=(props.get(P_APPROVAL_SIGNATURE) or [None])[0],
+                    approval_key_id=(props.get(P_APPROVAL_KEY_ID) or [None])[0],
+                    approved_effective_until=_parse_dt(
+                        (props.get(P_APPROVED_EFFECTIVE_UNTIL) or [None])[0]
+                    ),
                 )
             )
         out.sort(key=lambda g: g.proposed_at, reverse=True)
@@ -856,10 +971,13 @@ class GrantStore:
         t: datetime,
     ) -> bool:
         norm_subject = _normalize_subject(subject)
+        require_signed, trusted_keys = self._graph._resolve_signature_policy()
         for g in self._hydrate_grants():
             if g.subject != norm_subject:
                 continue
             if not g.is_active_at(t):
+                continue
+            if require_signed and not g.verify_signature(trusted_keys):
                 continue
             if not action_satisfies(g.action, action):
                 continue
@@ -880,6 +998,8 @@ class GrantStore:
 
         - Only ``approved`` grants with ``effectiveFrom <= t < effectiveUntil`` qualify.
         - ``proposed``, ``rejected``, ``revoked``, and expired grants always return ``False``.
+        - When ``trusted_approver_keys`` or ``require_signed_approvals=True`` is configured,
+          unsigned or tampered grants are ignored and return ``False``.
         - When ``on_behalf_of`` is specified, both the agent AND the delegating user
           must hold active access to the resource (intersection / least privilege).
         """
@@ -900,8 +1020,11 @@ class GrantStore:
 
 __all__ = [
     "P_ACTION",
+    "P_APPROVAL_KEY_ID",
+    "P_APPROVAL_SIGNATURE",
     "P_APPROVED_AT",
     "P_APPROVED_BY",
+    "P_APPROVED_EFFECTIVE_UNTIL",
     "P_EFFECTIVE_FROM",
     "P_EFFECTIVE_UNTIL",
     "P_EVIDENCE",

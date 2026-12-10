@@ -194,10 +194,31 @@ class PermissionGraph:
         store_path: str | Path | None = None,
         store_url: str | None = None,
         audit_model: type[Any] | None = None,
+        trusted_approver_keys: Any = None,
+        require_signed_approvals: bool | None = None,
+        approval_signer: Any = None,
     ) -> None:
         self._store_path = store_path
         self._store_url = store_url
         self._audit_model = audit_model
+        self._trusted_approver_keys_arg = trusted_approver_keys
+        self._require_signed_approvals_arg = require_signed_approvals
+        self._approval_signer = approval_signer
+
+    def _resolve_signature_policy(self) -> tuple[bool, dict[str, Any]]:
+        """Return ``(require_signed, trusted_keys_map)`` honoring explicit args and env."""
+        from .signing import load_trusted_public_keys_from_env, parse_trusted_public_keys
+
+        if self._trusted_approver_keys_arg is not None:
+            keys = parse_trusted_public_keys(self._trusted_approver_keys_arg)
+        else:
+            keys = load_trusted_public_keys_from_env()
+
+        if self._require_signed_approvals_arg is not None:
+            require = bool(self._require_signed_approvals_arg)
+        else:
+            require = bool(keys)
+        return require, keys
 
     def _ensure_store(self) -> None:
         if PermissionGraph._store is not None:

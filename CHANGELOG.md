@@ -5,13 +5,26 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-10
+
+### Added & Security
+- **Ed25519 Cryptographically Signed Approvals (`agent_rac.signing`, `agent_rac.grants`, `agent_rac.graph`, `agent_rac.cli`)**:
+  - Added asymmetric Ed25519 approval signing (`Ed25519Signer`, pluggable `ApprovalSigner` protocol, `generate_approver_keypair`, `rac keygen`) so the human approver holds a private key outside the agent's reach while enforcement (`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`) verifies approvals using only the trusted public key(s) (`trusted_approver_keys` or `AGENT_RAC_TRUSTED_APPROVER_PUBKEYS`).
+  - Persists `approvalSignature`, `approvalKeyId`, and `approvedEffectiveUntil` on RDF Grant Nodes; when trusted public keys are configured, any unsigned approval, approval signed by an untrusted key, or grant tampered with directly in Oxigraph is ignored (`DENY`) by enforcement.
+  - Added `--signing-key <pem-path>` to `rac ui`.
+- **Local UI Session & Token Hygiene (`agent_rac.ui_server`, `ui_static/index.html`)**:
+  - Added session TTL expiration (8h default) and bounded session table eviction (`max_sessions=64`).
+  - Rejected requests with a missing `Host` header (`403 Forbidden`).
+  - Stopped passing `?token=` in `webbrowser.open()` process arguments (opens the bare local URL and prompts in the unlock modal).
+  - Clarified UI lock-screen copy to accurately describe browser/cross-origin protection vs. Ed25519 signed approvals for local-agent isolation.
+
 ## [0.2.3] - 2026-12-10
 
 ### Security
-- **Hardened Embedded Local UI (`agent_rac.ui_server`, `ui_static/index.html`)**:
-  - Removed `approver_id` acceptance from request bodies (`approve`, `reject`, `revoke`, `supersede`); all mutations are strictly attributed to the server-side human `approver_id` validated at startup (never `agent:*`).
-  - Added mandatory 256-bit CSPRNG per-session bootstrap token (printed only to the human operator's terminal, never exposed in unauthenticated `GET /` HTML) exchanged via `GET /?token=...` or `POST /api/auth/unlock` for an `HttpOnly; SameSite=Strict` session cookie plus a session-bound `X-RAC-CSRF` header required on all browser `POST` mutations.
-  - Added strict loopback `Host` allow-list and same-origin `Origin` validation to block DNS rebinding and cross-site request forgery.
+- **Hardened Embedded Local UI against Browsers & Cross-Origin Requests (`agent_rac.ui_server`, `ui_static/index.html`)**:
+  - Removed `approver_id` acceptance from request bodies (`approve`, `reject`, `revoke`, `supersede`); all mutations are attributed to the server-side human `approver_id` validated at startup (never `agent:*`).
+  - Added 256-bit CSPRNG per-session token exchanged for an `HttpOnly; SameSite=Strict` session cookie plus a session-bound `X-RAC-CSRF` header required on browser `POST` mutations.
+  - Added loopback `Host` allow-list and same-origin `Origin` validation to block DNS rebinding and CSRF.
 
 ## [0.2.2] - 2026-12-10
 
