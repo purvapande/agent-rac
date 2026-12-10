@@ -345,9 +345,10 @@ def test_d1_d2_d4_sql_dollar_quotes_select_into_and_escape_identifiers() -> None
     assert ("write", "table/evil_copy") in pairs
     assert ("read", "table/secrets") in pairs
 
-    # D4: Unicode escape identifiers and doubled-quote identifiers fail closed
-    with pytest.raises(ValueError, match="Disallowed SQL quoting"):
-        parse_sql_resources('SELECT * FROM U&"\\0073ecrets"')
+    # D4: Unicode escape identifiers are decoded by PostgreSQL's own lexer (round 4: pglast),
+    # so the real table name is reported instead of being hidden.
+    assert ("read", "table/secrets") in parse_sql_resources('SELECT * FROM U&"\\0073ecrets"')
+    # Doubled-quote identifiers yield a table name with a quote character: fail closed.
     with pytest.raises(ValueError, match="Disallowed SQL quoting"):
         parse_sql_resources('SELECT * FROM "a""b"')
 
