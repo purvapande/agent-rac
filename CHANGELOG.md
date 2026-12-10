@@ -5,6 +5,22 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security (Round 4: fail closed on unrecognised input)
+- **SQL (`guard`)**: SQL is parsed with PostgreSQL's own parser (`pglast`, new dependency). Unparseable input, unknown statement types, dollar-quoted strings, MySQL executable comments, and dangerous functions (`pg_*`, `lo_*`, `dblink*`, `EXEC`, `OPENQUERY`, ...) are denied. CTE shadowing, multi-table `TRUNCATE`, and `DELETE ... USING ... RETURNING` report every table (F1, F3, B1, B2, B3).
+- **MCP proxy (`mcp_proxy`)**: candidate resources combine most-restrictive, so `approval_required` is never overridden by a broader grant (E1). One bad message yields a JSON-RPC error instead of killing `run_stdio` (E4). Deep JSON, transport timeouts, and non-ASCII tokens fail closed (B21).
+- **Tool modes (`hierarchy`, `grants`)**: only an exact read-verb allowlist with no compound names classifies as read, and tool modes come only from approved (signed, when required) grants (E3).
+- **Resource keys and sensitivity**: control characters, surrogates, encoded traversal, empty segments, and non-canonical categories are denied instead of raising or normalising (E4, E12). Sensitive-name matching is normalised and extended; the UI now describes exclusion as best-effort (E8, C8). Built-in categories cannot be redefined (B27).
+- **Network (`netsafety`, new)**: inet_aton-style IPv4 forms, IPv6-mapped addresses, wildcard DNS services, and internal suffixes are rejected in egress compilation and URL derivation (E9, F2, C12). URLs with backslashes or userinfo, remote `file://` hosts, and UNC paths are rejected (E13, F4). Internal hosts are denied by default in the guard and proxy; `extract_http_resource(..., allow_internal_hosts=True)` opts back in.
+- **Compiler**: three-part and system-schema table names are rejected, DDL starts with `\set ON_ERROR_STOP on`, the revoke loop no longer skips `pg`-prefixed user schemas and also revokes schema, sequence, routine, and column privileges, Docker mounts refuse directories that contain sensitive files, only canonical `code/` resources mount, and role digests are 64 bits (E2, E5, E6, E7, E10).
+- **Grants integrity**: approvers must pass `execution_mode` explicitly and never inherit the proposer's mode or risk; the UI defaults to `require_human_approval` for write and above and for MCP/API execute (E14). Invalid or duplicate stored fields deny (C13). Watermark deletion, zeroing, rollback, and directory paths fail closed (B12, cold start). Proposals per subject are capped and evaluation no longer scans proposals (E11). Invariants match broader protected names and count only active grants (B14, B26). A locked store returns 503 (B17). The replay cache never evicts live entries (B25). Strict human approver ids, no self-approval, and store-assigned provenance.
+- **LangChain (`integrations.frameworks`)**: `batch`, `stream`, `transform`, and direct `func`/`coroutine` calls are checked (B20).
+
+### Changed (breaking)
+- `approve_grant()` and `edit_and_supersede_grant()` require `execution_mode`.
+- Approver ids must match `human:[a-z0-9][a-z0-9._-]{0,63}` and must not name bots or agents. Proposers cannot claim a `human:` identity.
+
 ## [0.3.1] - 2026-12-10
 
 ### Security
