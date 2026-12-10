@@ -231,6 +231,7 @@ Point your MCP client at `rac mcp-proxy` instead of the raw server:
 
 | Command | Purpose |
 | --- | --- |
+| `rac ui [--port 8787] [--scan-root <dir>]` | Launch the zero-dependency embedded Local UI (**Guided Onboarding Wizard**, Approval Queue, Active Grants, and History & Time-Travel Simulator). |
 | `rac init [scope] [--agent <id>]` | Zero-to-policy initialization: scans a mapped directory, stages `proposed` grants, exports `rac.yaml`, and prints Shadow Mode proxy commands. |
 | `rac scan <scope> --agent <id>` | Scan Python, SQL, MCP configs, and secrets; stage `proposed` grants; optionally write `rac.yaml` and `rac-risk-report.md`. |
 | `rac check --agent <id> --action <act> --resource <res>` | Evaluate access (exits `0` on allow, `1` on deny). Supports `--on-behalf-of` and `--at <ISO-8601>`. |
@@ -241,6 +242,7 @@ Point your MCP client at `rac mcp-proxy` instead of the raw server:
 
 ```bash
 # Examples
+rac ui --scan-root ./my_agent_repo
 rac check --agent billing-bot --action read --resource table/orders --on-behalf-of user:alice --at 2026-06-01T12:00:00Z
 rac history --subject agent:billing-bot --as-of 2026-06-01T12:00:00Z
 rac export --out rac.yaml
@@ -340,28 +342,31 @@ Run automated permission discovery and PR risk comments on every pull request:
 | `PERMISSION_STORE_URL` | Remote Oxigraph HTTP SPARQL endpoint (takes precedence over `OXIGRAPH_STORE_PATH`). | *(unset)* |
 | `OXIGRAPH_STORE_PATH` | Local directory for embedded Oxigraph store. | `/data/oxigraph` |
 | `IRI_BASE_URL` | Base IRI namespace for RDF permission graph nodes. | `urn:agent-rac` |
+| `AGENT_RAC_SCAN_ROOT` | Optional sandbox root directory enabling the Directory Explorer in `rac ui`. | *(unset — disabled)* |
 | `AGENT_RAC_AUDIT_JSONL_PATH` | Optional JSONL file path for automatic `rac mcp-proxy` audit telemetry. | *(unset)* |
 
 ---
 
 ## Open Source vs. Enterprise Edition
 
-This repository (`agent-rac`) is the **Apache 2.0 Open Source** core engine. **Agent RAC Enterprise** builds on top of this engine with organizational governance, UI control planes, and compliance integrations:
+This repository (`agent-rac`) is the **Apache 2.0 Open Source** core engine + embedded local UI (`rac ui`). **Agent RAC Enterprise** builds on top of this engine with multi-user organizational governance, SSO, ChatOps, and compliance integrations:
 
 | Capability | Open Source (Apache 2.0) | Enterprise Edition |
 | --- | --- | --- |
 | Temporal RDF Permission Graph & Time-Travel (`can_act`, `rac history`) | Included | Included |
+| Embedded Local UI (`rac ui`): Approval Queue, Active Grants, Time-Travel Simulator | Included (single-user) | Included (multi-user) |
+| 4-Step Guided Onboarding Wizard (9-Category Tool Catalog, Directory Explorer, Sample Agent) | Included | Included |
 | Python `@rac.guard` SDK & HMAC-SHA256 Capability Tokens | Included | Included |
 | Drop-in `rac mcp-proxy` (`enforce`, `shadow`, `--auto-propose`) | Included | Included |
 | Core Safety Invariants (`no-self-escalation`, `no-audit-tampering`, `no-lethal-trifecta`) | Included | Included |
 | Agent Framework Adapters (LangGraph, CrewAI, ADK, OpenAI, PydanticAI) | Included | Included |
 | `rac.yaml` Policy-as-Code & Python/SQL/MCP Scanner | Included | Included |
 | Local JSONL Audit Sink | Included | Included |
-| Next.js Admin Dashboard & FastAPI Control Plane (`rac serve`) | — | Enterprise |
-| Guided Onboarding Wizard & 9-Category Tool Catalog | — | Enterprise |
-| Named Owners, Multi-Level Escalation Chains & SLA Timers | — | Enterprise |
-| Separation-of-Duties Invariant & Strict Owner Enforcement | — | Enterprise |
-| Enterprise SSO (OIDC / JWKS) & Multi-Team RBAC (`team_registry`) | — | Enterprise |
+| Multi-User Next.js Control Plane & FastAPI Admin API (`rac serve`) | — | Enterprise |
+| Multi-Team RBAC (`Teams`, `Users`, `User Types`, `Resource Groups`) | — | Enterprise |
+| Named Owners, Multi-Level Escalation Chains (`L1 → L2 → L3`) & SLA Timers | — | Enterprise |
+| Separation-of-Duties Invariant & Strict Owner Approval | — | Enterprise |
+| Enterprise SSO (OIDC / JWKS) | — | Enterprise |
 | Slack & Microsoft Teams Interactive ChatOps Approvals | — | Enterprise |
 | OpenTelemetry & Signed SIEM Webhook Exporters | — | Enterprise |
 | Polyglot Tree-sitter AST Scanner (TS/JS, Go, Java, Rust, C#, HCL, Bash) | — | Enterprise |

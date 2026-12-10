@@ -5,6 +5,12 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-10
+
+### Added
+- **Embedded Local Open Source UI (`rac ui`)**: Zero-dependency local web console (no Node.js or FastAPI required) featuring the **Approval Queue** (Approve with TTL / Reject + live SPARQL invariant feedback), **Active Grants** (search & Revoke), and **History & Time-Travel Simulator** (`can_act` at any timestamp + `supersedes` lineage viewer).
+- **4-Step Guided Onboarding Wizard (`agent_rac.onboarding`, `rac ui`)**: Includes the 9-category Tool Catalog (Email, Supabase/DB, Slack, Calendar, Docs, CRM, GitHub, Stripe, Web/HTTP) with Read-Only / Draft-Only presets and toxic-combo warnings, sandboxed allow-list Directory Explorer (`--scan-root` / `AGENT_RAC_SCAN_ROOT`), 1-click Sample Agent (`billing-bot`), and copy-paste MCP / Python SDK snippets.
+
 ## [0.2.1] - 2026-12-10
 
 ### Changed

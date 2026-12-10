@@ -1,0 +1,1083 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent RAC — Local Permission Console (Open Source)</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --border: #263245;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a855f7;
+      --radius: 10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 7px 13px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover { background: #293548; border-color: #3b4c68; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.success { background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.45); color: #34d399; }
+    button.success:hover { background: rgba(16, 185, 129, 0.25); }
+    button.danger { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.4); color: #f87171; }
+    button.danger:hover { background: rgba(239, 68, 68, 0.22); }
+    button.sm { padding: 4px 9px; font-size: 12px; }
+    input, select, textarea {
+      font-family: inherit;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 13px;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    code, pre { font-family: var(--mono); }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      background: rgba(17, 24, 39, 0.9);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .header-inner {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-logo {
+      width: 32px; height: 32px; border-radius: 8px;
+      background: linear-gradient(135deg, #6366f1, #10b981);
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 14px; color: #fff;
+    }
+    .brand h1 { font-size: 16px; font-weight: 700; }
+    .brand .tag {
+      font-size: 11px; padding: 2px 7px; border-radius: 999px;
+      background: rgba(99, 102, 241, 0.16); color: #a5b4fc;
+      border: 1px solid rgba(99, 102, 241, 0.35);
+    }
+    .header-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    main { max-width: 1200px; margin: 0 auto; padding: 20px; }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .stat-card .label { font-size: 12px; color: var(--muted); }
+    .stat-card .val { font-size: 24px; font-weight: 700; margin-top: 2px; }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 10px 16px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .tab-btn:hover { background: transparent; color: var(--text); }
+    .tab-btn.active { color: #fff; border-bottom-color: var(--accent); }
+
+    .banner {
+      padding: 12px 14px;
+      border-radius: 8px;
+      margin-bottom: 14px;
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .banner.error { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    .banner.success { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+    .banner.warn { background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fcd34d; }
+    .hidden { display: none !important; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .card-header {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 10px; margin-bottom: 12px; flex-wrap: wrap;
+    }
+    .grant-item {
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.65);
+      border-radius: 9px;
+      padding: 13px 15px;
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .grant-meta { flex: 1; min-width: 260px; }
+    .grant-title {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font-size: 14px; font-weight: 600;
+    }
+    .grant-sub { font-size: 12px; color: var(--muted); margin-top: 5px; }
+    .grant-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .badge.low { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .badge.medium { background: rgba(99, 102, 241, 0.18); color: #a5b4fc; }
+    .badge.high { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .badge.critical { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+    .badge.proposed { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+    .badge.approved { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .badge.rejected { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+    .badge.revoked { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+
+    .mono-pill {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--surface-2);
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 40px 20px;
+      color: var(--muted);
+    }
+    .empty-state h3 { color: var(--text); margin-bottom: 6px; font-size: 15px; }
+
+    .sim-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed; inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      display: flex; align-items: center; justify-content: center;
+      z-index: 50; padding: 16px;
+    }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      width: 100%;
+      max-width: 860px;
+      max-height: 90vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .modal-body { padding: 18px 20px; overflow-y: auto; flex: 1; }
+    .modal-footer {
+      padding: 14px 20px;
+      border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+
+    .stepper { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    .step-pill {
+      font-size: 12px; padding: 4px 10px; border-radius: 999px;
+      background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
+    }
+    .step-pill.active { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; border-color: var(--accent); }
+    .step-pill.done { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.4); }
+
+    .tool-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+      gap: 10px;
+    }
+    .tool-card {
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.7);
+      border-radius: 9px;
+      padding: 12px;
+    }
+    .tool-card h4 { font-size: 14px; margin-bottom: 3px; display: flex; justify-content: space-between; }
+    .tool-card p { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+    .func-row {
+      display: flex; align-items: flex-start; gap: 7px;
+      font-size: 12px; padding: 4px 0; cursor: pointer;
+    }
+    .func-row input { margin-top: 2px; }
+    .dir-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 13px;
+    }
+    .dir-row:last-child { border-bottom: none; }
+    pre.snippet {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 12px;
+      overflow-x: auto;
+      margin-top: 6px;
+      margin-bottom: 12px;
+      color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-logo">R</div>
+        <h1>Agent RAC</h1>
+        <span class="tag">Open Source · Local UI</span>
+      </div>
+      <div class="header-actions">
+        <button onclick="loadSampleAgent()">Load Sample Agent</button>
+        <button onclick="openProposeModal()">+ Propose Grant</button>
+        <button class="primary" onclick="openWizard()">+ Onboard Agent</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div id="banner" class="banner hidden"></div>
+
+    <div class="stats">
+      <div class="stat-card">
+        <div class="label">Pending Proposals</div>
+        <div class="val" id="stat-proposed" style="color: var(--amber)">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">Active Grants</div>
+        <div class="val" id="stat-approved" style="color: var(--green)">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">Revoked / Rejected</div>
+        <div class="val" id="stat-closed" style="color: var(--muted)">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">Unique Agents</div>
+        <div class="val" id="stat-agents">0</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="queue" onclick="switchTab('queue')">Approval Queue</button>
+      <button class="tab-btn" data-tab="active" onclick="switchTab('active')">Active Grants</button>
+      <button class="tab-btn" data-tab="history" onclick="switchTab('history')">History &amp; Time-Travel</button>
+    </div>
+
+    <!-- Approval Queue -->
+    <section id="tab-queue">
+      <div id="queue-list"></div>
+    </section>
+
+    <!-- Active Grants -->
+    <section id="tab-active" class="hidden">
+      <div class="card-header">
+        <input id="active-filter" placeholder="Filter by agent or resource..." oninput="renderActive()" style="min-width: 260px;" />
+        <button class="sm" onclick="refreshAll()">Refresh</button>
+      </div>
+      <div id="active-list"></div>
+    </section>
+
+    <!-- History & Time-Travel -->
+    <section id="tab-history" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <strong>Time-Travel Access Simulator</strong>
+            <div style="font-size:12px;color:var(--muted);">Evaluate deterministic <code>can_act()</code> at any past or present timestamp.</div>
+          </div>
+        </div>
+        <div class="sim-grid">
+          <div class="field">
+            <label>Agent ID</label>
+            <input id="sim-agent" placeholder="agent:billing-bot" />
+          </div>
+          <div class="field">
+            <label>Action</label>
+            <select id="sim-action">
+              <option value="read">read</option>
+              <option value="propose">propose</option>
+              <option value="execute">execute</option>
+              <option value="write">write</option>
+              <option value="delete">delete</option>
+              <option value="admin">admin</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Resource</label>
+            <input id="sim-resource" placeholder="table/orders" />
+          </div>
+          <div class="field">
+            <label>Timestamp (optional ISO-8601)</label>
+            <input id="sim-at" placeholder="2026-12-10T12:00:00Z" />
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <button class="primary" onclick="runSimulation()">Check Access</button>
+          <div id="sim-result" style="font-size:13px;font-weight:600;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <strong>Append-Only Grant Ledger</strong>
+          <input id="history-filter" placeholder="Filter by agent or resource..." oninput="renderHistory()" />
+        </div>
+        <div id="history-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Guided Onboarding Wizard Modal -->
+  <div id="wizard-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <strong>Guided Agent Onboarding Wizard</strong>
+          <div style="font-size:12px;color:var(--muted);">Default-deny: only explicitly mapped tools &amp; directories can be proposed.</div>
+        </div>
+        <button class="sm" onclick="closeWizard()">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="stepper">
+          <span class="step-pill" id="sp-1">1. Agent</span>
+          <span class="step-pill" id="sp-2">2. Tool Catalog</span>
+          <span class="step-pill" id="sp-3">3. Directory Explorer</span>
+          <span class="step-pill" id="sp-4">4. Review &amp; Connect</span>
+        </div>
+
+        <!-- Step 1 -->
+        <div id="wiz-step-1">
+          <div class="field" style="max-width:420px;margin-bottom:14px;">
+            <label>Agent Identifier</label>
+            <input id="wiz-agent-id" placeholder="e.g. billing-bot or support-agent" />
+          </div>
+          <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">
+            Choose what your agent is allowed to access in Steps 2 &amp; 3. Everything starts as <code>status="proposed"</code> — nothing executes until you approve it.
+          </p>
+          <div class="card" style="background:rgba(99,102,241,0.08);border-color:rgba(99,102,241,0.3);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+              <div>
+                <strong>Just exploring?</strong>
+                <div style="font-size:12px;color:var(--muted);">Stage a realistic 5-grant <code>billing-bot</code> demo (including a Lethal Trifecta pair to test the invariant).</div>
+              </div>
+              <button class="primary sm" onclick="loadSampleFromWizard()">Load Sample Agent</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 2 -->
+        <div id="wiz-step-2" class="hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
+            <div style="font-size:13px;color:var(--muted);">Select specific functions this agent may call (separate from what your org's tools support):</div>
+            <div style="display:flex;gap:6px;">
+              <button class="sm" onclick="applyPreset('read_only')">Preset: Read-Only</button>
+              <button class="sm" onclick="applyPreset('draft_only')">Preset: Draft-Only</button>
+              <button class="sm" onclick="applyPreset('clear')">Clear</button>
+            </div>
+          </div>
+          <div id="wiz-warnings" class="banner warn hidden"></div>
+          <div id="wiz-tool-grid" class="tool-grid"></div>
+        </div>
+
+        <!-- Step 3 -->
+        <div id="wiz-step-3" class="hidden">
+          <div id="wiz-dir-disabled" class="banner warn hidden">
+            Directory Explorer is disabled by default (deny-by-default). Restart with <code>rac ui --scan-root ./your-repo</code> or set <code>AGENT_RAC_SCAN_ROOT</code> to browse and scan local directories.
+          </div>
+          <div id="wiz-dir-enabled" class="hidden">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+              <div>
+                <span style="font-size:12px;color:var(--muted);">Current path:</span>
+                <code id="wiz-cwd" class="mono-pill">.</code>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button class="sm" onclick="browseDir('')">Root</button>
+                <button class="sm primary" onclick="scanSelectedDirs()">Scan Mapped Directories (<span id="wiz-dir-count">0</span>)</button>
+              </div>
+            </div>
+            <div id="wiz-dir-list" class="card" style="padding:0;max-height:220px;overflow-y:auto;"></div>
+            <div id="wiz-scan-results" style="margin-top:12px;"></div>
+          </div>
+        </div>
+
+        <!-- Step 4 -->
+        <div id="wiz-step-4" class="hidden">
+          <div id="wiz-review-before">
+            <p style="font-size:13px;color:var(--muted);margin-bottom:10px;">
+              Ready to stage <strong id="wiz-total-count">0</strong> proposed grant(s) for <code id="wiz-review-agent" class="mono-pill"></code>:
+            </p>
+            <div id="wiz-review-list" style="max-height:260px;overflow-y:auto;"></div>
+          </div>
+          <div id="wiz-review-done" class="hidden">
+            <div class="banner success">Staged proposals! Review &amp; approve them in the Approval Queue, then connect your agent:</div>
+            <strong style="font-size:13px;">MCP Client Config (Shadow + Auto-Propose)</strong>
+            <pre id="snip-mcp" class="snippet"></pre>
+            <strong style="font-size:13px;">CLI: Shadow Mode → Enforce Mode</strong>
+            <pre id="snip-cli" class="snippet"></pre>
+            <strong style="font-size:13px;">Python SDK (@rac.guard / Framework Adapters)</strong>
+            <pre id="snip-py" class="snippet"></pre>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="wiz-back" onclick="wizNav(-1)">Back</button>
+        <div style="display:flex;gap:8px;">
+          <button id="wiz-next" class="primary" onclick="wizNav(1)">Next</button>
+          <button id="wiz-stage" class="primary hidden" onclick="stageOnboarding()">Stage Proposed Grants</button>
+          <button id="wiz-finish" class="primary hidden" onclick="closeWizard()">Go to Approval Queue</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Propose Grant Modal -->
+  <div id="propose-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:520px;">
+      <div class="modal-header">
+        <strong>Propose Permission Grant</strong>
+        <button class="sm" onclick="closeProposeModal()">Close</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="field"><label>Agent ID</label><input id="prop-subject" placeholder="agent:billing-bot" /></div>
+        <div class="field">
+          <label>Action</label>
+          <select id="prop-action">
+            <option value="read">read</option><option value="propose">propose</option>
+            <option value="execute">execute</option><option value="write">write</option>
+            <option value="delete">delete</option><option value="admin">admin</option>
+          </select>
+        </div>
+        <div class="field"><label>Resource</label><input id="prop-resource" placeholder="table/orders" /></div>
+        <div class="field">
+          <label>Risk Level</label>
+          <select id="prop-risk">
+            <option value="low">low</option><option value="medium" selected>medium</option>
+            <option value="high">high</option><option value="critical">critical</option>
+          </select>
+        </div>
+        <div class="field"><label>Reasoning</label><input id="prop-reasoning" placeholder="Why does this agent need access?" /></div>
+      </div>
+      <div class="modal-footer">
+        <button onclick="closeProposeModal()">Cancel</button>
+        <button class="primary" onclick="submitProposal()">Stage Proposal</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lineage Modal -->
+  <div id="lineage-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:640px;">
+      <div class="modal-header">
+        <strong>Grant Supersedes Lineage</strong>
+        <button class="sm" onclick="document.getElementById('lineage-modal').classList.add('hidden')">Close</button>
+      </div>
+      <div class="modal-body" id="lineage-body"></div>
+    </div>
+  </div>
+
+  <script>
+    let allGrants = [];
+    let catalogTools = [];
+    let scanRootConfigured = false;
+    let wizStep = 1;
+    let selectedFuncKeys = new Set(); // "toolId::funcId"
+    let selectedDirs = new Set();
+    let scannedFindings = [];
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function showBanner(msg, type = 'success') {
+      const el = document.getElementById('banner');
+      el.className = `banner ${type}`;
+      el.innerHTML = `<span>${esc(msg)}</span><button class="sm" onclick="this.parentElement.classList.add('hidden')">Dismiss</button>`;
+      el.classList.remove('hidden');
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Request failed (${res.status})`);
+      }
+      return data;
+    }
+
+    function switchTab(tab) {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+      ['queue', 'active', 'history'].forEach(t => {
+        document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
+      });
+    }
+
+    async function refreshAll() {
+      try {
+        const data = await api('/api/grants');
+        allGrants = data.grants || [];
+        renderStats();
+        renderQueue();
+        renderActive();
+        renderHistory();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function renderStats() {
+      const proposed = allGrants.filter(g => g.status === 'proposed').length;
+      const approved = allGrants.filter(g => g.status === 'approved').length;
+      const closed = allGrants.filter(g => g.status === 'revoked' || g.status === 'rejected').length;
+      const agents = new Set(allGrants.map(g => g.subject)).size;
+      document.getElementById('stat-proposed').textContent = proposed;
+      document.getElementById('stat-approved').textContent = approved;
+      document.getElementById('stat-closed').textContent = closed;
+      document.getElementById('stat-agents').textContent = agents;
+    }
+
+    function renderQueue() {
+      const list = allGrants.filter(g => g.status === 'proposed');
+      const el = document.getElementById('queue-list');
+      if (!list.length) {
+        el.innerHTML = `<div class="card empty-state">
+          <h3>Approval Queue is clear</h3>
+          <p>Click <strong>+ Onboard Agent</strong> or <strong>Load Sample Agent</strong> to stage proposed permissions.</p>
+        </div>`;
+        return;
+      }
+      el.innerHTML = list.map(g => `
+        <div class="grant-item">
+          <div class="grant-meta">
+            <div class="grant-title">
+              <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
+              <span class="mono-pill">${esc(g.subject)}</span>
+              <span>${esc(g.action)}</span>
+              <span class="mono-pill">${esc(g.resource)}</span>
+            </div>
+            <div class="grant-sub">
+              ${g.reasoning ? `<div>${esc(g.reasoning)}</div>` : ''}
+              <div>Proposed by <code>${esc(g.proposed_by)}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
+            </div>
+          </div>
+          <div class="grant-actions">
+            <select id="ttl-${esc(g.grant_id)}" class="sm" style="padding:5px 7px;font-size:12px;">
+              <option value="">Indefinite</option>
+              <option value="900">15m TTL</option>
+              <option value="3600" selected>1h TTL</option>
+              <option value="86400">24h TTL</option>
+            </select>
+            <button class="success sm" onclick="approveGrant('${esc(g.grant_id)}')">Approve</button>
+            <button class="danger sm" onclick="rejectGrant('${esc(g.grant_id)}')">Reject</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function renderActive() {
+      const q = (document.getElementById('active-filter').value || '').toLowerCase();
+      const list = allGrants.filter(g => g.status === 'approved' && (
+        !q || g.subject.toLowerCase().includes(q) || g.resource.toLowerCase().includes(q) || g.action.toLowerCase().includes(q)
+      ));
+      const el = document.getElementById('active-list');
+      if (!list.length) {
+        el.innerHTML = `<div class="card empty-state"><h3>No active grants</h3><p>Approved grants appear here and are enforced immediately.</p></div>`;
+        return;
+      }
+      el.innerHTML = list.map(g => `
+        <div class="grant-item">
+          <div class="grant-meta">
+            <div class="grant-title">
+              <span class="badge approved">active</span>
+              <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
+              <span class="mono-pill">${esc(g.subject)}</span>
+              <span>${esc(g.action)}</span>
+              <span class="mono-pill">${esc(g.resource)}</span>
+            </div>
+            <div class="grant-sub">
+              Approved by <code>${esc(g.approved_by || '-')}</code>
+              · From: <code>${esc(g.effective_from || '-')}</code>
+              · Until: <code>${esc(g.effective_until || 'Indefinite')}</code>
+            </div>
+          </div>
+          <div class="grant-actions">
+            <button class="sm" onclick="viewLineage('${esc(g.grant_id)}')">Lineage</button>
+            <button class="danger sm" onclick="revokeGrant('${esc(g.grant_id)}')">Revoke</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function renderHistory() {
+      const q = (document.getElementById('history-filter').value || '').toLowerCase();
+      const list = allGrants.filter(g =>
+        !q || g.subject.toLowerCase().includes(q) || g.resource.toLowerCase().includes(q) || g.status.toLowerCase().includes(q)
+      );
+      const el = document.getElementById('history-list');
+      if (!list.length) {
+        el.innerHTML = `<div class="empty-state">No grant history recorded yet.</div>`;
+        return;
+      }
+      el.innerHTML = list.map(g => `
+        <div class="grant-item">
+          <div class="grant-meta">
+            <div class="grant-title">
+              <span class="badge ${esc(g.status)}">${esc(g.status)}</span>
+              <span class="mono-pill">${esc(g.subject)}</span>
+              <span>${esc(g.action)}</span>
+              <span class="mono-pill">${esc(g.resource)}</span>
+            </div>
+            <div class="grant-sub">
+              Proposed: <code>${esc(g.proposed_at)}</code>
+              ${g.approved_at ? ` · Approved: <code>${esc(g.approved_at)}</code>` : ''}
+              ${g.revoked_at ? ` · Revoked: <code>${esc(g.revoked_at)}</code>` : ''}
+              ${g.rejected_at ? ` · Rejected: <code>${esc(g.rejected_at)}</code>` : ''}
+            </div>
+          </div>
+          <div class="grant-actions">
+            <button class="sm" onclick="viewLineage('${esc(g.grant_id)}')">Lineage</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    async function approveGrant(id) {
+      const ttlVal = document.getElementById(`ttl-${id}`)?.value;
+      const body = ttlVal ? { ttl_seconds: Number(ttlVal) } : {};
+      try {
+        await api(`/api/grants/${id}/approve`, { method: 'POST', body: JSON.stringify(body) });
+        showBanner('Grant approved and active.', 'success');
+        await refreshAll();
+      } catch (err) {
+        showBanner(`Blocked: ${err.message}`, 'error');
+      }
+    }
+
+    async function rejectGrant(id) {
+      const reason = prompt('Rejection reason:', 'Denied by reviewer');
+      if (reason === null) return;
+      try {
+        await api(`/api/grants/${id}/reject`, { method: 'POST', body: JSON.stringify({ reason }) });
+        showBanner('Grant rejected.', 'success');
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function revokeGrant(id) {
+      const reason = prompt('Revocation reason:', 'Revoked via local UI');
+      if (reason === null) return;
+      try {
+        await api(`/api/grants/${id}/revoke`, { method: 'POST', body: JSON.stringify({ reason }) });
+        showBanner('Grant revoked (history preserved).', 'success');
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function viewLineage(id) {
+      try {
+        const data = await api(`/api/grants/${id}/lineage`);
+        const body = document.getElementById('lineage-body');
+        body.innerHTML = (data.lineage || []).map((g, i) => `
+          <div class="grant-item">
+            <div class="grant-meta">
+              <div class="grant-title">
+                <span>#${i + 1}</span>
+                <span class="badge ${esc(g.status)}">${esc(g.status)}</span>
+                <span class="mono-pill">${esc(g.action)} ${esc(g.resource)}</span>
+              </div>
+              <div class="grant-sub">ID: <code>${esc(g.grant_id)}</code> · Proposed: <code>${esc(g.proposed_at)}</code></div>
+            </div>
+          </div>
+        `).join('');
+        document.getElementById('lineage-modal').classList.remove('hidden');
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function runSimulation() {
+      const agent_id = document.getElementById('sim-agent').value.trim();
+      const action = document.getElementById('sim-action').value;
+      const resource = document.getElementById('sim-resource').value.trim();
+      const at = document.getElementById('sim-at').value.trim() || null;
+      if (!agent_id || !resource) {
+        showBanner('Enter both Agent ID and Resource to simulate.', 'warn');
+        return;
+      }
+      try {
+        const res = await api('/api/simulate', {
+          method: 'POST',
+          body: JSON.stringify({ agent_id, action, resource, at }),
+        });
+        const out = document.getElementById('sim-result');
+        out.innerHTML = res.allowed
+          ? `<span style="color:var(--green)">ALLOW</span> — ${esc(res.agent_id)} can ${esc(res.action)} ${esc(res.resource)}`
+          : `<span style="color:var(--red)">DENY</span> — ${esc(res.agent_id)} cannot ${esc(res.action)} ${esc(res.resource)}`;
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function loadSampleAgent() {
+      try {
+        const res = await api('/api/onboarding/sample', { method: 'POST', body: '{}' });
+        showBanner(`Loaded sample agent ${res.agent_id} (${res.staged_count} proposed grants). Try approving STRIPE_API_KEY + notify webhook to test the Lethal Trifecta invariant!`, 'success');
+        switchTab('queue');
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    // Propose modal
+    function openProposeModal() { document.getElementById('propose-modal').classList.remove('hidden'); }
+    function closeProposeModal() { document.getElementById('propose-modal').classList.add('hidden'); }
+    async function submitProposal() {
+      try {
+        await api('/api/grants/propose', {
+          method: 'POST',
+          body: JSON.stringify({
+            subject: document.getElementById('prop-subject').value.trim(),
+            action: document.getElementById('prop-action').value,
+            resource: document.getElementById('prop-resource').value.trim(),
+            risk_level: document.getElementById('prop-risk').value,
+            reasoning: document.getElementById('prop-reasoning').value.trim() || null,
+          }),
+        });
+        closeProposeModal();
+        showBanner('Grant proposal staged in Approval Queue.', 'success');
+        switchTab('queue');
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    // Guided Onboarding Wizard
+    async function openWizard() {
+      wizStep = 1;
+      selectedFuncKeys = new Set();
+      selectedDirs = new Set();
+      scannedFindings = [];
+      document.getElementById('wiz-agent-id').value = '';
+      document.getElementById('wiz-review-before').classList.remove('hidden');
+      document.getElementById('wiz-review-done').classList.add('hidden');
+      document.getElementById('wiz-scan-results').innerHTML = '';
+
+      try {
+        const cat = await api('/api/onboarding/catalog');
+        catalogTools = cat.tools || [];
+        scanRootConfigured = !!cat.scan_root_configured;
+        renderToolCatalog();
+      } catch (err) {
+        showBanner(err.message, 'error');
+        return;
+      }
+
+      document.getElementById('wizard-modal').classList.remove('hidden');
+      updateWizardUI();
+    }
+
+    function closeWizard() {
+      document.getElementById('wizard-modal').classList.add('hidden');
+      switchTab('queue');
+      refreshAll();
+    }
+
+    async function loadSampleFromWizard() {
+      await loadSampleAgent();
+      closeWizard();
+    }
+
+    function renderToolCatalog() {
+      const grid = document.getElementById('wiz-tool-grid');
+      grid.innerHTML = catalogTools.map(tool => `
+        <div class="tool-card">
+          <h4><span>${esc(tool.name)}</span><span class="badge medium">${esc(tool.category)}</span></h4>
+          <p>${esc(tool.description)}</p>
+          ${(tool.functions || []).map(fn => {
+            const key = `${tool.id}::${fn.id}`;
+            const checked = selectedFuncKeys.has(key) ? 'checked' : '';
+            return `
+              <label class="func-row">
+                <input type="checkbox" ${checked} onchange="toggleFunc('${esc(key)}', this.checked)" />
+                <span>
+                  <strong>${esc(fn.label)}</strong>
+                  <span class="badge ${esc(fn.risk_level)}" style="margin-left:4px;">${esc(fn.action)}</span>
+                </span>
+              </label>
+            `;
+          }).join('')}
+        </div>
+      `).join('');
+      updateToxicWarnings();
+    }
+
+    function toggleFunc(key, checked) {
+      if (checked) selectedFuncKeys.add(key);
+      else selectedFuncKeys.delete(key);
+      updateToxicWarnings();
+    }
+
+    function applyPreset(preset) {
+      selectedFuncKeys.clear();
+      if (preset !== 'clear') {
+        for (const tool of catalogTools) {
+          for (const fn of (tool.functions || [])) {
+            if (preset === 'read_only' && fn.action === 'read') {
+              selectedFuncKeys.add(`${tool.id}::${fn.id}`);
+            } else if (preset === 'draft_only' && (fn.action === 'read' || fn.action === 'propose')) {
+              selectedFuncKeys.add(`${tool.id}::${fn.id}`);
+            }
+          }
+        }
+      }
+      renderToolCatalog();
+    }
+
+    function collectSelectedGrants() {
+      const out = [];
+      const selectedToolIds = new Set();
+      for (const tool of catalogTools) {
+        for (const fn of (tool.functions || [])) {
+          if (selectedFuncKeys.has(`${tool.id}::${fn.id}`)) {
+            selectedToolIds.add(tool.id);
+            out.push({
+              action: fn.action,
+              resource: fn.resource,
+              risk_level: fn.risk_level,
+              sensitivity: fn.sensitivity,
+              evidence: `tool-catalog:${tool.id}/${fn.id}`,
+              reasoning: fn.description,
+              egress: !!fn.egress,
+            });
+          }
+        }
+      }
+      for (const f of scannedFindings) {
+        out.push(f);
+      }
+      return { grants: out, selectedTools: Array.from(selectedToolIds) };
+    }
+
+    function updateToxicWarnings() {
+      const { grants } = collectSelectedGrants();
+      const hasSensitive = grants.some(g => g.sensitivity === 'restricted' || g.sensitivity === 'confidential' || (g.resource || '').startsWith('secret/'));
+      const hasEgress = grants.some(g => g.egress);
+      const el = document.getElementById('wiz-warnings');
+      if (hasSensitive && hasEgress) {
+        el.textContent = 'Warning: Combining confidential/secret data reads with outbound egress creates a data-exfiltration ("Lethal Trifecta") risk. Consider Draft-Only or short TTLs.';
+        el.classList.remove('hidden');
+      } else {
+        el.classList.add('hidden');
+      }
+    }
+
+    async function browseDir(relPath) {
+      try {
+        const data = await api(`/api/onboarding/browse?path=${encodeURIComponent(relPath)}`);
+        document.getElementById('wiz-cwd').textContent = data.current_path || '.';
+        const list = document.getElementById('wiz-dir-list');
+        const dirs = (data.entries || []).filter(e => e.is_dir);
+        let html = '';
+        if (data.parent_path !== null && data.parent_path !== undefined) {
+          html += `<div class="dir-row"><button class="sm" onclick="browseDir('${esc(data.parent_path)}')">← Up</button><span></span></div>`;
+        }
+        if (!dirs.length) {
+          html += `<div style="padding:14px;font-size:12px;color:var(--muted);">No subdirectories here. You can still map this folder by checking it from its parent or scanning <code>.</code>.</div>`;
+        } else {
+          html += dirs.map(d => `
+            <div class="dir-row">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" ${selectedDirs.has(d.path) ? 'checked' : ''} onchange="toggleDir('${esc(d.path)}', this.checked)" />
+                <span>📁 ${esc(d.name)}</span>
+              </label>
+              <button class="sm" onclick="browseDir('${esc(d.path)}')">Open</button>
+            </div>
+          `).join('');
+        }
+        list.innerHTML = html;
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function toggleDir(path, checked) {
+      if (checked) selectedDirs.add(path);
+      else selectedDirs.delete(path);
+      document.getElementById('wiz-dir-count').textContent = selectedDirs.size;
+    }
+
+    async function scanSelectedDirs() {
+      const agentId = document.getElementById('wiz-agent-id').value.trim() || 'my-agent';
+      const paths = selectedDirs.size ? Array.from(selectedDirs) : ['.'];
+      try {
+        const res = await api('/api/onboarding/scan', {
+          method: 'POST',
+          body: JSON.stringify({ agent_id: agentId, paths }),
+        });
+        scannedFindings = res.findings || [];
+        document.getElementById('wiz-scan-results').innerHTML = `
+          <div class="banner success">Scanned ${esc(res.scanned_paths.join(', '))}: discovered ${res.finding_count} resource permission(s).</div>
+        `;
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function updateWizardUI() {
+      for (let i = 1; i <= 4; i++) {
+        document.getElementById(`wiz-step-${i}`).classList.toggle('hidden', i !== wizStep);
+        const pill = document.getElementById(`sp-${i}`);
+        pill.className = 'step-pill' + (i === wizStep ? ' active' : (i < wizStep ? ' done' : ''));
+      }
+      document.getElementById('wiz-back').disabled = wizStep === 1;
+      const done = !document.getElementById('wiz-review-done').classList.contains('hidden');
+      document.getElementById('wiz-next').classList.toggle('hidden', wizStep === 4);
+      document.getElementById('wiz-stage').classList.toggle('hidden', wizStep !== 4 || done);
+      document.getElementById('wiz-finish').classList.toggle('hidden', !done);
+
+      if (wizStep === 3) {
+        document.getElementById('wiz-dir-disabled').classList.toggle('hidden', scanRootConfigured);
+        document.getElementById('wiz-dir-enabled').classList.toggle('hidden', !scanRootConfigured);
+        if (scanRootConfigured) browseDir('');
+      }
+      if (wizStep === 4 && !done) {
+        const agentId = document.getElementById('wiz-agent-id').value.trim() || 'my-agent';
+        const { grants } = collectSelectedGrants();
+        document.getElementById('wiz-review-agent').textContent = agentId;
+        document.getElementById('wiz-total-count').textContent = grants.length;
+        document.getElementById('wiz-review-list').innerHTML = grants.length
+          ? grants.map(g => `
+              <div class="grant-item" style="padding:8px 12px;">
+                <div class="grant-title" style="font-size:13px;">
+                  <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
+                  <span>${esc(g.action)}</span>
+                  <span class="mono-pill">${esc(g.resource)}</span>
+                </div>
+              </div>
+            `).join('')
+          : `<div class="banner warn">No tools or directory findings selected yet. Go back to Step 2 or 3 to select permissions.</div>`;
+      }
+    }
+
+    function wizNav(delta) {
+      if (delta > 0 && wizStep === 1 && !document.getElementById('wiz-agent-id').value.trim()) {
+        document.getElementById('wiz-agent-id').value = 'my-agent';
+      }
+      wizStep = Math.max(1, Math.min(4, wizStep + delta));
+      updateWizardUI();
+    }
+
+    async function stageOnboarding() {
+      const agentId = document.getElementById('wiz-agent-id').value.trim() || 'my-agent';
+      const { grants, selectedTools } = collectSelectedGrants();
+      if (!grants.length) {
+        showBanner('Select at least one tool function or scan a directory first.', 'warn');
+        return;
+      }
+      try {
+        const res = await api('/api/onboarding/stage', {
+          method: 'POST',
+          body: JSON.stringify({ agent_id: agentId, grants, selected_tools: selectedTools }),
+        });
+        document.getElementById('wiz-review-before').classList.add('hidden');
+        document.getElementById('wiz-review-done').classList.remove('hidden');
+        document.getElementById('snip-mcp').textContent = res.snippets.mcp_config_json;
+        document.getElementById('snip-cli').textContent = res.snippets.cli_shadow_to_enforce;
+        document.getElementById('snip-py').textContent = res.snippets.python_sdk;
+        updateWizardUI();
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

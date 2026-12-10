@@ -236,9 +236,33 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print("  WARNING: Lethal Trifecta risk detected (sensitive/secret access + external egress)!")
 
     print("\nNext steps:")
-    print(f"  1. Review proposed grants in {yaml_out} and approve them via PermissionGraph.approve_grant().")
+    print("  1. Launch the local UI to review & approve proposals (or onboard more tools):")
+    print("       rac ui --scan-root .")
     print("  2. Wrap your MCP server in Shadow Mode:")
     print(f"       rac mcp-proxy --agent {agent_id} --server my-mcp --mode shadow --auto-propose -- <upstream-cmd>")
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    """Launch the zero-dependency embedded local Open Source UI."""
+    from pathlib import Path
+
+    from .ui_server import serve_ui
+
+    graph = _open_graph(args.store)
+    scan_root = Path(args.scan_root).resolve() if args.scan_root else None
+    if scan_root is not None and not scan_root.is_dir():
+        print(f"Error: --scan-root is not an existing directory: {scan_root}", file=sys.stderr)
+        return 2
+
+    serve_ui(
+        graph,
+        host=args.host,
+        port=args.port,
+        approver_id=args.approver,
+        scan_root=scan_root,
+        open_browser=not args.no_open,
+    )
     return 0
 
 
@@ -369,6 +393,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip interactive prompts and use flags/defaults.",
     )
     p_init.set_defaults(func=_cmd_init)
+
+    # rac ui
+    p_ui = subparsers.add_parser(
+        "ui",
+        help="Launch the embedded local Open Source UI (Approval Queue, Time-Travel, Guided Onboarding).",
+    )
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_ui.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
+    p_ui.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_ui.add_argument(
+        "--scan-root",
+        default=None,
+        help="Optional sandbox root directory for the Guided Onboarding Directory Explorer.",
+    )
+    p_ui.add_argument(
+        "--approver",
+        default="human:local-admin",
+        help="Human approver ID recorded on local UI approvals (default: human:local-admin).",
+    )
+    p_ui.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically open the browser on startup.",
+    )
+    p_ui.set_defaults(func=_cmd_ui)
 
     return parser
 
