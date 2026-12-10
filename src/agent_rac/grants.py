@@ -28,6 +28,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# E11: bound proposal growth. Override per graph by setting
+# ``graph.max_pending_proposals_per_subject`` / ``graph.max_proposal_text_length``.
+DEFAULT_MAX_PENDING_PROPOSALS_PER_SUBJECT = 50
+DEFAULT_MAX_PROPOSAL_TEXT_LENGTH = 4096
+
+
+class ProposalLimitExceededError(ValueError):
+    """Raised when a subject already has the maximum number of pending proposals."""
+
 _GRANT_NS = f"{_BASE}/grant"
 _GP = f"{_BASE}/grant/prop"
 _RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
@@ -361,6 +370,80 @@ class GrantStore:
                     self._store.remove(q)
                 raise
 
+    # ── Proposal limits & active-grant index (E11) ────────────────────────
+
+    def _max_pending_proposals(self) -> int:
+        raw = getattr(self._graph, "max_pending_proposals_per_subject", None)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return raw
+        return DEFAULT_MAX_PENDING_PROPOSALS_PER_SUBJECT
+
+    def _max_proposal_text_length(self) -> int:
+        raw = getattr(self._graph, "max_proposal_text_length", None)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return raw
+        return DEFAULT_MAX_PROPOSAL_TEXT_LENGTH
+
+    def count_pending_proposals(self, subject: str) -> int:
+        """Count grants for *subject* that are still pending (never approved/rejected/revoked)."""
+        norm_subject = _normalize_subject(subject)
+        q = f"""
+        SELECT (COUNT(DISTINCT ?g) AS ?n) WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> ;
+               <{P_SUBJECT}> {_lit(norm_subject)} .
+            FILTER NOT EXISTS {{ ?g <{P_APPROVED_AT}> ?a }}
+            FILTER NOT EXISTS {{ ?g <{P_REJECTED_AT}> ?r }}
+            FILTER NOT EXISTS {{ ?g <{P_REVOKED_AT}> ?v }}
+          }}
+        }}
+        """
+        for row in self._store.query(q):
+            return int(_term_str(row["n"]))
+        return 0
+
+    def _enforce_proposal_limits(
+        self,
+        norm_subject: str,
+        *,
+        evidence: str | None,
+        reasoning: str | None,
+    ) -> None:
+        max_text = self._max_proposal_text_length()
+        for label, text in (("evidence", evidence), ("reasoning", reasoning)):
+            if text is not None and len(text) > max_text:
+                msg = f"{label} length exceeds maximum ({max_text} characters)"
+                raise ValueError(msg)
+        limit = self._max_pending_proposals()
+        pending = self.count_pending_proposals(norm_subject)
+        if pending >= limit:
+            msg = (
+                f"Subject {norm_subject!r} already has {pending} pending proposal(s) "
+                f"(limit {limit}); approve or reject existing proposals first"
+            )
+            raise ProposalLimitExceededError(msg)
+
+    def _active_candidate_grant_iris(self, norm_subject: str) -> list[str]:
+        """Return IRIs of *norm_subject*'s grants that were ever approved and never rejected.
+
+        Pending proposals are filtered out inside the SPARQL query, so runtime evaluation
+        never hydrates or scans them (revoked grants stay: they may be active for past ``at``).
+        """
+        q = f"""
+        SELECT DISTINCT ?g WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> ;
+               <{P_SUBJECT}> {_lit(norm_subject)} ;
+               <{P_APPROVED_AT}> ?approved .
+            FILTER NOT EXISTS {{ ?g <{P_REJECTED_AT}> ?r }}
+          }}
+        }}
+        """
+        return [_term_str(row["g"]) for row in self._store.query(q)]
+
+    def _hydrate_active_candidate_grants(self, norm_subject: str) -> list[GrantNode]:
+        return self._hydrate_grants(self._active_candidate_grant_iris(norm_subject))
+
     # ── Lifecycle operations ───────────────────────────────────────────────
 
     def propose_grant(
@@ -401,6 +484,7 @@ class GrantStore:
         if not (proposed_by or "").strip():
             msg = "proposed_by must not be empty"
             raise ValueError(msg)
+        self._enforce_proposal_limits(norm_subject, evidence=evidence, reasoning=reasoning)
 
         risk = risk_level if isinstance(risk_level, RiskLevel) else RiskLevel(risk_level.lower())
         exec_mode = (
@@ -1429,7 +1513,7 @@ class GrantStore:
         saw_allow = False
         saw_approval_required = False
 
-        for g in self._hydrate_grants():
+        for g in self._hydrate_active_candidate_grants(norm_subject):
             if g.subject != norm_subject:
                 continue
             if g.grant_id in revoked_map:
@@ -1614,5 +1698,6 @@ __all__ = [
     "GrantNode",
     "GrantStatus",
     "GrantStore",
+    "ProposalLimitExceededError",
     "RiskLevel",
 ]
