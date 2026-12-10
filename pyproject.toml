@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-rac"
-version = "0.3.0"
+version = "0.3.1"
 description = "Apache-2.0 RDF/Oxigraph permission graph, Zanzibar-style access control, and boundary scanner for AI agents"
 readme = "README.md"
 requires-python = ">=3.12"

@@ -55,6 +55,8 @@ P_SENSITIVITY = f"{_GP}/sensitivity"
 P_APPROVAL_SIGNATURE = f"{_GP}/approvalSignature"
 P_APPROVAL_KEY_ID = f"{_GP}/approvalKeyId"
 P_APPROVED_EFFECTIVE_UNTIL = f"{_GP}/approvedEffectiveUntil"
+_REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
+P_REVOCATION_LIST_JSON = f"{_GP}/revocationListJson"
 
 
 class GrantStatus(StrEnum):
@@ -100,11 +102,17 @@ class GrantNode(BaseModel):
     approval_signature: str | None = None
     approval_key_id: str | None = None
     approved_effective_until: datetime | None = None
+    tampered: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     def verify_signature(self, trusted_keys: dict[str, Any]) -> bool:
         """Verify this grant's Ed25519 approval signature against *trusted_keys*."""
+        if self.tampered:
+            return False
         if not self.approval_signature or not self.approved_by or self.approved_at is None:
+            return False
+        # Deny if the unsigned effectiveUntil triple was stripped when a signed expiry exists
+        if self.approved_effective_until is not None and self.effective_until is None:
             return False
         from .signing import canonical_approval_payload, verify_approval_signature
 
@@ -148,7 +156,13 @@ class GrantNode(BaseModel):
         start = _ensure_utc(self.effective_from or self.approved_at)
         if t < start:
             return False
-        return not (self.effective_until is not None and t >= _ensure_utc(self.effective_until))
+        # Enforce the earliest of effective_until and signed approved_effective_until
+        upper_bounds = [
+            _ensure_utc(d)
+            for d in (self.effective_until, self.approved_effective_until)
+            if d is not None
+        ]
+        return not (upper_bounds and t >= min(upper_bounds))
 
 
 def _utcnow() -> datetime:
@@ -509,6 +523,7 @@ class GrantStore:
         *,
         reason: str = "",
         revoked_at: datetime | None = None,
+        signer: Any = None,
     ) -> GrantNode:
         """Revoke an approved grant by closing ``effectiveUntil = now`` (never deletes triples)."""
         revoker = _validate_human_approver(revoker_id)
@@ -540,6 +555,9 @@ class GrantStore:
                 )
             )
         self._add_quads_atomic(quads, check_invariants=False)
+        eff_signer = signer or self._graph._approval_signer
+        if eff_signer is not None:
+            self._record_signed_revocation(existing.grant_id, eff_signer, now)
         updated = self.get_grant(grant_id)
         assert updated is not None
         return updated
@@ -777,6 +795,8 @@ class GrantStore:
                 ]
             )
         self._add_quads_atomic(quads, check_invariants=True)
+        if existing.status == GrantStatus.APPROVED and eff_signer is not None:
+            self._record_signed_revocation(existing.grant_id, eff_signer, now)
         created = self.get_grant(new_id)
         assert created is not None
         return created
@@ -847,6 +867,19 @@ class GrantStore:
             superseded_by_raw = (props.get(P_SUPERSEDED_BY) or [None])[0]
             risk_raw = (props.get(P_RISK_LEVEL) or [RiskLevel.MEDIUM.value])[0]
 
+            # Detect multi-triple injection on single-valued signed fields
+            single_valued_signed = (
+                P_SUBJECT,
+                P_ACTION,
+                P_RESOURCE,
+                P_APPROVED_BY,
+                P_APPROVED_AT,
+                P_APPROVED_EFFECTIVE_UNTIL,
+                P_APPROVAL_SIGNATURE,
+                P_APPROVAL_KEY_ID,
+            )
+            tampered = any(len(set(props.get(p, []))) > 1 for p in single_valued_signed)
+
             out.append(
                 GrantNode(
                     grant_id=_extract_grant_id(g_iri),
@@ -879,6 +912,7 @@ class GrantStore:
                     approved_effective_until=_parse_dt(
                         (props.get(P_APPROVED_EFFECTIVE_UNTIL) or [None])[0]
                     ),
+                    tampered=tampered,
                 )
             )
         out.sort(key=lambda g: g.proposed_at, reverse=True)
@@ -961,6 +995,98 @@ class GrantStore:
 
         return back
 
+    # ── Signed Monotonic Revocation List ──────────────────────────────────
+
+    def get_revocation_list(self) -> Any | None:
+        """Load the persisted ``SignedRevocationList`` from Oxigraph, or None if absent."""
+        from .signing import SignedRevocationList
+
+        q = f"""
+        SELECT ?payload WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            <{_REVOCATION_LIST_IRI}> <{P_REVOCATION_LIST_JSON}> ?payload .
+          }}
+        }}
+        """
+        raw_values = [_term_str(row["payload"]) for row in self._store.query(q)]
+        if not raw_values:
+            return None
+        if len(raw_values) > 1:
+            # Multiple revocation list payloads injected -> treat as tampered
+            msg = "Tampered revocation list: multiple payloads present"
+            raise ValueError(msg)
+        return SignedRevocationList.model_validate_json(raw_values[0])
+
+    def _record_signed_revocation(
+        self,
+        grant_id: str,
+        signer: Any,
+        now: datetime,
+    ) -> Any:
+        """Append *grant_id* -> *now* to the monotonic Ed25519-signed revocation list."""
+        from .signing import sign_revocation_list
+
+        existing_srl = self.get_revocation_list()
+        next_seq = (existing_srl.sequence + 1) if existing_srl is not None else 1
+        revoked = dict(existing_srl.revoked_grants) if existing_srl is not None else {}
+        revoked.setdefault(grant_id, _iso(now))
+
+        new_srl = sign_revocation_list(
+            signer,
+            sequence=next_seq,
+            revoked_grants=revoked,
+            updated_at=now,
+        )
+
+        rl_node = pyoxigraph.NamedNode(_REVOCATION_LIST_IRI)
+        pred_node = pyoxigraph.NamedNode(P_REVOCATION_LIST_JSON)
+        graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+        q = f"""
+        SELECT ?o WHERE {{
+          GRAPH <{GRAPH_IRI}> {{
+            <{_REVOCATION_LIST_IRI}> <{P_REVOCATION_LIST_JSON}> ?o .
+          }}
+        }}
+        """
+        old_quads = [
+            pyoxigraph.Quad(rl_node, pred_node, row["o"], graph_node)
+            for row in self._store.query(q)
+        ]
+        for oq in old_quads:
+            self._store.remove(oq)
+        self._store.add(
+            pyoxigraph.Quad(rl_node, pred_node, _lit(new_srl.model_dump_json()), graph_node)
+        )
+        self._graph._update_revocation_watermark(new_srl.sequence)
+        return new_srl
+
+    def _verified_revoked_grant_map(
+        self,
+        trusted_keys: dict[str, Any],
+    ) -> tuple[bool, dict[str, datetime | None]]:
+        """Return ``(ok, {grant_id: revoked_at})``; ``ok=False`` means fail closed."""
+        hwm = self._graph._revocation_high_water_mark
+        try:
+            srl = self.get_revocation_list()
+        except Exception:  # noqa: BLE001
+            return False, {}
+
+        if srl is None:
+            if hwm > 0:
+                return False, {}
+            return True, {}
+
+        if not srl.verify(trusted_keys):
+            return False, {}
+        if srl.sequence < hwm:
+            return False, {}
+
+        self._graph._update_revocation_watermark(srl.sequence)
+        parsed: dict[str, datetime | None] = {
+            gid: _parse_dt(ts_str) for gid, ts_str in srl.revoked_grants.items()
+        }
+        return True, parsed
+
     # ── Runtime Evaluation ─────────────────────────────────────────────────
 
     def _subject_has_grant_at(
@@ -971,14 +1097,34 @@ class GrantStore:
         t: datetime,
     ) -> bool:
         norm_subject = _normalize_subject(subject)
-        require_signed, trusted_keys = self._graph._resolve_signature_policy()
+        require_signed, trusted_keys, max_ttl = self._graph._resolve_signature_policy()
+        revoked_map: dict[str, datetime | None] = {}
+        if require_signed:
+            if not trusted_keys:
+                return False
+            srl_ok, revoked_map = self._verified_revoked_grant_map(trusted_keys)
+            if not srl_ok:
+                return False
+
         for g in self._hydrate_grants():
             if g.subject != norm_subject:
                 continue
+            if g.grant_id in revoked_map:
+                signed_revoked_at = revoked_map[g.grant_id]
+                if signed_revoked_at is None or t >= _ensure_utc(signed_revoked_at):
+                    continue
             if not g.is_active_at(t):
                 continue
             if require_signed and not g.verify_signature(trusted_keys):
                 continue
+            if max_ttl is not None:
+                if g.approved_effective_until is None or g.effective_from is None:
+                    continue
+                signed_duration = (
+                    _ensure_utc(g.approved_effective_until) - _ensure_utc(g.effective_from)
+                ).total_seconds()
+                if signed_duration > max_ttl:
+                    continue
             if not action_satisfies(g.action, action):
                 continue
             if _resource_matches(g.resource, resource):
@@ -999,7 +1145,7 @@ class GrantStore:
         - Only ``approved`` grants with ``effectiveFrom <= t < effectiveUntil`` qualify.
         - ``proposed``, ``rejected``, ``revoked``, and expired grants always return ``False``.
         - When ``trusted_approver_keys`` or ``require_signed_approvals=True`` is configured,
-          unsigned or tampered grants are ignored and return ``False``.
+          unsigned, tampered, or revoked-list grants are ignored and return ``False``.
         - When ``on_behalf_of`` is specified, both the agent AND the delegating user
           must hold active access to the resource (intersection / least privilege).
         """
@@ -1035,6 +1181,7 @@ __all__ = [
     "P_REJECTED_BY",
     "P_REJECTION_REASON",
     "P_RESOURCE",
+    "P_REVOCATION_LIST_JSON",
     "P_REVOKED_AT",
     "P_REVOKED_BY",
     "P_RISK_LEVEL",

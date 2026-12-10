@@ -270,3 +270,202 @@ def test_ui_session_ttl_expiration_and_bounded_cap(oxigraph_tmp_path: Path) -> N
         server.shutdown()
         server.server_close()
         t.join(timeout=2.0)
+
+
+def _strip_pred(grant_id: str, pred: str) -> int:
+    from agent_rac import grants as G
+
+    store = PermissionGraph._store
+    assert store is not None
+    node = pyoxigraph.NamedNode(f"{G._GRANT_NS}/{grant_id}" if not grant_id.startswith("urn:") else grant_id)
+    quads = list(store.quads_for_pattern(node, pyoxigraph.NamedNode(pred), None, None))
+    for q in quads:
+        store.remove(q)
+    return len(quads)
+
+
+def test_adversarial_claude_probe_revocation_strip_and_expiry_strip_blocked(
+    oxigraph_tmp_path: Path,
+) -> None:
+    """Directly reproduces Attacks B (un-revoke) and C (strip TTL expiry) from Claude's probe."""
+    from agent_rac import grants as G
+
+    priv, pub, _ = generate_approver_keypair()
+    signer = Ed25519Signer(priv)
+    human = PermissionGraph(
+        store_path=oxigraph_tmp_path,
+        trusted_approver_keys=[pub],
+        approval_signer=signer,
+    )
+    enf = PermissionGraph(store_path=oxigraph_tmp_path, trusted_approver_keys=[pub])
+
+    # B) Signed grant -> revoked -> agent deletes ALL revocation triples from the grant node
+    p = human.propose_grant("agent:billing-bot", "delete", "table/invoices", proposed_by="agent:billing-bot")
+    human.approve_grant(p.grant_id, "human:alice")
+    assert enf.can_act("agent:billing-bot", "delete", "table/invoices") is True
+
+    human.revoke_grant(p.grant_id, "human:alice", reason="compromised")
+    assert enf.can_act("agent:billing-bot", "delete", "table/invoices") is False
+
+    for pred in (G.P_REVOKED_AT, G.P_REVOKED_BY, G.P_STATUS, G.P_EFFECTIVE_UNTIL, G.P_REJECTION_REASON):
+        _strip_pred(p.grant_id, pred)
+
+    # MUST remain denied via the Signed Monotonic Revocation List!
+    assert enf.can_act("agent:billing-bot", "delete", "table/invoices") is False
+
+    # C) Signed grant with 1h TTL -> agent strips P_EFFECTIVE_UNTIL -> +30d later MUST remain denied!
+    p2 = human.propose_grant("agent:billing-bot", "admin", "table/invoices", proposed_by="agent:billing-bot")
+    human.approve_grant(p2.grant_id, "human:alice", ttl_seconds=3600)
+    later = datetime.now(UTC) + timedelta(days=30)
+    assert enf.can_act("agent:billing-bot", "admin", "table/invoices", at=later) is False
+
+    _strip_pred(p2.grant_id, G.P_EFFECTIVE_UNTIL)
+    assert enf.can_act("agent:billing-bot", "admin", "table/invoices", at=later) is False
+    # Even right now, stripped effectiveUntil fails signature verification!
+    assert enf.can_act("agent:billing-bot", "admin", "table/invoices") is False
+
+
+def test_adversarial_revocation_list_deletion_and_rollback_fail_closed(
+    oxigraph_tmp_path: Path, tmp_path: Path
+) -> None:
+    """Deleting or rolling back the SignedRevocationList causes enforcement to fail closed."""
+    from agent_rac import grants as G
+
+    priv, pub, _ = generate_approver_keypair()
+    signer = Ed25519Signer(priv)
+    watermark_file = tmp_path / "revocation.watermark"
+
+    human = PermissionGraph(
+        store_path=oxigraph_tmp_path,
+        trusted_approver_keys=[pub],
+        approval_signer=signer,
+    )
+    enf = PermissionGraph(
+        store_path=oxigraph_tmp_path,
+        trusted_approver_keys=[pub],
+        revocation_watermark_path=watermark_file,
+    )
+
+    p1 = human.propose_grant("agent:bot", "read", "table/orders", proposed_by="scanner")
+    human.approve_grant(p1.grant_id, "human:alice")
+    p2 = human.propose_grant("agent:bot", "write", "table/orders", proposed_by="scanner")
+    human.approve_grant(p2.grant_id, "human:alice")
+    human.revoke_grant(p2.grant_id, "human:alice")
+
+    # Enforcer observes sequence=1 and records high-water mark
+    assert enf.can_act("agent:bot", "read", "table/orders") is True
+    assert enf.can_act("agent:bot", "write", "table/orders") is False
+    assert watermark_file.read_text(encoding="utf-8").strip() == "1"
+
+    # Rogue agent deletes the entire revocation list from Oxigraph
+    store = PermissionGraph._store
+    assert store is not None
+    rl_node = pyoxigraph.NamedNode(G._REVOCATION_LIST_IRI)
+    for q in list(store.quads_for_pattern(rl_node, None, None, None)):
+        store.remove(q)
+
+    # Enforcer MUST fail closed (even on unrelated grant p1!) because high-water mark > 0
+    assert enf.can_act("agent:bot", "read", "table/orders") is False
+    assert enf.can_act("agent:bot", "write", "table/orders") is False
+
+
+def test_adversarial_supersede_rollback_and_multi_triple_injection_blocked(
+    oxigraph_tmp_path: Path,
+) -> None:
+    from agent_rac import grants as G
+
+    priv, pub, _ = generate_approver_keypair()
+    signer = Ed25519Signer(priv)
+    human = PermissionGraph(
+        store_path=oxigraph_tmp_path,
+        trusted_approver_keys=[pub],
+        approval_signer=signer,
+    )
+    enf = PermissionGraph(store_path=oxigraph_tmp_path, trusted_approver_keys=[pub])
+
+    # Supersede an approved grant, then strip closing triples from the old grant
+    p = human.propose_grant("agent:bot", "write", "table/orders", proposed_by="scanner")
+    human.approve_grant(p.grant_id, "human:alice")
+    human.edit_and_supersede_grant(p.grant_id, "human:alice", action="read", resource="table/orders")
+    for pred in (G.P_REVOKED_AT, G.P_REVOKED_BY, G.P_STATUS, G.P_EFFECTIVE_UNTIL):
+        _strip_pred(p.grant_id, pred)
+    # Old 'write' grant MUST stay denied!
+    assert enf.can_act("agent:bot", "write", "table/orders") is False
+    # New 'read' grant works
+    assert enf.can_act("agent:bot", "read", "table/orders") is True
+
+    # Multi-triple injection: append a second P_RESOURCE "*" onto the signed 'read' grant
+    p_legit = human.propose_grant("agent:bot2", "read", "table/orders", proposed_by="scanner")
+    approved = human.approve_grant(p_legit.grant_id, "human:alice")
+    assert enf.can_act("agent:bot2", "read", "table/orders") is True
+
+    store = PermissionGraph._store
+    assert store is not None
+    store.add(
+        pyoxigraph.Quad(
+            pyoxigraph.NamedNode(approved.iri),
+            pyoxigraph.NamedNode(G.P_RESOURCE),
+            pyoxigraph.Literal("*"),
+            pyoxigraph.NamedNode(GRAPH_IRI),
+        )
+    )
+    # Multi-triple injection marks grant tampered -> DENIED!
+    assert enf.can_act("agent:bot2", "read", "table/orders") is False
+    assert enf.can_act("agent:bot2", "read", "table/secrets") is False
+
+
+def test_fail_closed_require_signed_and_max_ttl_and_encrypted_key(
+    oxigraph_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_rac.signing import ENV_REQUIRE_SIGNED, CallbackApprovalSigner, is_encrypted_pem
+
+    monkeypatch.delenv(ENV_TRUSTED_PUBKEYS, raising=False)
+    monkeypatch.delenv(ENV_REQUIRE_SIGNED, raising=False)
+
+    # CLI --require-signed refuses to run (exit 2) when no trusted pubkeys are configured
+    rc = cli_main(
+        [
+            "check",
+            "--agent",
+            "bot",
+            "--action",
+            "read",
+            "--resource",
+            "table/orders",
+            "--store",
+            str(oxigraph_tmp_path),
+            "--require-signed",
+        ]
+    )
+    assert rc == 2
+
+    # Passphrase-encrypted private key cannot be loaded without passphrase
+    priv_enc, pub_pem, key_id = generate_approver_keypair(passphrase="s3cr3t-human-pass")
+    assert is_encrypted_pem(priv_enc) is True
+    with pytest.raises(TypeError):
+        Ed25519Signer(priv_enc)
+
+    signer = Ed25519Signer(priv_enc, passphrase="s3cr3t-human-pass")
+    assert signer.key_id == key_id
+
+    # CallbackApprovalSigner (hardware/keychain adapter) works identically
+    cb_signer = CallbackApprovalSigner(key_id=key_id, sign_fn=signer.sign)
+
+    # max_approval_ttl_seconds rejects indefinite or over-long signed grants
+    g_max = PermissionGraph(
+        store_path=oxigraph_tmp_path,
+        trusted_approver_keys=[pub_pem],
+        max_approval_ttl_seconds=3600,
+    )
+    p_indef = g_max.propose_grant("agent:bot", "read", "table/a", proposed_by="scanner")
+    g_max.approve_grant(p_indef.grant_id, "human:alice", signer=cb_signer)
+    assert g_max.can_act("agent:bot", "read", "table/a") is False
+
+    p_long = g_max.propose_grant("agent:bot", "read", "table/b", proposed_by="scanner")
+    g_max.approve_grant(p_long.grant_id, "human:alice", ttl_seconds=7200, signer=cb_signer)
+    assert g_max.can_act("agent:bot", "read", "table/b") is False
+
+    p_ok = g_max.propose_grant("agent:bot", "read", "table/c", proposed_by="scanner")
+    g_max.approve_grant(p_ok.grant_id, "human:alice", ttl_seconds=1800, signer=cb_signer)
+    assert g_max.can_act("agent:bot", "read", "table/c") is True
+

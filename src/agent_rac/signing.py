@@ -1,12 +1,17 @@
-"""Ed25519 asymmetric approval signing and enforcement-time verification.
+"""Ed25519 asymmetric approval signing, signed revocation lists, and verification.
 
 Enables cryptographic separation between the **human approval authority** (which
-holds the Ed25519 private signing key — e.g. in an OS keychain, hardware key, or
-separate approver service) and the **enforcement runtime** (`can_act`, `@rac.guard`,
-`rac mcp-proxy`, `rac check`), which only holds the corresponding **public key(s)**.
+holds the Ed25519 private signing key — e.g. passphrase-encrypted PEM, OS keychain,
+hardware key, or separate approver service) and the **enforcement runtime**
+(`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`), which only holds the
+corresponding **public key(s)**.
 
-When trusted approver public keys are configured, any grant written directly into
-the Oxigraph store without a valid Ed25519 signature is ignored by enforcement.
+When trusted approver public keys are configured:
+- Any unsigned grant, grant signed by an untrusted key, or grant tampered with
+  directly in Oxigraph is ignored (`DENY`) by enforcement.
+- Revocations and supersedes update a **Signed Monotonic Revocation List**
+  (`SignedRevocationList`) with a strictly increasing sequence number. Deleting
+  revocation triples or rolling back the revocation list fails closed (`DENY`).
 """
 
 from __future__ import annotations
@@ -15,7 +20,7 @@ import base64
 import hashlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -26,9 +31,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from pydantic import BaseModel, Field
 
 _DOMAIN_PREFIX = b"agent-rac:approval:v1\n"
+_REVOCATION_DOMAIN_PREFIX = b"agent-rac:revocation-list:v1\n"
+
 ENV_TRUSTED_PUBKEYS = "AGENT_RAC_TRUSTED_APPROVER_PUBKEYS"
+ENV_REQUIRE_SIGNED = "AGENT_RAC_REQUIRE_SIGNED_APPROVALS"
+ENV_MAX_APPROVAL_TTL = "AGENT_RAC_MAX_APPROVAL_TTL_SECONDS"
 
 
 def _b64u_encode(raw: bytes) -> str:
@@ -57,14 +67,33 @@ def public_key_id(pub: Ed25519PublicKey) -> str:
     return f"ed25519:{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
-def generate_approver_keypair() -> tuple[str, str, str]:
-    """Generate a new Ed25519 approver keypair ``(private_pem, public_pem, key_id)``."""
+def generate_approver_keypair(
+    *,
+    passphrase: str | bytes | None = None,
+) -> tuple[str, str, str]:
+    """Generate a new Ed25519 approver keypair ``(private_pem, public_pem, key_id)``.
+
+    Pass *passphrase* to encrypt the private key PEM with BestAvailableEncryption
+    so an agent running as the same OS user cannot use the key file without the
+    human's passphrase.
+    """
     priv = Ed25519PrivateKey.generate()
     pub = priv.public_key()
+    if passphrase is not None:
+        pw_bytes = passphrase.encode("utf-8") if isinstance(passphrase, str) else passphrase
+        if not pw_bytes:
+            msg = "passphrase must not be empty when provided"
+            raise ValueError(msg)
+        enc: serialization.KeySerializationEncryption = serialization.BestAvailableEncryption(
+            pw_bytes
+        )
+    else:
+        enc = serialization.NoEncryption()
+
     priv_pem = priv.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
+        encryption_algorithm=enc,
     ).decode("utf-8")
     pub_pem = pub.public_bytes(
         encoding=serialization.Encoding.PEM,
@@ -73,7 +102,23 @@ def generate_approver_keypair() -> tuple[str, str, str]:
     return priv_pem, pub_pem, public_key_id(pub)
 
 
-def load_private_key(source: str | bytes | Path | Ed25519PrivateKey) -> Ed25519PrivateKey:
+def is_encrypted_pem(source: str | bytes | Path) -> bool:
+    """Return True if *source* appears to be a passphrase-encrypted PKCS8 PEM."""
+    if isinstance(source, Path):
+        text = source.read_text(encoding="utf-8", errors="ignore")
+    elif isinstance(source, bytes):
+        text = source.decode("utf-8", errors="ignore")
+    else:
+        s = source.strip()
+        text = s if "BEGIN" in s else Path(s).read_text(encoding="utf-8", errors="ignore")
+    return "BEGIN ENCRYPTED PRIVATE KEY" in text
+
+
+def load_private_key(
+    source: str | bytes | Path | Ed25519PrivateKey,
+    *,
+    passphrase: str | bytes | None = None,
+) -> Ed25519PrivateKey:
     """Load an Ed25519 private key from a PEM string/bytes, file path, or key object."""
     if isinstance(source, Ed25519PrivateKey):
         return source
@@ -83,11 +128,13 @@ def load_private_key(source: str | bytes | Path | Ed25519PrivateKey) -> Ed25519P
         raw = source
     else:
         s = source.strip()
-        if "BEGIN" in s:
-            raw = s.encode("utf-8")
-        else:
-            raw = Path(s).read_bytes()
-    key = serialization.load_pem_private_key(raw, password=None)
+        raw = s.encode("utf-8") if "BEGIN" in s else Path(s).read_bytes()
+    pw_bytes = (
+        passphrase.encode("utf-8")
+        if isinstance(passphrase, str)
+        else (bytes(passphrase) if passphrase is not None else None)
+    )
+    key = serialization.load_pem_private_key(raw, password=pw_bytes)
     if not isinstance(key, Ed25519PrivateKey):
         msg = f"Expected an Ed25519 private key, got {type(key).__name__}"
         raise TypeError(msg)
@@ -104,10 +151,7 @@ def load_public_key(source: str | bytes | Path | Ed25519PublicKey) -> Ed25519Pub
         raw = source
     else:
         s = source.strip()
-        if "BEGIN" in s:
-            raw = s.encode("utf-8")
-        else:
-            raw = Path(s).read_bytes()
+        raw = s.encode("utf-8") if "BEGIN" in s else Path(s).read_bytes()
     key = serialization.load_pem_public_key(raw)
     if not isinstance(key, Ed25519PublicKey):
         msg = f"Expected an Ed25519 public key, got {type(key).__name__}"
@@ -146,7 +190,6 @@ def parse_trusted_public_keys(
         if not s:
             return {}
         if "BEGIN PUBLIC KEY" in s:
-            # Support concatenated PEM blocks
             blocks = [
                 f"{part.strip()}\n-----END PUBLIC KEY-----"
                 for part in s.split("-----END PUBLIC KEY-----")
@@ -200,6 +243,45 @@ def canonical_approval_payload(
     return _DOMAIN_PREFIX + encoded
 
 
+def canonical_revocation_list_payload(
+    *,
+    sequence: int,
+    updated_at: datetime,
+    revoked_grants: Mapping[str, str],
+) -> bytes:
+    """Build the canonical, domain-separated byte payload for a SignedRevocationList."""
+    obj = {
+        "sequence": int(sequence),
+        "updated_at": _iso_utc(updated_at),
+        "revoked_grants": {k: revoked_grants[k] for k in sorted(revoked_grants)},
+    }
+    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return _REVOCATION_DOMAIN_PREFIX + encoded
+
+
+class SignedRevocationList(BaseModel):
+    """Monotonic Ed25519-signed map of revoked/superseded ``{grant_id: iso_revoked_at}``."""
+
+    sequence: int = Field(ge=1)
+    updated_at: datetime
+    revoked_grants: dict[str, str] = Field(default_factory=dict)
+    key_id: str
+    signature: str
+
+    def verify(self, trusted_keys: Mapping[str, Ed25519PublicKey]) -> bool:
+        payload = canonical_revocation_list_payload(
+            sequence=self.sequence,
+            updated_at=self.updated_at,
+            revoked_grants=self.revoked_grants,
+        )
+        return verify_approval_signature(
+            payload,
+            self.signature,
+            trusted_keys=trusted_keys,
+            key_id=self.key_id,
+        )
+
+
 @runtime_checkable
 class ApprovalSigner(Protocol):
     """Protocol for asymmetric human approval signers (PEM, OS keychain, hardware key, KMS)."""
@@ -213,10 +295,15 @@ class ApprovalSigner(Protocol):
 
 
 class Ed25519Signer:
-    """Local Ed25519 signer backed by a private key PEM or file."""
+    """Local Ed25519 signer backed by a private key PEM or file (optionally encrypted)."""
 
-    def __init__(self, private_key: str | bytes | Path | Ed25519PrivateKey) -> None:
-        self._private_key = load_private_key(private_key)
+    def __init__(
+        self,
+        private_key: str | bytes | Path | Ed25519PrivateKey,
+        *,
+        passphrase: str | bytes | None = None,
+    ) -> None:
+        self._private_key = load_private_key(private_key, passphrase=passphrase)
         self._public_key = self._private_key.public_key()
         self._key_id = public_key_id(self._public_key)
 
@@ -239,6 +326,59 @@ class Ed25519Signer:
         return _b64u_encode(sig)
 
 
+class CallbackApprovalSigner:
+    """Adapter turning any external signing callback (OS keychain, hardware key, KMS) into an ``ApprovalSigner``."""
+
+    def __init__(
+        self,
+        *,
+        key_id: str,
+        sign_fn: Callable[[bytes], bytes | str],
+    ) -> None:
+        self._key_id = key_id.strip()
+        if not self._key_id:
+            msg = "key_id must not be empty"
+            raise ValueError(msg)
+        self._sign_fn = sign_fn
+
+    @property
+    def key_id(self) -> str:
+        return self._key_id
+
+    def sign(self, payload: bytes) -> str:
+        raw = self._sign_fn(payload)
+        if isinstance(raw, bytes):
+            return _b64u_encode(raw)
+        return raw.strip()
+
+
+def sign_revocation_list(
+    signer: ApprovalSigner,
+    *,
+    sequence: int,
+    revoked_grants: Mapping[str, str],
+    updated_at: datetime | None = None,
+) -> SignedRevocationList:
+    """Create and sign a new ``SignedRevocationList`` with *signer*."""
+    ts = updated_at or datetime.now(UTC)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=UTC)
+    ordered = {k: revoked_grants[k] for k in sorted(revoked_grants)}
+    payload = canonical_revocation_list_payload(
+        sequence=sequence,
+        updated_at=ts,
+        revoked_grants=ordered,
+    )
+    sig = signer.sign(payload)
+    return SignedRevocationList(
+        sequence=sequence,
+        updated_at=ts,
+        revoked_grants=ordered,
+        key_id=signer.key_id,
+        signature=sig,
+    )
+
+
 def verify_approval_signature(
     payload: bytes,
     signature_b64: str | None,
@@ -246,7 +386,7 @@ def verify_approval_signature(
     trusted_keys: Mapping[str, Ed25519PublicKey],
     key_id: str | None = None,
 ) -> bool:
-    """Verify an Ed25519 approval signature against *trusted_keys*.
+    """Verify an Ed25519 signature against *trusted_keys*.
 
     Returns ``True`` iff *signature_b64* is a valid Ed25519 signature over *payload*
     produced by a key present in *trusted_keys*.
@@ -262,7 +402,6 @@ def verify_approval_signature(
     if key_id and key_id in trusted_keys:
         candidates = [trusted_keys[key_id]]
     elif key_id:
-        # Key ID was specified but is NOT in trusted_keys -> reject
         return False
     else:
         candidates = list(trusted_keys.values())
@@ -277,15 +416,22 @@ def verify_approval_signature(
 
 
 __all__ = [
+    "ENV_MAX_APPROVAL_TTL",
+    "ENV_REQUIRE_SIGNED",
     "ENV_TRUSTED_PUBKEYS",
     "ApprovalSigner",
+    "CallbackApprovalSigner",
     "Ed25519Signer",
+    "SignedRevocationList",
     "canonical_approval_payload",
+    "canonical_revocation_list_payload",
     "generate_approver_keypair",
+    "is_encrypted_pem",
     "load_private_key",
     "load_public_key",
     "load_trusted_public_keys_from_env",
     "parse_trusted_public_keys",
     "public_key_id",
+    "sign_revocation_list",
     "verify_approval_signature",
 ]

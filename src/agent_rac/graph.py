@@ -197,6 +197,8 @@ class PermissionGraph:
         trusted_approver_keys: Any = None,
         require_signed_approvals: bool | None = None,
         approval_signer: Any = None,
+        max_approval_ttl_seconds: int | None = None,
+        revocation_watermark_path: str | Path | None = None,
     ) -> None:
         self._store_path = store_path
         self._store_url = store_url
@@ -204,21 +206,70 @@ class PermissionGraph:
         self._trusted_approver_keys_arg = trusted_approver_keys
         self._require_signed_approvals_arg = require_signed_approvals
         self._approval_signer = approval_signer
+        self._max_approval_ttl_seconds_arg = max_approval_ttl_seconds
+        self._revocation_watermark_path = (
+            Path(revocation_watermark_path) if revocation_watermark_path is not None else None
+        )
+        self._revocation_high_water_mark: int = self._load_revocation_watermark()
 
-    def _resolve_signature_policy(self) -> tuple[bool, dict[str, Any]]:
-        """Return ``(require_signed, trusted_keys_map)`` honoring explicit args and env."""
-        from .signing import load_trusted_public_keys_from_env, parse_trusted_public_keys
+    def _load_revocation_watermark(self) -> int:
+        if self._revocation_watermark_path is None or not self._revocation_watermark_path.is_file():
+            return 0
+        try:
+            raw = self._revocation_watermark_path.read_text(encoding="utf-8").strip()
+            return max(0, int(raw))
+        except (OSError, ValueError):
+            return 0
+
+    def _update_revocation_watermark(self, seq: int) -> None:
+        if seq > self._revocation_high_water_mark:
+            self._revocation_high_water_mark = seq
+            if self._revocation_watermark_path is not None:
+                self._revocation_watermark_path.parent.mkdir(parents=True, exist_ok=True)
+                self._revocation_watermark_path.write_text(str(seq), encoding="utf-8")
+
+    def _resolve_signature_policy(self) -> tuple[bool, dict[str, Any], int | None]:
+        """Return ``(require_signed, trusted_keys_map, max_approval_ttl_seconds)``."""
+        from .signing import (
+            ENV_MAX_APPROVAL_TTL,
+            ENV_REQUIRE_SIGNED,
+            load_trusted_public_keys_from_env,
+            parse_trusted_public_keys,
+        )
 
         if self._trusted_approver_keys_arg is not None:
             keys = parse_trusted_public_keys(self._trusted_approver_keys_arg)
         else:
             keys = load_trusted_public_keys_from_env()
 
+        env_require = (os.getenv(ENV_REQUIRE_SIGNED) or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         if self._require_signed_approvals_arg is not None:
             require = bool(self._require_signed_approvals_arg)
         else:
-            require = bool(keys)
-        return require, keys
+            require = bool(keys) or env_require
+
+        max_ttl = self._max_approval_ttl_seconds_arg
+        if max_ttl is None:
+            raw_ttl = (os.getenv(ENV_MAX_APPROVAL_TTL) or "").strip()
+            if raw_ttl:
+                max_ttl = int(raw_ttl)
+        return require, keys, max_ttl
+
+    def assert_signing_configured(self) -> None:
+        """Fail fast if signed approvals are required but no trusted public keys are configured."""
+        require, keys, _ = self._resolve_signature_policy()
+        if require and not keys:
+            msg = (
+                "Signed approvals are required (--require-signed / "
+                "AGENT_RAC_REQUIRE_SIGNED_APPROVALS=true), but no trusted Ed25519 public keys "
+                "are configured. Set AGENT_RAC_TRUSTED_APPROVER_PUBKEYS or pass --trusted-pubkeys."
+            )
+            raise RuntimeError(msg)
 
     def _ensure_store(self) -> None:
         if PermissionGraph._store is not None:

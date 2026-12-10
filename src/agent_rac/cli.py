@@ -14,12 +14,25 @@ from .policy_yaml import PolicyValidationError, export_graph_to_yaml, import_yam
 from .scanner import scan_directory
 
 
-def _open_graph(store: str | None) -> PermissionGraph:
-    """Open a ``PermissionGraph``, honoring an explicit ``--store`` path when provided."""
+def _open_graph(
+    store: str | None,
+    *,
+    require_signed: bool | None = None,
+    trusted_pubkeys: str | None = None,
+    max_ttl: int | None = None,
+) -> PermissionGraph:
+    """Open a ``PermissionGraph``, honoring explicit CLI flags when provided."""
+    kwargs: dict[str, Any] = {}
+    if trusted_pubkeys is not None:
+        kwargs["trusted_approver_keys"] = trusted_pubkeys
+    if require_signed:
+        kwargs["require_signed_approvals"] = True
+    if max_ttl is not None:
+        kwargs["max_approval_ttl_seconds"] = max_ttl
     if store:
         PermissionGraph._store = None
-        return PermissionGraph(store_path=store)
-    return PermissionGraph()
+        return PermissionGraph(store_path=store, **kwargs)
+    return PermissionGraph(**kwargs)
 
 
 def _parse_iso_datetime(raw: str | None, *, flag_name: str) -> datetime | None:
@@ -86,7 +99,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 def _cmd_check(args: argparse.Namespace) -> int:
     try:
         at_dt = _parse_iso_datetime(args.at, flag_name="--at")
-        graph = _open_graph(args.store)
+        graph = _open_graph(
+            args.store,
+            require_signed=bool(getattr(args, "require_signed", False)),
+            trusted_pubkeys=getattr(args, "trusted_pubkeys", None),
+            max_ttl=getattr(args, "max_ttl", None),
+        )
+        graph.assert_signing_configured()
         allowed = graph.can_act(
             args.agent,
             args.action,
@@ -94,7 +113,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             on_behalf_of=args.on_behalf_of,
             at=at_dt,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
@@ -177,7 +196,18 @@ def _cmd_mcp_proxy(args: argparse.Namespace) -> int:
 
     from .integrations.telemetry import build_audit_sink_from_env, make_mcp_proxy_audit_hook
 
-    graph = _open_graph(args.store)
+    try:
+        graph = _open_graph(
+            args.store,
+            require_signed=bool(getattr(args, "require_signed", False)),
+            trusted_pubkeys=getattr(args, "trusted_pubkeys", None),
+            max_ttl=getattr(args, "max_ttl", None),
+        )
+        graph.assert_signing_configured()
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
     sink = build_audit_sink_from_env(
         jsonl_path=getattr(args, "audit_jsonl", None),
     )
@@ -245,9 +275,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_ui(args: argparse.Namespace) -> int:
     """Launch the zero-dependency embedded local Open Source UI."""
+    import getpass
     from pathlib import Path
 
-    from .signing import Ed25519Signer
+    from .signing import Ed25519Signer, is_encrypted_pem
     from .ui_server import serve_ui
 
     graph = _open_graph(args.store)
@@ -256,7 +287,14 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         print(f"Error: --scan-root is not an existing directory: {scan_root}", file=sys.stderr)
         return 2
 
-    signer = Ed25519Signer(Path(args.signing_key)) if args.signing_key else None
+    signer = None
+    if args.signing_key:
+        key_path = Path(args.signing_key)
+        passphrase: str | None = None
+        if is_encrypted_pem(key_path):
+            passphrase = getpass.getpass("Passphrase for Ed25519 signing key: ")
+        signer = Ed25519Signer(key_path, passphrase=passphrase)
+
     serve_ui(
         graph,
         host=args.host,
@@ -271,12 +309,22 @@ def _cmd_ui(args: argparse.Namespace) -> int:
 
 def _cmd_keygen(args: argparse.Namespace) -> int:
     """Generate an Ed25519 approver keypair for cryptographically signed approvals."""
+    import getpass
     import os
     from pathlib import Path
 
     from .signing import generate_approver_keypair
 
-    priv_pem, pub_pem, key_id = generate_approver_keypair()
+    passphrase: str | None = None
+    if getattr(args, "encrypt", False):
+        pw1 = getpass.getpass("Enter passphrase to encrypt private key: ")
+        pw2 = getpass.getpass("Confirm passphrase: ")
+        if not pw1 or pw1 != pw2:
+            print("Error: passphrases did not match or were empty.", file=sys.stderr)
+            return 2
+        passphrase = pw1
+
+    priv_pem, pub_pem, key_id = generate_approver_keypair(passphrase=passphrase)
     priv_path = Path(args.out_private)
     pub_path = Path(args.out_public)
 
@@ -289,11 +337,13 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
         fh.write(priv_pem)
     pub_path.write_text(pub_pem, encoding="utf-8")
 
+    enc_note = "passphrase-encrypted, mode 0600" if passphrase else "UNENCRYPTED — pass --encrypt for passphrase protection, mode 0600"
     print(f"Generated Ed25519 approver keypair ({key_id}):")
-    print(f"  Private key (keep out of agent reach, mode 0600): {priv_path}")
-    print(f"  Public key  (share with enforcement runtime):     {pub_path}")
-    print("\nEnable enforcement-time signature verification:")
+    print(f"  Private key ({enc_note}): {priv_path}")
+    print(f"  Public key  (share with enforcement runtime): {pub_path}")
+    print("\nEnable fail-closed enforcement-time signature verification:")
     print(f"  export AGENT_RAC_TRUSTED_APPROVER_PUBKEYS={pub_path.resolve()}")
+    print("  export AGENT_RAC_REQUIRE_SIGNED_APPROVALS=true")
     print("\nSign approvals in local UI:")
     print(f"  rac ui --signing-key {priv_path.resolve()}")
     return 0
@@ -337,6 +387,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--on-behalf-of", default=None, help="Optional delegating user ID.")
     p_check.add_argument("--at", default=None, help="Optional ISO-8601 timestamp for temporal check.")
     p_check.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_check.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="Fail closed (exit 2) if no trusted Ed25519 approver public keys are configured.",
+    )
+    p_check.add_argument(
+        "--trusted-pubkeys",
+        default=None,
+        help="Comma-separated Ed25519 public key PEM path(s) (overrides AGENT_RAC_TRUSTED_APPROVER_PUBKEYS).",
+    )
+    p_check.add_argument(
+        "--max-ttl",
+        type=int,
+        default=None,
+        help="Maximum allowed signed grant TTL in seconds (rejects indefinite or longer grants).",
+    )
     p_check.set_defaults(func=_cmd_check)
 
     # rac history
@@ -399,6 +465,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Automatically stage proposed grants for denied tool calls.",
     )
     p_proxy.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_proxy.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="Fail closed (exit 2) if no trusted Ed25519 approver public keys are configured.",
+    )
+    p_proxy.add_argument(
+        "--trusted-pubkeys",
+        default=None,
+        help="Comma-separated Ed25519 public key PEM path(s) (overrides AGENT_RAC_TRUSTED_APPROVER_PUBKEYS).",
+    )
+    p_proxy.add_argument(
+        "--max-ttl",
+        type=int,
+        default=None,
+        help="Maximum allowed signed grant TTL in seconds (rejects indefinite or longer grants).",
+    )
     p_proxy.add_argument(
         "--audit-jsonl",
         default=None,
@@ -471,6 +553,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--out-public",
         default="rac-approver-public.pem",
         help="Destination path for Ed25519 public key PEM.",
+    )
+    p_kg.add_argument(
+        "--encrypt",
+        action="store_true",
+        help="Prompt for a passphrase to encrypt the Ed25519 private key PEM.",
     )
     p_kg.set_defaults(func=_cmd_keygen)
 

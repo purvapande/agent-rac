@@ -5,6 +5,14 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-10
+
+### Security
+- **Tamper-Proof Expiry Enforcement (`agent_rac.grants`)**: `GrantNode.is_active_at()` now enforces the earliest of `effective_until` and the signed `approved_effective_until`, and `GrantNode.verify_signature()` rejects grants whose `effectiveUntil` triple was stripped or whose single-valued signed fields have duplicate injected triples (`tampered=True`).
+- **Signed Monotonic Revocation List (`agent_rac.signing`, `agent_rac.grants`, `agent_rac.graph`)**: `revoke_grant()` and `edit_and_supersede_grant()` now update an Ed25519-signed `SignedRevocationList` with a strictly increasing `sequence` number and signed per-grant `revoked_at` timestamps. Deleting revocation triples from a grant node cannot restore access, and deleting or rolling back the revocation list below the enforcer's high-water mark (`revocation_watermark_path`) fails closed (`DENY`).
+- **Fail-Closed Enforcement & Max Signed TTL (`agent_rac.graph`, `agent_rac.cli`)**: Added `--require-signed`, `--trusted-pubkeys`, `--max-ttl` to `rac check` and `rac mcp-proxy` (plus `AGENT_RAC_REQUIRE_SIGNED_APPROVALS` and `AGENT_RAC_MAX_APPROVAL_TTL_SECONDS`). Refuses to start (exit 2) when `--require-signed` is enabled without trusted public keys.
+- **Passphrase-Encrypted Keys & Pluggable External Signers (`agent_rac.signing`, `agent_rac.cli`)**: Added `--encrypt` passphrase protection for `rac keygen` (with automatic `getpass` prompt in `rac ui --signing-key`) and `CallbackApprovalSigner` for OS keychain / hardware key / KMS signers.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added & Security

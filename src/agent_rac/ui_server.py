@@ -562,6 +562,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             grant_id,
                             approver,
                             reason=str(body.get("reason") or "Revoked via local UI"),
+                            signer=state.approval_signer,
                         )
                         self._send_json(_serialize_grant(node))
                         return
