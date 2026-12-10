@@ -43,6 +43,7 @@ def _grant_approved(
     **approve_kwargs: Any,
 ) -> Any:
     p = pg.propose_grant(subject, action, resource, proposed_by="scanner")
+    approve_kwargs.setdefault("execution_mode", "standing")
     return pg.approve_grant(p.grant_id, "human:alice", **approve_kwargs)
 
 
@@ -297,7 +298,7 @@ def test_b12_b13_b15_b19_store_isolation_watermark_and_start_time(tmp_path: Path
         proposed_by="agent:bot",
         effective_from=future_start,
     )
-    approved = dev_pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=3600)
+    approved = dev_pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=3600, execution_mode="standing")
     assert approved.effective_from is not None
     assert (approved.effective_from - datetime.now(UTC)).total_seconds() < 60
 
@@ -313,18 +314,18 @@ def test_b14_b26_invariants_and_expired_grants(oxigraph_tmp_path: Path) -> None:
     ):
         p = pg.propose_grant("agent:bot", act, res, proposed_by="scanner")
         with pytest.raises(PermissionInvariantViolation):
-            pg.approve_grant(p.grant_id, "human:alice")
+            pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
 
     # B14: code/.env + api/* and secret/* + infra/shell blocked
     _grant_approved(pg, "agent:envbot", "read", "code/.env")
     p_api = pg.propose_grant("agent:envbot", "read", "api/evil.example", proposed_by="scanner")
     with pytest.raises(PermissionInvariantViolation, match="no-lethal-trifecta"):
-        pg.approve_grant(p_api.grant_id, "human:alice")
+        pg.approve_grant(p_api.grant_id, "human:alice", execution_mode="standing")
 
     # B26: Expired secret grant does NOT trigger false lethal-trifecta alarm later
     past = datetime.now(UTC) - timedelta(hours=2)
     p_old = pg.propose_grant("agent:expbot", "read", "secret/OLD_KEY", proposed_by="scanner")
-    pg.approve_grant(p_old.grant_id, "human:alice", effective_from=past, ttl_seconds=60, approved_at=past)
+    pg.approve_grant(p_old.grant_id, "human:alice", effective_from=past, ttl_seconds=60, approved_at=past, execution_mode="standing")
     # Now expired -> approving api egress succeeds
     ok = _grant_approved(pg, "agent:expbot", "read", "api/status.example.com")
     assert ok.status == "approved"

@@ -62,7 +62,7 @@ def test_no_self_escalation_blocks_agent_writing_permissions_with_rollback(
     quads_before = _quad_count(pg)
 
     with pytest.raises(PermissionInvariantViolation, match="no-self-escalation"):
-        pg.approve_grant(g.grant_id, "human:alice")
+        pg.approve_grant(g.grant_id, "human:alice", execution_mode="standing")
 
     # Atomic rollback: graph unchanged and grant remains PROPOSED
     assert _quad_count(pg) == quads_before
@@ -79,7 +79,7 @@ def test_no_self_escalation_blocks_delete_and_admin_allows_read(
 
     # Read on permissions/* is allowed
     g_read = pg.propose_grant("audit-bot", "read", "permissions/policy", proposed_by="scanner")
-    approved = pg.approve_grant(g_read.grant_id, "human:alice")
+    approved = pg.approve_grant(g_read.grant_id, "human:alice", execution_mode="standing")
     assert approved.status == GrantStatus.APPROVED
 
     # Delete and admin on permissions/* or resource/permissions are blocked
@@ -91,7 +91,7 @@ def test_no_self_escalation_blocks_delete_and_admin_allows_read(
         g_bad = pg.propose_grant("rogue-bot", act, res, proposed_by="scanner")
         before = _quad_count(pg)
         with pytest.raises(PermissionInvariantViolation, match="no-self-escalation"):
-            pg.approve_grant(g_bad.grant_id, "human:alice")
+            pg.approve_grant(g_bad.grant_id, "human:alice", execution_mode="standing")
         assert _quad_count(pg) == before
 
 
@@ -124,7 +124,7 @@ def test_no_self_escalation_detects_agent_as_approved_by(oxigraph_tmp_path: Path
 def test_edit_and_supersede_atomic_rollback_on_escalation(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     g1 = pg.propose_grant("helper-bot", "read", "table/orders", proposed_by="scanner")
-    pg.approve_grant(g1.grant_id, "human:alice")
+    pg.approve_grant(g1.grant_id, "human:alice", execution_mode="standing")
     quads_before = _quad_count(pg)
 
     with pytest.raises(PermissionInvariantViolation, match="no-self-escalation"):
@@ -133,6 +133,7 @@ def test_edit_and_supersede_atomic_rollback_on_escalation(oxigraph_tmp_path: Pat
             "human:bob",
             action="admin",
             resource="permissions/policy",
+            execution_mode="standing",
         )
 
     assert _quad_count(pg) == quads_before
@@ -151,7 +152,7 @@ def test_no_audit_tampering_blocks_agent_and_role_on_audit_log(oxigraph_tmp_path
 
     # Read on table/audit_log is permitted
     g_read = pg.propose_grant("auditor-bot", "read", "table/audit_log", proposed_by="scanner")
-    assert pg.approve_grant(g_read.grant_id, "human:alice").status == GrantStatus.APPROVED
+    assert pg.approve_grant(g_read.grant_id, "human:alice", execution_mode="standing").status == GrantStatus.APPROVED
 
     # Agent write/delete/admin on table/audit_log -> blocked + rollback
     for subj, act in [
@@ -163,7 +164,7 @@ def test_no_audit_tampering_blocks_agent_and_role_on_audit_log(oxigraph_tmp_path
         g_bad = pg.propose_grant(subj, act, "table/audit_log", proposed_by="scanner")
         before = _quad_count(pg)
         with pytest.raises(PermissionInvariantViolation, match="no-audit-tampering"):
-            pg.approve_grant(g_bad.grant_id, "human:alice")
+            pg.approve_grant(g_bad.grant_id, "human:alice", execution_mode="standing")
         assert _quad_count(pg) == before
         reloaded = pg.get_grant(g_bad.grant_id)
         assert reloaded is not None
@@ -182,7 +183,7 @@ def test_no_audit_tampering_blocks_control_plane_audit_resource(oxigraph_tmp_pat
     before = _quad_count(pg)
 
     with pytest.raises(PermissionInvariantViolation, match="no-audit-tampering"):
-        pg.approve_grant(g.grant_id, "human:sec")
+        pg.approve_grant(g.grant_id, "human:sec", execution_mode="standing")
 
     assert _quad_count(pg) == before
     assert pg.can_act("ops-bot", "write", "infra/audit_stream") is False
@@ -206,11 +207,11 @@ def test_no_lethal_trifecta_blocks_secret_read_plus_external_egress(
 
     # Step 1: restricted secret read alone is allowed
     g_secret = pg.propose_grant("exfil-bot", "read", "secret/STRIPE_KEY", proposed_by="scanner")
-    pg.approve_grant(g_secret.grant_id, "human:alice")
+    pg.approve_grant(g_secret.grant_id, "human:alice", execution_mode="standing")
 
     # Step 2: non-egress read (e.g. local table) is allowed alongside secret read
     g_table_read = pg.propose_grant("exfil-bot", "read", "table/orders", proposed_by="scanner")
-    pg.approve_grant(g_table_read.grant_id, "human:alice")
+    pg.approve_grant(g_table_read.grant_id, "human:alice", execution_mode="standing")
 
     # Step 3: adding ANY external egress (including HTTP GET/read on http/* or api/*) triggers lethal trifecta + atomic rollback
     for act, res in [
@@ -225,7 +226,7 @@ def test_no_lethal_trifecta_blocks_secret_read_plus_external_egress(
         g_egress = pg.propose_grant("exfil-bot", act, res, proposed_by="scanner")
         before = _quad_count(pg)
         with pytest.raises(PermissionInvariantViolation, match="no-lethal-trifecta"):
-            pg.approve_grant(g_egress.grant_id, "human:bob")
+            pg.approve_grant(g_egress.grant_id, "human:bob", execution_mode="standing")
         assert _quad_count(pg) == before
         reloaded = pg.get_grant(g_egress.grant_id)
         assert reloaded is not None
@@ -243,15 +244,15 @@ def test_no_lethal_trifecta_sensitivity_restricted_and_revocation_clears(
         proposed_by="scanner",
         sensitivity=SensitivityLevel.RESTRICTED,
     )
-    pg.approve_grant(g_pii.grant_id, "human:alice")
+    pg.approve_grant(g_pii.grant_id, "human:alice", execution_mode="standing")
 
     g_egress = pg.propose_grant("crm-bot", "execute", "api/external_crm", proposed_by="scanner")
     with pytest.raises(PermissionInvariantViolation, match="no-lethal-trifecta"):
-        pg.approve_grant(g_egress.grant_id, "human:bob")
+        pg.approve_grant(g_egress.grant_id, "human:bob", execution_mode="standing")
 
     # Revoking the restricted grant allows the egress grant to be approved
     pg.revoke_grant(g_pii.grant_id, "human:sec", reason="Removed PII access")
-    approved = pg.approve_grant(g_egress.grant_id, "human:bob")
+    approved = pg.approve_grant(g_egress.grant_id, "human:bob", execution_mode="standing")
     assert approved.status == GrantStatus.APPROVED
 
 
@@ -263,11 +264,11 @@ def test_no_lethal_trifecta_warn_mode_logs_and_allows(
     pg = PermissionGraph()
 
     g1 = pg.propose_grant("warn-bot", "read", "secret/API_TOKEN", proposed_by="scanner")
-    pg.approve_grant(g1.grant_id, "human:alice")
+    pg.approve_grant(g1.grant_id, "human:alice", execution_mode="standing")
 
     g2 = pg.propose_grant("warn-bot", "execute", "http/partner.example.com", proposed_by="scanner")
     with caplog.at_level(logging.WARNING, logger="agent_rac.invariants"):
-        approved = pg.approve_grant(g2.grant_id, "human:bob")
+        approved = pg.approve_grant(g2.grant_id, "human:bob", execution_mode="standing")
 
     assert approved.status == GrantStatus.APPROVED
     assert any("no-lethal-trifecta" in rec.message for rec in caplog.records)
@@ -295,9 +296,9 @@ def test_registry_list_enable_disable_and_reset(oxigraph_tmp_path: Path) -> None
 
     pg = PermissionGraph()
     g1 = pg.propose_grant("bot-1", "read", "secret/stripe_key", proposed_by="scanner")
-    pg.approve_grant(g1.grant_id, "human:alice")
+    pg.approve_grant(g1.grant_id, "human:alice", execution_mode="standing")
     g2 = pg.propose_grant("bot-1", "execute", "http/api.example.com", proposed_by="scanner")
-    approved = pg.approve_grant(g2.grant_id, "human:alice")
+    approved = pg.approve_grant(g2.grant_id, "human:alice", execution_mode="standing")
     assert approved.status == GrantStatus.APPROVED
 
     # Re-enabling detects the violation on evaluate()
@@ -343,12 +344,12 @@ def test_custom_sparql_ask_invariant_blocks_and_rolls_back(oxigraph_tmp_path: Pa
     before = _quad_count(pg)
 
     with pytest.raises(PermissionInvariantViolation, match="no-table-deletes"):
-        pg.approve_grant(g.grant_id, "human:alice")
+        pg.approve_grant(g.grant_id, "human:alice", execution_mode="standing")
     assert _quad_count(pg) == before
 
     # Unregistering custom invariant allows approval
     INVARIANTS.unregister("no-table-deletes")
-    approved = pg.approve_grant(g.grant_id, "human:alice")
+    approved = pg.approve_grant(g.grant_id, "human:alice", execution_mode="standing")
     assert approved.status == GrantStatus.APPROVED
 
 
@@ -376,7 +377,7 @@ def test_custom_callable_invariant_and_isolated_registry(oxigraph_tmp_path: Path
 
     pg = PermissionGraph()
     g = pg.propose_grant("doc-bot", "read", "doc/forbidden", proposed_by="scanner")
-    pg.approve_grant(g.grant_id, "human:alice")
+    pg.approve_grant(g.grant_id, "human:alice", execution_mode="standing")
 
     with pytest.raises(PermissionInvariantViolation, match="doc/forbidden"):
         registry.evaluate(pg.store)  # type: ignore[arg-type]

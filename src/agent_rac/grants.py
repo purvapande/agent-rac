@@ -10,6 +10,7 @@ reconstruct historical access decisions accurately.
 from __future__ import annotations
 
 import logging
+import re
 import unicodedata
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -70,6 +71,13 @@ P_APPROVAL_KEY_ID = f"{_GP}/approvalKeyId"
 P_APPROVED_EFFECTIVE_FROM = f"{_GP}/approvedEffectiveFrom"
 P_APPROVED_EFFECTIVE_UNTIL = f"{_GP}/approvedEffectiveUntil"
 P_EXECUTION_MODE = f"{_GP}/executionMode"
+# E14: the proposer's requested risk / execution mode are stored separately and are
+# never inherited by an approval. The effective P_RISK_LEVEL / P_EXECUTION_MODE triples
+# are written only by the approver.
+P_REQUESTED_RISK_LEVEL = f"{_GP}/requestedRiskLevel"
+P_REQUESTED_EXECUTION_MODE = f"{_GP}/requestedExecutionMode"
+# Records whether the approval carried an Ed25519 signature ("signed") or not ("unsigned").
+P_APPROVAL_SIGNED = f"{_GP}/approvalSigned"
 _REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
 P_REVOCATION_LIST_JSON = f"{_GP}/revocationListJson"
 
@@ -125,7 +133,12 @@ class GrantNode(BaseModel):
     approval_signature: str | None = None
     approval_key_id: str | None = None
     approved_effective_until: datetime | None = None
+    approval_signed: bool | None = None
+    requested_risk_level: RiskLevel | None = None
+    requested_execution_mode: ExecutionMode | None = None
     tampered: bool = False
+    tamper_reasons: list[str] = Field(default_factory=list)
+    all_subjects: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     def verify_signature(
@@ -205,7 +218,17 @@ class GrantNode(BaseModel):
         return GrantStatus.PROPOSED
 
     def is_active_at(self, at: datetime) -> bool:
-        """Return True iff this grant is approved and effective at timestamp *at*."""
+        """Return True iff this grant is approved, untampered, and effective at *at*.
+
+        C13: a grant whose stored triples are invalid, duplicated, or mutually
+        inconsistent (``tampered``) is never active, whether or not signing is on.
+        """
+        if self.tampered:
+            return False
+        return self.window_active_at(at)
+
+    def window_active_at(self, at: datetime) -> bool:
+        """Return True iff the approval window covers *at* (ignores integrity checks)."""
         t = _ensure_utc(at)
         if self.approved_at is None or self.rejected_at is not None:
             return False
@@ -254,20 +277,151 @@ def _normalize_subject(subject: str) -> str:
     return f"agent:{s}"
 
 
-def _validate_human_approver(approver_id: str, *, grant_subject: str | None = None) -> str:
+def _validate_human_approver(
+    approver_id: str,
+    *,
+    grant_subject: str | None = None,
+    proposed_by: str | None = None,
+) -> str:
+    """Validate a lifecycle actor (approver / reviewer / revoker); raise ``ValueError`` if invalid.
+
+    The id must match ``human:<name>`` exactly (``<name>`` in ``[a-z0-9._-]{1,64}``),
+    must not look like a bot/agent/service, and (for approvals) must differ from the
+    grant subject and the proposer after normalisation. Nothing is stripped or
+    lower-cased first: ``" human:alice"`` or ``"human:Alice"`` are rejected, not fixed.
+    """
     from .invariants import _is_valid_human_approver
 
-    cleaned = (approver_id or "").strip()
-    if not cleaned:
+    if not isinstance(approver_id, str) or not approver_id.strip():
         msg = "approver_id must be a non-empty human identifier"
         raise ValueError(msg)
-    if not _is_valid_human_approver(cleaned, grant_subject=grant_subject):
+    if not _is_valid_human_approver(
+        approver_id, grant_subject=grant_subject, proposed_by=proposed_by
+    ):
         msg = (
-            "Agents cannot approve grants; invalid or non-human approver "
-            f"(only human:/user:/admin: or bare human IDs allowed): {approver_id!r}"
+            "Agents cannot approve grants; invalid or non-human approver (expected "
+            "'human:<name>' with <name> in [a-z0-9._-]{1,64}, not a bot/agent/service "
+            f"name, and different from the grant subject and proposer): {approver_id!r}"
+        )
+        raise ValueError(msg)
+    return approver_id
+
+
+def _validate_lifecycle_actor(actor_id: str) -> str:
+    """Validate a rejecting / revoking actor.
+
+    Rejection and revocation only ever reduce access, so legacy ``user:``/``admin:``
+    human prefixes remain accepted here; the id must still be a strict ASCII
+    identifier that does not look like an agent/bot/service.
+    """
+    from .invariants import _is_valid_human_approver
+
+    if not isinstance(actor_id, str) or not actor_id.strip():
+        msg = "approver_id must be a non-empty human identifier"
+        raise ValueError(msg)
+    if not _is_valid_human_approver(actor_id, allow_legacy=True):
+        msg = (
+            "Agents cannot approve, reject or revoke grants; invalid or non-human "
+            f"identifier: {actor_id!r}"
+        )
+        raise ValueError(msg)
+    return actor_id
+
+
+_PROPOSER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}")
+_HUMAN_CLAIM_PREFIXES = ("human:", "user:", "admin:")
+
+
+def _normalize_proposer(proposed_by: str) -> str:
+    """Validate the caller identity recorded as ``proposedBy`` (provenance).
+
+    The proposer is whoever calls ``propose_grant`` (an agent, scanner, proxy, CI job,
+    or the local UI). It is stored verbatim only if it is a plain ASCII identifier;
+    unicode look-alikes, whitespace and control characters are rejected. A proposal
+    may never claim a human identity (``human:``/``user:``/``admin:``): human identity
+    is recorded only by an approval, so a proposer cannot spoof human provenance.
+    """
+    raw = proposed_by if isinstance(proposed_by, str) else ""
+    cleaned = raw.strip()
+    if not cleaned:
+        msg = "proposed_by must not be empty"
+        raise ValueError(msg)
+    if unicodedata.normalize("NFKC", cleaned) != cleaned or not _PROPOSER_RE.fullmatch(cleaned):
+        msg = f"Invalid proposed_by identity: {proposed_by!r}"
+        raise ValueError(msg)
+    if cleaned.lower().startswith(_HUMAN_CLAIM_PREFIXES):
+        msg = (
+            "proposed_by must identify the calling agent/service, not a human principal "
+            f"(human provenance is recorded only by approval): {proposed_by!r}"
         )
         raise ValueError(msg)
     return cleaned
+
+
+_ACTION_RISK: dict[str, RiskLevel] = {
+    "read": RiskLevel.LOW,
+    "propose": RiskLevel.LOW,
+    "execute": RiskLevel.MEDIUM,
+    "write": RiskLevel.MEDIUM,
+    "delete": RiskLevel.HIGH,
+    "admin": RiskLevel.CRITICAL,
+}
+_SENSITIVITY_RISK: dict[str, RiskLevel] = {
+    "public": RiskLevel.LOW,
+    "internal": RiskLevel.LOW,
+    "confidential": RiskLevel.MEDIUM,
+    "restricted": RiskLevel.HIGH,
+    "control_plane": RiskLevel.CRITICAL,
+}
+_RISK_ORDER = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+
+
+def _compute_risk_level(action: str, resource: str, sensitivity: str | None) -> RiskLevel:
+    """Server-side risk for an approval (E14): derived from action + resource sensitivity.
+
+    Never derived from the proposer's requested risk. Unknown inputs map to CRITICAL.
+    """
+    a_risk = _ACTION_RISK.get((action or "").strip().lower(), RiskLevel.CRITICAL)
+    s_risk = _SENSITIVITY_RISK.get((sensitivity or "").strip().lower(), RiskLevel.CRITICAL)
+    risk = max(a_risk, s_risk, key=_RISK_ORDER.index)
+    res_low = (resource or "").strip().lower()
+    if (
+        (action or "").strip().lower() == "execute"
+        and res_low.startswith(("mcp/", "tool/", "api/", "http/", "endpoint/"))
+        and _RISK_ORDER.index(risk) < _RISK_ORDER.index(RiskLevel.HIGH)
+    ):
+        risk = RiskLevel.HIGH
+    return risk
+
+
+def _coerce_execution_mode(value: ExecutionMode | str | None, *, what: str) -> ExecutionMode:
+    if value is None:
+        msg = (
+            f"{what}: execution_mode must be passed explicitly by the approver "
+            "('standing' or 'require_human_approval'); the proposer's requested mode "
+            "is never inherited"
+        )
+        raise ValueError(msg)
+    if isinstance(value, ExecutionMode):
+        return value
+    if not isinstance(value, str):
+        msg = f"Invalid execution_mode: {value!r}"
+        raise TypeError(msg)
+    try:
+        return ExecutionMode(value.strip().lower())
+    except ValueError:
+        msg = f"Invalid execution_mode: {value!r}"
+        raise ValueError(msg) from None
+
+
+def _coerce_risk_level(value: RiskLevel | str) -> RiskLevel:
+    if isinstance(value, RiskLevel):
+        return value
+    try:
+        return RiskLevel(str(value).strip().lower())
+    except ValueError:
+        msg = f"Invalid risk_level: {value!r}"
+        raise ValueError(msg) from None
 
 
 def _derive_sensitivity(
@@ -344,6 +498,271 @@ def _resource_matches(granted: str, requested: str) -> bool:
     return bool(g.endswith("/") and r.startswith(g))
 
 
+# Single-valued predicates: more than one distinct value means the stored grant was
+# edited outside the lifecycle API (C13). Such grants are never active and poison
+# every decision for their subject (deny).
+_SINGLE_VALUED_PREDICATES = (
+    P_SUBJECT,
+    P_ACTION,
+    P_RESOURCE,
+    P_PROPOSED_BY,
+    P_PROPOSED_AT,
+    P_APPROVED_BY,
+    P_APPROVED_AT,
+    P_REVOKED_BY,
+    P_REVOKED_AT,
+    P_REJECTED_BY,
+    P_REJECTED_AT,
+    P_APPROVED_EFFECTIVE_FROM,
+    P_APPROVED_EFFECTIVE_UNTIL,
+    P_APPROVAL_SIGNATURE,
+    P_APPROVAL_KEY_ID,
+    P_APPROVAL_SIGNED,
+    P_RISK_LEVEL,
+    P_SENSITIVITY,
+    P_EXECUTION_MODE,
+    P_REQUESTED_RISK_LEVEL,
+    P_REQUESTED_EXECUTION_MODE,
+    P_SUPERSEDES,
+    P_SUPERSEDED_BY,
+)
+_STATUS_VALUES = frozenset(s.value for s in GrantStatus)
+
+
+def _safe_parse_dt(raw: str | None, reasons: list[str], pred: str) -> datetime | None:
+    try:
+        return _parse_dt(raw)
+    except (TypeError, ValueError):
+        reasons.append(f"unparsable datetime on {pred.rsplit('/', 1)[-1]}")
+        return None
+
+
+def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
+    """Build a ``GrantNode`` from raw predicate values, recording integrity failures.
+
+    C13 policy (documented choice: DENY): any invalid enum value, unparsable timestamp,
+    duplicate value on a single-valued predicate, or lifecycle inconsistency marks the
+    grant ``tampered``. Tampered grants are never active (``is_active_at`` is False) and
+    ``evaluate_access`` denies every request for the grant's subject while one exists.
+    """
+    reasons: list[str] = []
+    for pred in _SINGLE_VALUED_PREDICATES:
+        if len(set(props.get(pred, []))) > 1:
+            reasons.append(f"multiple values for {pred.rsplit('/', 1)[-1]}")
+
+    def first(pred: str) -> str | None:
+        vals = props.get(pred) or []
+        return min(set(vals)) if vals else None
+
+    subjects = sorted(set(props.get(P_SUBJECT, [])))
+    subject = subjects[0] if subjects else ""
+    action = first(P_ACTION) or ""
+    resource = first(P_RESOURCE) or ""
+    if not subject or not action or not resource:
+        reasons.append("missing subject/action/resource")
+    elif action not in {t.value for t in ActionTier}:
+        reasons.append("invalid action")
+    proposed_by = first(P_PROPOSED_BY) or "unknown"
+    proposed_at = _safe_parse_dt(first(P_PROPOSED_AT), reasons, P_PROPOSED_AT) or _utcnow()
+
+    approved_by = first(P_APPROVED_BY)
+    approved_at = _safe_parse_dt(first(P_APPROVED_AT), reasons, P_APPROVED_AT)
+    revoked_by = first(P_REVOKED_BY)
+    revoked_dts = [
+        d for v in props.get(P_REVOKED_AT, []) if (d := _safe_parse_dt(v, reasons, P_REVOKED_AT))
+    ]
+    revoked_at = min(revoked_dts) if revoked_dts else None
+    rejected_by = first(P_REJECTED_BY)
+    rejected_dts = [
+        d
+        for v in props.get(P_REJECTED_AT, [])
+        if (d := _safe_parse_dt(v, reasons, P_REJECTED_AT))
+    ]
+    rejected_at = min(rejected_dts) if rejected_dts else None
+
+    # Because triples are append-only, multiple effectiveFrom/effectiveUntil may exist:
+    # take the signed approvedEffectiveFrom (or latest effectiveFrom) and the earliest
+    # effectiveUntil (revocation closes it).
+    app_from_dts = [
+        d
+        for v in props.get(P_APPROVED_EFFECTIVE_FROM, [])
+        if (d := _safe_parse_dt(v, reasons, P_APPROVED_EFFECTIVE_FROM))
+    ]
+    eff_from_dts = [
+        d
+        for v in props.get(P_EFFECTIVE_FROM, [])
+        if (d := _safe_parse_dt(v, reasons, P_EFFECTIVE_FROM))
+    ]
+    eff_until_dts = [
+        d
+        for v in props.get(P_EFFECTIVE_UNTIL, [])
+        if (d := _safe_parse_dt(v, reasons, P_EFFECTIVE_UNTIL))
+    ]
+    eff_from = (
+        max(app_from_dts) if app_from_dts else (max(eff_from_dts) if eff_from_dts else None)
+    )
+    eff_until = min(eff_until_dts) if eff_until_dts else None
+    app_until_raw = first(P_APPROVED_EFFECTIVE_UNTIL)
+    approved_effective_until = _safe_parse_dt(
+        app_until_raw, reasons, P_APPROVED_EFFECTIVE_UNTIL
+    )
+
+    # Derive canonical current status from immutable lifecycle timestamps
+    if revoked_at is not None:
+        status = GrantStatus.REVOKED
+    elif rejected_at is not None:
+        status = GrantStatus.REJECTED
+    elif approved_at is not None:
+        status = GrantStatus.APPROVED
+    else:
+        status = GrantStatus.PROPOSED
+
+    # Lifecycle consistency: every status triple must be backed by its timestamp and
+    # actor, and vice versa (a forged "approved" status or approvedBy fails closed).
+    status_vals = set(props.get(P_STATUS, []))
+    if not status_vals <= _STATUS_VALUES:
+        reasons.append("invalid status value")
+    for st, ts, actor in (
+        (GrantStatus.APPROVED, approved_at, approved_by),
+        (GrantStatus.REVOKED, revoked_at, revoked_by),
+        (GrantStatus.REJECTED, rejected_at, rejected_by),
+    ):
+        present = st.value in status_vals
+        if present != (ts is not None) or (ts is not None) != (actor is not None):
+            reasons.append(f"inconsistent {st.value} lifecycle triples")
+
+    supersedes_raw = first(P_SUPERSEDES)
+    superseded_by_raw = first(P_SUPERSEDED_BY)
+    if superseded_by_raw and revoked_at is None and rejected_at is None:
+        reasons.append("supersededBy without revocation/rejection")
+
+    def parse_enum(pred: str, enum_cls: Any) -> Any:
+        raw = first(pred)
+        if raw is None:
+            return None
+        try:
+            return enum_cls(raw)
+        except ValueError:
+            reasons.append(f"invalid value for {pred.rsplit('/', 1)[-1]}")
+            return None
+
+    risk_eff = parse_enum(P_RISK_LEVEL, RiskLevel)
+    risk_req = parse_enum(P_REQUESTED_RISK_LEVEL, RiskLevel)
+    mode_eff = parse_enum(P_EXECUTION_MODE, ExecutionMode)
+    mode_req = parse_enum(P_REQUESTED_EXECUTION_MODE, ExecutionMode)
+    sens = first(P_SENSITIVITY)
+    if sens is not None and sens not in {lvl.value for lvl in SensitivityLevel}:
+        reasons.append("invalid sensitivity value")
+
+    has_requested = P_REQUESTED_RISK_LEVEL in props or P_REQUESTED_EXECUTION_MODE in props
+    if approved_at is not None:
+        if has_requested and (P_EXECUTION_MODE not in props or P_RISK_LEVEL not in props):
+            # Approval always writes both effective values; one missing means deletion.
+            reasons.append("approved grant missing executionMode/riskLevel")
+        signed_flag = first(P_APPROVAL_SIGNED)
+        if signed_flag is not None and signed_flag not in ("signed", "unsigned"):
+            reasons.append("invalid approvalSigned value")
+    elif P_EXECUTION_MODE in props and has_requested:
+        reasons.append("unapproved grant carries an effective executionMode")
+
+    tampered = bool(reasons)
+    if mode_eff is not None:
+        exec_mode_val = mode_eff
+    elif P_EXECUTION_MODE in props:
+        exec_mode_val = ExecutionMode.REQUIRE_HUMAN_APPROVAL  # invalid value (tampered)
+    elif approved_at is None and mode_req is not None:
+        exec_mode_val = mode_req  # proposal: show the requested mode
+    elif approved_at is None and P_REQUESTED_EXECUTION_MODE in props:
+        exec_mode_val = ExecutionMode.REQUIRE_HUMAN_APPROVAL
+    else:
+        exec_mode_val = ExecutionMode.STANDING  # legacy grant predating execution modes
+    if risk_eff is not None:
+        risk_val = risk_eff
+    elif P_RISK_LEVEL not in props and approved_at is None and risk_req is not None:
+        risk_val = risk_req
+    elif P_RISK_LEVEL in props or P_REQUESTED_RISK_LEVEL in props:
+        risk_val = RiskLevel.CRITICAL  # invalid value (tampered)
+    else:
+        risk_val = RiskLevel.MEDIUM
+
+    signed_raw = first(P_APPROVAL_SIGNED)
+    approval_signed: bool | None
+    if approved_at is None:
+        approval_signed = None
+    elif signed_raw is not None:
+        approval_signed = signed_raw == "signed" and bool(first(P_APPROVAL_SIGNATURE))
+    else:
+        approval_signed = bool(first(P_APPROVAL_SIGNATURE))
+
+    return GrantNode(
+        grant_id=_extract_grant_id(g_iri),
+        iri=g_iri,
+        subject=subject,
+        action=action,
+        resource=resource,
+        status=status,
+        effective_from=eff_from,
+        effective_until=eff_until,
+        proposed_by=proposed_by,
+        proposed_at=proposed_at,
+        approved_by=approved_by,
+        approved_at=approved_at,
+        revoked_by=revoked_by,
+        revoked_at=revoked_at,
+        rejected_by=rejected_by,
+        rejected_at=rejected_at,
+        rejection_reason=first(P_REJECTION_REASON),
+        supersedes=_extract_grant_id(supersedes_raw) if supersedes_raw else None,
+        superseded_by=_extract_grant_id(superseded_by_raw) if superseded_by_raw else None,
+        risk_level=risk_val,
+        evidence=first(P_EVIDENCE),
+        reasoning=first(P_REASONING),
+        sensitivity=sens,
+        execution_mode=exec_mode_val,
+        approval_signature=first(P_APPROVAL_SIGNATURE),
+        approval_key_id=first(P_APPROVAL_KEY_ID),
+        approved_effective_until=approved_effective_until,
+        approval_signed=approval_signed,
+        requested_risk_level=risk_req,
+        requested_execution_mode=mode_req,
+        tampered=tampered,
+        tamper_reasons=reasons,
+        all_subjects=subjects,
+    )
+
+
+def hydrate_grants_from_store(
+    store: Any, grant_iris: list[str] | None = None
+) -> list[GrantNode]:
+    """Load ``GrantNode`` objects (newest first) from a raw Oxigraph-compatible store."""
+    filter_clause = ""
+    if grant_iris is not None:
+        if not grant_iris:
+            return []
+        values = " ".join(f"<{iri}>" for iri in grant_iris)
+        filter_clause = f"VALUES ?g {{ {values} }}"
+
+    q = f"""
+    SELECT ?g ?p ?o WHERE {{
+      GRAPH <{GRAPH_IRI}> {{
+        {filter_clause}
+        ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
+        ?g ?p ?o .
+      }}
+    }}
+    """
+    grouped: dict[str, dict[str, list[str]]] = {}
+    for row in store.query(q):
+        g_iri = _term_str(row["g"])
+        p_iri = _term_str(row["p"])
+        o_val = _term_str(row["o"])
+        grouped.setdefault(g_iri, {}).setdefault(p_iri, []).append(o_val)
+
+    out = [_hydrate_one(g_iri, props) for g_iri, props in grouped.items()]
+    out.sort(key=lambda g: g.proposed_at, reverse=True)
+    return out
+
+
 class GrantStore:
     """Temporal reified grant lifecycle manager backed by an Oxigraph store."""
 
@@ -359,15 +778,21 @@ class GrantStore:
         quads: list[pyoxigraph.Quad],
         *,
         check_invariants: bool = False,
+        remove_quads: list[pyoxigraph.Quad] | None = None,
     ) -> None:
-        """Append quads and optionally validate invariants with atomic rollback."""
+        """Append (and optionally remove) quads, validating invariants with atomic rollback."""
+        removed = list(remove_quads or [])
+        for q in removed:
+            self._store.remove(q)
         self._store.extend(quads)
         if check_invariants:
             try:
-                run_all_invariants(self._store)  # type: ignore[arg-type]
+                self._run_invariants()
             except Exception:
                 for q in quads:
                     self._store.remove(q)
+                if removed:
+                    self._store.extend(removed)
                 raise
 
     # ── Proposal limits & active-grant index (E11) ────────────────────────
@@ -433,9 +858,16 @@ class GrantStore:
         SELECT DISTINCT ?g WHERE {{
           GRAPH <{GRAPH_IRI}> {{
             ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> ;
-               <{P_SUBJECT}> {_lit(norm_subject)} ;
-               <{P_APPROVED_AT}> ?approved .
-            FILTER NOT EXISTS {{ ?g <{P_REJECTED_AT}> ?r }}
+               <{P_SUBJECT}> {_lit(norm_subject)} .
+            {{ ?g <{P_APPROVED_AT}> ?approved . FILTER NOT EXISTS {{ ?g <{P_REJECTED_AT}> ?r }} }}
+            UNION
+            {{
+              # C13: a non-pending status without an approval timestamp is tampering; load it
+              # so the integrity check can fail closed for this subject.
+              ?g <{P_STATUS}> ?st .
+              FILTER(STR(?st) NOT IN ("proposed", "rejected"))
+              FILTER NOT EXISTS {{ ?g <{P_APPROVED_AT}> ?a2 }}
+            }}
           }}
         }}
         """
@@ -443,6 +875,27 @@ class GrantStore:
 
     def _hydrate_active_candidate_grants(self, norm_subject: str) -> list[GrantNode]:
         return self._hydrate_grants(self._active_candidate_grant_iris(norm_subject))
+
+    def _run_invariants(self) -> None:
+        """Run invariants, excluding only grants revoked in a *verified* signed revocation list (B26)."""
+        from .invariants import invariant_context
+
+        revoked_ids: frozenset[str] = frozenset()
+        try:
+            require_signed, trusted_keys, _ = self._graph._resolve_signature_policy()
+        except Exception:  # noqa: BLE001
+            require_signed, trusted_keys = False, {}
+        if require_signed and trusted_keys:
+            ok, revoked_map = self._verified_revoked_grant_map(trusted_keys)
+            if ok:
+                now = _utcnow()
+                revoked_ids = frozenset(
+                    _grant_iri(gid)
+                    for gid, ts in revoked_map.items()
+                    if ts is None or _ensure_utc(ts) <= now
+                )
+        with invariant_context(signed_revoked_grant_iris=revoked_ids):
+            run_all_invariants(self._store)  # type: ignore[arg-type]
 
     # ── Lifecycle operations ───────────────────────────────────────────────
 
@@ -481,17 +934,12 @@ class GrantStore:
         if len([s for s in norm_resource.split("/") if s]) > MAX_HIERARCHY_DEPTH:
             msg = f"resource hierarchy depth exceeds maximum ({MAX_HIERARCHY_DEPTH} segments)"
             raise ValueError(msg)
-        if not (proposed_by or "").strip():
-            msg = "proposed_by must not be empty"
-            raise ValueError(msg)
+        proposer = _normalize_proposer(proposed_by)
         self._enforce_proposal_limits(norm_subject, evidence=evidence, reasoning=reasoning)
 
-        risk = risk_level if isinstance(risk_level, RiskLevel) else RiskLevel(risk_level.lower())
-        exec_mode = (
-            execution_mode
-            if isinstance(execution_mode, ExecutionMode)
-            else ExecutionMode(execution_mode.strip().lower())
-        )
+        # E14: these are only the proposer's *requested* values; approval never inherits them.
+        risk = _coerce_risk_level(risk_level)
+        exec_mode = _coerce_execution_mode(execution_mode, what="propose_grant")
         sens_val = _derive_sensitivity(norm_resource, sensitivity)
         now = _ensure_utc(proposed_at or _utcnow())
         grant_id = str(uuid.uuid4())
@@ -510,12 +958,17 @@ class GrantStore:
                 g_node, pyoxigraph.NamedNode(P_STATUS), _lit(GrantStatus.PROPOSED.value), graph_node
             ),
             pyoxigraph.Quad(
-                g_node, pyoxigraph.NamedNode(P_PROPOSED_BY), _lit(proposed_by.strip()), graph_node
+                g_node, pyoxigraph.NamedNode(P_PROPOSED_BY), _lit(proposer), graph_node
             ),
             pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_PROPOSED_AT), _dt_lit(now), graph_node),
-            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_RISK_LEVEL), _lit(risk.value), graph_node),
             pyoxigraph.Quad(
-                g_node, pyoxigraph.NamedNode(P_EXECUTION_MODE), _lit(exec_mode.value), graph_node
+                g_node, pyoxigraph.NamedNode(P_REQUESTED_RISK_LEVEL), _lit(risk.value), graph_node
+            ),
+            pyoxigraph.Quad(
+                g_node,
+                pyoxigraph.NamedNode(P_REQUESTED_EXECUTION_MODE),
+                _lit(exec_mode.value),
+                graph_node,
             ),
         ]
         if effective_from is not None:
@@ -574,25 +1027,40 @@ class GrantStore:
         grant_id: str,
         approver_id: str,
         *,
+        execution_mode: ExecutionMode | str | None = None,
+        risk_level: RiskLevel | str | None = None,
         effective_from: datetime | None = None,
         effective_until: datetime | None = None,
         ttl_seconds: int | None = None,
         approved_at: datetime | None = None,
         signer: Any = None,
         inherit_proposed_expiry: bool = False,
-        execution_mode: ExecutionMode | str | None = None,
     ) -> GrantNode:
-        """Approve a proposed grant (append-only, never deletes triples).
+        """Approve a proposed grant (append-only, never deletes committed triples).
+
+        E14: the approver must pass ``execution_mode`` explicitly (``ValueError`` if
+        omitted). ``risk_level`` is the approver's choice, or recomputed server-side
+        from the action and resource sensitivity; the proposer's requested risk and
+        execution mode are never inherited.
 
         By default, proposer-supplied ``effective_until`` values are NOT inherited
         (the approver must explicitly pass ``ttl_seconds`` or ``effective_until``,
         or set ``inherit_proposed_expiry=True``).
+
+        Unsigned approvals (no ``signer``) are recorded with ``approvalSigned=unsigned``
+        and are refused by ``evaluate_access`` whenever signed approvals are required.
         """
+        eff_exec_mode = _coerce_execution_mode(execution_mode, what="approve_grant")
         existing = self.get_grant(grant_id)
         if existing is None:
             msg = f"Grant not found: {grant_id!r}"
             raise LookupError(msg)
-        approver = _validate_human_approver(approver_id, grant_subject=existing.subject)
+        approver = _validate_human_approver(
+            approver_id, grant_subject=existing.subject, proposed_by=existing.proposed_by
+        )
+        if existing.tampered:
+            msg = f"Grant {grant_id!r} failed integrity checks and cannot be approved"
+            raise ValueError(msg)
         if existing.status != GrantStatus.PROPOSED:
             msg = f"Only proposed grants can be approved (current status: {existing.status.value})"
             raise ValueError(msg)
@@ -635,18 +1103,44 @@ class GrantStore:
                 raise ValueError(msg)
 
         eff_sens = _derive_sensitivity(existing.resource, existing.sensitivity)
-        if execution_mode is not None:
-            eff_exec_mode = (
-                execution_mode
-                if isinstance(execution_mode, ExecutionMode)
-                else ExecutionMode(execution_mode.strip().lower())
-            )
-        else:
-            eff_exec_mode = existing.execution_mode
+        eff_risk = (
+            _coerce_risk_level(risk_level)
+            if risk_level is not None
+            else _compute_risk_level(existing.action, existing.resource, eff_sens)
+        )
 
         g_node = pyoxigraph.NamedNode(existing.iri)
         graph_node = pyoxigraph.NamedNode(GRAPH_IRI)
+
+        # Legacy proposals (written before E14) stored the proposer's values directly in
+        # P_RISK_LEVEL / P_EXECUTION_MODE. Move them to the P_REQUESTED_* predicates so the
+        # approver's values are the only effective ones.
+        remove_quads: list[pyoxigraph.Quad] = []
+        migrate_quads: list[pyoxigraph.Quad] = []
+        for eff_pred, req_pred in (
+            (P_RISK_LEVEL, P_REQUESTED_RISK_LEVEL),
+            (P_EXECUTION_MODE, P_REQUESTED_EXECUTION_MODE),
+        ):
+            legacy = list(
+                self._store.quads_for_pattern(
+                    g_node, pyoxigraph.NamedNode(eff_pred), None, graph_node
+                )
+            )
+            has_requested = any(
+                True
+                for _ in self._store.quads_for_pattern(
+                    g_node, pyoxigraph.NamedNode(req_pred), None, graph_node
+                )
+            )
+            remove_quads.extend(legacy)
+            if not has_requested:
+                migrate_quads.extend(
+                    pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(req_pred), q.object, graph_node)
+                    for q in legacy
+                )
+
         quads: list[pyoxigraph.Quad] = [
+            *migrate_quads,
             pyoxigraph.Quad(
                 g_node, pyoxigraph.NamedNode(P_STATUS), _lit(GrantStatus.APPROVED.value), graph_node
             ),
@@ -661,20 +1155,16 @@ class GrantStore:
                 _dt_lit(eff_from),
                 graph_node,
             ),
+            pyoxigraph.Quad(
+                g_node, pyoxigraph.NamedNode(P_RISK_LEVEL), _lit(eff_risk.value), graph_node
+            ),
+            pyoxigraph.Quad(
+                g_node,
+                pyoxigraph.NamedNode(P_EXECUTION_MODE),
+                _lit(eff_exec_mode.value),
+                graph_node,
+            ),
         ]
-        # Replace P_EXECUTION_MODE only if approver changed it from proposal default
-        if eff_exec_mode != existing.execution_mode:
-            for old_q in list(
-                self._store.quads_for_pattern(
-                    g_node, pyoxigraph.NamedNode(P_EXECUTION_MODE), None, graph_node
-                )
-            ):
-                self._store.remove(old_q)
-            quads.append(
-                pyoxigraph.Quad(
-                    g_node, pyoxigraph.NamedNode(P_EXECUTION_MODE), _lit(eff_exec_mode.value), graph_node
-                )
-            )
         if existing.sensitivity is None:
             quads.append(
                 pyoxigraph.Quad(
@@ -709,7 +1199,7 @@ class GrantStore:
                 approved_at=now,
                 effective_from=eff_from,
                 approved_effective_until=eff_until,
-                risk_level=existing.risk_level.value,
+                risk_level=eff_risk.value,
                 sensitivity=eff_sens,
                 status=GrantStatus.APPROVED.value,
                 store_id=self._graph.store_id,
@@ -732,8 +1222,16 @@ class GrantStore:
                     ),
                 ]
             )
+        quads.append(
+            pyoxigraph.Quad(
+                g_node,
+                pyoxigraph.NamedNode(P_APPROVAL_SIGNED),
+                _lit("signed" if eff_signer is not None else "unsigned"),
+                graph_node,
+            )
+        )
 
-        self._add_quads_atomic(quads, check_invariants=True)
+        self._add_quads_atomic(quads, check_invariants=True, remove_quads=remove_quads)
         self._materialize_approved_resource(existing.resource, signed=eff_signer is not None)
         updated = self.get_grant(grant_id)
         assert updated is not None
@@ -766,7 +1264,7 @@ class GrantStore:
         rejected_at: datetime | None = None,
     ) -> GrantNode:
         """Reject a proposed grant (append-only)."""
-        reviewer = _validate_human_approver(reviewer_id)
+        reviewer = _validate_lifecycle_actor(reviewer_id)
         existing = self.get_grant(grant_id)
         if existing is None:
             msg = f"Grant not found: {grant_id!r}"
@@ -806,7 +1304,7 @@ class GrantStore:
         signer: Any = None,
     ) -> GrantNode:
         """Revoke an approved grant by closing ``effectiveUntil = now`` (never deletes triples)."""
-        revoker = _validate_human_approver(revoker_id)
+        revoker = _validate_lifecycle_actor(revoker_id)
         existing = self.get_grant(grant_id)
         if existing is None:
             msg = f"Grant not found: {grant_id!r}"
@@ -872,12 +1370,22 @@ class GrantStore:
 
         Never deletes any triples from the original grant node. If invariants fail
         on the replacement grant, both the close quads and the new node are rolled back.
+
+        E14: like ``approve_grant``, the approver must pass ``execution_mode``
+        explicitly, and ``risk_level`` is the approver's value or recomputed from the
+        action and sensitivity (never copied from the superseded grant or proposal).
         """
+        new_exec_mode = _coerce_execution_mode(execution_mode, what="edit_and_supersede_grant")
         existing = self.get_grant(grant_id)
         if existing is None:
             msg = f"Grant not found: {grant_id!r}"
             raise LookupError(msg)
-        approver = _validate_human_approver(approver_id, grant_subject=existing.subject)
+        approver = _validate_human_approver(
+            approver_id, grant_subject=existing.subject, proposed_by=existing.proposed_by
+        )
+        if existing.tampered:
+            msg = f"Grant {grant_id!r} failed integrity checks and cannot be superseded"
+            raise ValueError(msg)
         if existing.status not in (GrantStatus.PROPOSED, GrantStatus.APPROVED):
             msg = f"Cannot supersede grant in status {existing.status.value!r}"
             raise ValueError(msg)
@@ -901,14 +1409,14 @@ class GrantStore:
         if not new_resource:
             msg = "resource must not be empty"
             raise ValueError(msg)
-        new_risk = (
-            risk_level
-            if isinstance(risk_level, RiskLevel)
-            else (RiskLevel(risk_level.lower()) if risk_level else existing.risk_level)
-        )
         new_sens = _derive_sensitivity(
             new_resource,
             sensitivity if sensitivity is not None else existing.sensitivity,
+        )
+        new_risk = (
+            _coerce_risk_level(risk_level)
+            if risk_level is not None
+            else _compute_risk_level(new_action, new_resource, new_sens)
         )
 
         eff_from = _ensure_utc(effective_from or now)
@@ -1075,15 +1583,6 @@ class GrantStore:
                     new_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(new_sens), graph_node
                 )
             )
-        new_exec_mode = (
-            execution_mode
-            if isinstance(execution_mode, ExecutionMode)
-            else (
-                ExecutionMode(execution_mode.strip().lower())
-                if execution_mode
-                else existing.execution_mode
-            )
-        )
         quads.append(
             pyoxigraph.Quad(
                 new_node,
@@ -1092,7 +1591,14 @@ class GrantStore:
                 graph_node,
             )
         )
-        eff_signer = signer or self._graph._approval_signer
+        quads.append(
+            pyoxigraph.Quad(
+                new_node,
+                pyoxigraph.NamedNode(P_APPROVAL_SIGNED),
+                _lit("signed" if eff_signer is not None else "unsigned"),
+                graph_node,
+            )
+        )
         if eff_signer is not None:
             from .signing import canonical_approval_payload
 
@@ -1139,145 +1645,8 @@ class GrantStore:
     # ── Read & History Queries ─────────────────────────────────────────────
 
     def _hydrate_grants(self, grant_iris: list[str] | None = None) -> list[GrantNode]:
-        """Load GrantNodes from Oxigraph."""
-        filter_clause = ""
-        if grant_iris is not None:
-            if not grant_iris:
-                return []
-            values = " ".join(f"<{iri}>" for iri in grant_iris)
-            filter_clause = f"VALUES ?g {{ {values} }}"
-
-        q = f"""
-        SELECT ?g ?p ?o WHERE {{
-          GRAPH <{GRAPH_IRI}> {{
-            {filter_clause}
-            ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
-            ?g ?p ?o .
-          }}
-        }}
-        """
-        grouped: dict[str, dict[str, list[str]]] = {}
-        for row in self._store.query(q):
-            g_iri = _term_str(row["g"])
-            p_iri = _term_str(row["p"])
-            o_val = _term_str(row["o"])
-            grouped.setdefault(g_iri, {}).setdefault(p_iri, []).append(o_val)
-
-        if not grouped:
-            return []
-
-        out: list[GrantNode] = []
-        for g_iri, props in grouped.items():
-            subject = (props.get(P_SUBJECT) or [""])[0]
-            action = (props.get(P_ACTION) or [""])[0]
-            resource = (props.get(P_RESOURCE) or [""])[0]
-            proposed_by = (props.get(P_PROPOSED_BY) or ["unknown"])[0]
-            proposed_at = _parse_dt((props.get(P_PROPOSED_AT) or [None])[0]) or _utcnow()
-
-            approved_by = (props.get(P_APPROVED_BY) or [None])[0]
-            approved_at = _parse_dt((props.get(P_APPROVED_AT) or [None])[0])
-            revoked_by = (props.get(P_REVOKED_BY) or [None])[0]
-            revoked_at = _parse_dt((props.get(P_REVOKED_AT) or [None])[0])
-            rejected_by = (props.get(P_REJECTED_BY) or [None])[0]
-            rejected_at = _parse_dt((props.get(P_REJECTED_AT) or [None])[0])
-
-            # Because triples are append-only, multiple effectiveFrom/effectiveUntil may exist:
-            # take the latest effectiveFrom and the earliest effectiveUntil (revocation closes it).
-            app_from_dts = [
-                d for v in props.get(P_APPROVED_EFFECTIVE_FROM, []) if (d := _parse_dt(v))
-            ]
-            eff_from_dts = [d for v in props.get(P_EFFECTIVE_FROM, []) if (d := _parse_dt(v))]
-            eff_until_dts = [d for v in props.get(P_EFFECTIVE_UNTIL, []) if (d := _parse_dt(v))]
-            eff_from = (
-                app_from_dts[0]
-                if app_from_dts
-                else (max(eff_from_dts) if eff_from_dts else None)
-            )
-            eff_until = min(eff_until_dts) if eff_until_dts else None
-
-            # Derive canonical current status from immutable lifecycle timestamps
-            if revoked_at is not None:
-                status = GrantStatus.REVOKED
-            elif rejected_at is not None:
-                status = GrantStatus.REJECTED
-            elif approved_at is not None:
-                status = GrantStatus.APPROVED
-            else:
-                status = GrantStatus.PROPOSED
-
-            supersedes_raw = (props.get(P_SUPERSEDES) or [None])[0]
-            superseded_by_raw = (props.get(P_SUPERSEDED_BY) or [None])[0]
-            risk_raw = (props.get(P_RISK_LEVEL) or [RiskLevel.MEDIUM.value])[0]
-
-            # Detect multi-triple injection on single-valued signed fields
-            single_valued_signed = (
-                P_SUBJECT,
-                P_ACTION,
-                P_RESOURCE,
-                P_APPROVED_BY,
-                P_APPROVED_AT,
-                P_APPROVED_EFFECTIVE_FROM,
-                P_APPROVED_EFFECTIVE_UNTIL,
-                P_APPROVAL_SIGNATURE,
-                P_APPROVAL_KEY_ID,
-                P_RISK_LEVEL,
-                P_SENSITIVITY,
-                P_EXECUTION_MODE,
-            )
-            tampered = any(len(set(props.get(p, []))) > 1 for p in single_valued_signed)
-            exec_modes_raw = set(props.get(P_EXECUTION_MODE, []))
-            if not exec_modes_raw:
-                exec_mode_val = ExecutionMode.STANDING
-            elif (
-                len(exec_modes_raw) > 1
-                or ExecutionMode.REQUIRE_HUMAN_APPROVAL.value in exec_modes_raw
-            ):
-                exec_mode_val = ExecutionMode.REQUIRE_HUMAN_APPROVAL
-            else:
-                try:
-                    exec_mode_val = ExecutionMode(next(iter(exec_modes_raw)))
-                except ValueError:
-                    # C13: Unknown/corrupted executionMode fails closed
-                    exec_mode_val = ExecutionMode.REQUIRE_HUMAN_APPROVAL
-
-            out.append(
-                GrantNode(
-                    grant_id=_extract_grant_id(g_iri),
-                    iri=g_iri,
-                    subject=subject,
-                    action=action,
-                    resource=resource,
-                    status=status,
-                    effective_from=eff_from,
-                    effective_until=eff_until,
-                    proposed_by=proposed_by,
-                    proposed_at=proposed_at,
-                    approved_by=approved_by,
-                    approved_at=approved_at,
-                    revoked_by=revoked_by,
-                    revoked_at=revoked_at,
-                    rejected_by=rejected_by,
-                    rejected_at=rejected_at,
-                    rejection_reason=(props.get(P_REJECTION_REASON) or [None])[0],
-                    supersedes=_extract_grant_id(supersedes_raw) if supersedes_raw else None,
-                    superseded_by=(
-                        _extract_grant_id(superseded_by_raw) if superseded_by_raw else None
-                    ),
-                    risk_level=RiskLevel(risk_raw),
-                    evidence=(props.get(P_EVIDENCE) or [None])[0],
-                    reasoning=(props.get(P_REASONING) or [None])[0],
-                    sensitivity=(props.get(P_SENSITIVITY) or [None])[0],
-                    execution_mode=exec_mode_val,
-                    approval_signature=(props.get(P_APPROVAL_SIGNATURE) or [None])[0],
-                    approval_key_id=(props.get(P_APPROVAL_KEY_ID) or [None])[0],
-                    approved_effective_until=_parse_dt(
-                        (props.get(P_APPROVED_EFFECTIVE_UNTIL) or [None])[0]
-                    ),
-                    tampered=tampered,
-                )
-            )
-        out.sort(key=lambda g: g.proposed_at, reverse=True)
-        return out
+        """Load GrantNodes from Oxigraph (see ``hydrate_grants_from_store``)."""
+        return hydrate_grants_from_store(self._store, grant_iris)
 
     def get_grant(self, grant_id: str) -> GrantNode | None:
         grants = self._hydrate_grants([_grant_iri(grant_id)])
@@ -1426,10 +1795,22 @@ class GrantStore:
         self,
         trusted_keys: dict[str, Any],
     ) -> tuple[bool, dict[str, datetime | None]]:
-        """Return ``(ok, {grant_id: revoked_at})``; ``ok=False`` means fail closed."""
-        if getattr(self._graph, "_revocation_watermark_corrupt", False):
+        """Return ``(ok, {grant_id: revoked_at})``; ``ok=False`` means fail closed.
+
+        B12: fails closed when the watermark location is missing (signing required on a
+        store without a watermark path), when the watermark file is unusable (directory,
+        empty, non-integer, deleted or lowered after being recorded), when the file holds
+        ``0`` while the stored list has ``sequence > 0``, and when the stored list is
+        absent or older than the highest sequence seen by this process or the file.
+        """
+        graph = self._graph
+        if graph._revocation_watermark_path is None:
             return False, {}
-        hwm = self._graph._revocation_high_water_mark
+        wm_ok, file_val, file_present = graph._current_watermark_state()
+        if not wm_ok:
+            return False, {}
+        proc_seq = type(graph)._process_revocation_seq.get(graph._process_seq_key(), 0)
+        hwm = max(graph._revocation_high_water_mark, file_val, proc_seq)
         try:
             srl = self.get_revocation_list()
         except Exception:  # noqa: BLE001
@@ -1440,15 +1821,23 @@ class GrantStore:
                 return False, {}
             return True, {}
 
-        if not srl.verify(trusted_keys, expected_store_id=self._graph.store_id):
+        if not srl.verify(trusted_keys, expected_store_id=graph.store_id):
             return False, {}
         if srl.sequence < hwm:
             return False, {}
+        if file_present and file_val == 0 and srl.sequence > 0:
+            # A zeroed watermark next to a non-empty signed list is a reset attempt.
+            return False, {}
 
-        self._graph._update_revocation_watermark(srl.sequence)
-        parsed: dict[str, datetime | None] = {
-            gid: _parse_dt(ts_str) for gid, ts_str in srl.revoked_grants.items()
-        }
+        graph._update_revocation_watermark(srl.sequence)
+        if graph._revocation_watermark_corrupt:
+            return False, {}
+        parsed: dict[str, datetime | None] = {}
+        for gid, ts_str in srl.revoked_grants.items():
+            try:
+                parsed[gid] = _parse_dt(ts_str)
+            except (TypeError, ValueError):
+                parsed[gid] = None  # unparsable timestamp: treat as revoked since forever
         return True, parsed
 
     # ── Runtime Evaluation ─────────────────────────────────────────────────
@@ -1514,6 +1903,9 @@ class GrantStore:
         saw_approval_required = False
 
         for g in self._hydrate_active_candidate_grants(norm_subject):
+            if g.tampered and norm_subject in (g.all_subjects or [g.subject]):
+                # C13: an integrity failure on any of the subject's grants fails closed.
+                return "deny"
             if g.subject != norm_subject:
                 continue
             if g.grant_id in revoked_map:
@@ -1522,7 +1914,10 @@ class GrantStore:
                     continue
             if not g.is_active_at(t):
                 continue
-            if require_signed and not g.verify_signature(trusted_keys, store_id=store_id):
+            if require_signed and (
+                g.approval_signed is False
+                or not g.verify_signature(trusted_keys, store_id=store_id)
+            ):
                 continue
             if max_ttl is not None:
                 if g.approved_effective_until is None or g.effective_from is None:
@@ -1671,6 +2066,7 @@ __all__ = [
     "P_ACTION",
     "P_APPROVAL_KEY_ID",
     "P_APPROVAL_SIGNATURE",
+    "P_APPROVAL_SIGNED",
     "P_APPROVED_AT",
     "P_APPROVED_BY",
     "P_APPROVED_EFFECTIVE_UNTIL",
@@ -1684,6 +2080,8 @@ __all__ = [
     "P_REJECTED_AT",
     "P_REJECTED_BY",
     "P_REJECTION_REASON",
+    "P_REQUESTED_EXECUTION_MODE",
+    "P_REQUESTED_RISK_LEVEL",
     "P_RESOURCE",
     "P_REVOCATION_LIST_JSON",
     "P_REVOKED_AT",
@@ -1700,4 +2098,5 @@ __all__ = [
     "GrantStore",
     "ProposalLimitExceededError",
     "RiskLevel",
+    "hydrate_grants_from_store",
 ]

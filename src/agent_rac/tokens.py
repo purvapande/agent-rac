@@ -40,8 +40,21 @@ class ReplayTokenError(InvalidTokenError):
     """Raised when a single-use capability token (jti) is replayed."""
 
 
+class ReplayCacheFullError(ReplayTokenError):
+    """Raised when the replay cache is full of unexpired JTIs (fail closed, B25).
+
+    Evicting a live JTI would let a replay of that token succeed, so the cache
+    rejects new tokens instead until existing entries expire.
+    """
+
+
 class TokenReplayCache:
-    """Thread-safe bounded cache of consumed capability token JTIs with expiry pruning."""
+    """Thread-safe bounded cache of consumed capability token JTIs with expiry pruning.
+
+    Only expired entries are ever evicted. When the cache holds ``max_entries``
+    unexpired JTIs, new tokens are rejected with ``ReplayCacheFullError`` rather
+    than evicting a live JTI (which would re-enable its replay).
+    """
 
     def __init__(self, *, max_entries: int = 10_000) -> None:
         self._lock = threading.Lock()
@@ -58,8 +71,11 @@ class TokenReplayCache:
                 msg = f"Capability token replay detected (jti={jti!r})"
                 raise ReplayTokenError(msg)
             if len(self._seen) >= self._max_entries:
-                oldest = min(self._seen, key=lambda k: self._seen[k])
-                del self._seen[oldest]
+                msg = (
+                    f"Capability token replay cache is full ({self._max_entries} unexpired "
+                    "entries); rejecting new token rather than evicting a live jti"
+                )
+                raise ReplayCacheFullError(msg)
             self._seen[jti] = exp
 
 
@@ -301,6 +317,7 @@ __all__ = [
     "CapabilityTokenPayload",
     "ExpiredTokenError",
     "InvalidTokenError",
+    "ReplayCacheFullError",
     "ReplayTokenError",
     "TokenReplayCache",
     "compute_args_hash",

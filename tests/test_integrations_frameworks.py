@@ -46,7 +46,7 @@ def _grant_approved(
     action: str,
     resource: str,
     *,
-    approver: str = "user:secadmin",
+    approver: str = "human:secadmin",
 ) -> None:
     node = graph.propose_grant(
         subject,
@@ -54,7 +54,7 @@ def _grant_approved(
         resource,
         proposed_by="scanner:test",
     )
-    graph.approve_grant(node.grant_id, approver)
+    graph.approve_grant(node.grant_id, approver, execution_mode="standing")
 
 
 # ── Lightweight duck-typed framework test doubles ──────────────────────────

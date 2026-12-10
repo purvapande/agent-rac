@@ -33,7 +33,7 @@ from agent_rac.vocabulary import SensitivityLevel, VocabularyRegistry
 
 def _approve(pg: PermissionGraph, subject: str, action: str, resource: str) -> Any:
     p = pg.propose_grant(subject, action, resource, proposed_by="test")
-    return pg.approve_grant(p.grant_id, "human:alice")
+    return pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
 
 
 # \u2500\u2500 E3: compound tool names never classify as read \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
@@ -457,7 +457,7 @@ def test_e8_protected_control_plane_tables(oxigraph_tmp_path: Path, tbl: str) ->
     for act in ("write", "delete", "admin"):
         p = pg.propose_grant("agent:bot", act, res, proposed_by="test")
         with pytest.raises(PermissionInvariantViolation):
-            pg.approve_grant(p.grant_id, "human:alice")
+            pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
     # ...and inherited writes from a broader schema grant are denied at evaluation time.
     if "." in tbl:
         parent = "table/" + tbl.split(".", 1)[0]

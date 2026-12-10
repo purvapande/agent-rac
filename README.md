@@ -126,6 +126,7 @@ grant = graph.approve_grant(
     proposals[0].grant_id,
     approver_id="human:alice",
     ttl_seconds=3600,
+    execution_mode="standing",  # required: the approver always chooses explicitly
 )
 ```
 

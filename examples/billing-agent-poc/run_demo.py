@@ -163,6 +163,7 @@ def run_demo(*, auto: bool = False) -> None:
         read_orders_proposal.grant_id,
         approver_id=HUMAN_APPROVER,
         ttl_seconds=3600,
+        execution_mode="standing",
     )
     ok(
         f"{HUMAN_APPROVER} approved {approved_orders.action} {approved_orders.resource} "
@@ -188,7 +189,7 @@ def run_demo(*, auto: bool = False) -> None:
         g for g in proposals if g.action == "write" and g.resource == "table/refunds"
     )
     try:
-        graph.approve_grant(write_refunds.grant_id, approver_id=f"agent:{AGENT_ID}")
+        graph.approve_grant(write_refunds.grant_id, approver_id=f"agent:{AGENT_ID}", execution_mode="standing")
         raise RuntimeError("Expected self-escalation to be blocked!")
     except (PermissionInvariantViolation, ValueError) as exc:
         blocked(f"Invariant blocked self-approval: {exc}")
@@ -208,11 +209,12 @@ def run_demo(*, auto: bool = False) -> None:
         secret_proposal.grant_id,
         approver_id=HUMAN_APPROVER,
         ttl_seconds=900,
+        execution_mode="standing",
     )
     ok(f"Approved read on {approved_secret.resource} (safe on its own, 15m TTL)")
 
     try:
-        graph.approve_grant(api_proposal.grant_id, approver_id=HUMAN_APPROVER)
+        graph.approve_grant(api_proposal.grant_id, approver_id=HUMAN_APPROVER, execution_mode="standing")
         raise RuntimeError("Expected Lethal Trifecta invariant to block approval!")
     except PermissionInvariantViolation as exc:
         blocked(f"SPARQL Invariant rolled back approval: {exc}")

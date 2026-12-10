@@ -15,7 +15,7 @@ from agent_rac.compiler import compile_docker_mounts, compile_postgres_grants
 
 def _approve(pg: PermissionGraph, subject: str, action: str, resource: str) -> None:
     p = pg.propose_grant(subject, action, resource, proposed_by="scanner")
-    pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=3600)
+    pg.approve_grant(p.grant_id, "human:alice", ttl_seconds=3600, execution_mode="standing")
 
 
 def _fake_grants(monkeypatch: pytest.MonkeyPatch, items: list[tuple[str, str]]) -> None:

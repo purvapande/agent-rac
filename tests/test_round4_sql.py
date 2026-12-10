@@ -15,7 +15,7 @@ from agent_rac.mcp_proxy import ACCESS_DENIED_ERROR_CODE, McpPolicyProxy, derive
 
 def _grant_approved(pg: PermissionGraph, subject: str, action: str, resource: str) -> Any:
     p = pg.propose_grant(subject, action, resource, proposed_by="scanner")
-    return pg.approve_grant(p.grant_id, "human:alice")
+    return pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
 
 
 def _resources(sql: str) -> set[tuple[str, str]]:

@@ -240,31 +240,133 @@ class PermissionGraph:
             env_wm = (os.getenv(ENV_REVOCATION_WATERMARK) or "").strip()
             if env_wm:
                 wm_path = env_wm
-        self._revocation_watermark_path = Path(wm_path) if wm_path is not None else None
+        self._revocation_watermark_path_arg = Path(wm_path) if wm_path is not None else None
         self._revocation_watermark_corrupt: bool = False
-        self._revocation_high_water_mark: int = self._load_revocation_watermark()
+        self._revocation_watermark_error: str | None = None
+        self._revocation_high_water_mark: int = 0
+        self._revocation_watermark_loaded_for: Path | None = None
+        if self._revocation_watermark_path_arg is not None:
+            self._revocation_high_water_mark = self._load_revocation_watermark()
+
+    # Highest signed revocation list sequence seen by *any* PermissionGraph in this
+    # process, per store (B12 cold start: a rolled-back list is refused even when a new
+    # PermissionGraph instance is created without a watermark file).
+    _process_revocation_seq: ClassVar[dict[str, int]] = {}
+
+    @property
+    def _revocation_watermark_path(self) -> Path | None:
+        """External watermark file: the explicit path, else ``<store_path>.revocation-watermark``.
+
+        HTTP (``store_url``) stores have no default location; with signing required and
+        no explicit path, signed decisions fail closed.
+        """
+        if self._revocation_watermark_path_arg is not None:
+            return self._revocation_watermark_path_arg
+        _, store_url, resolved = self._store_cache_key()
+        if store_url is not None or resolved is None:
+            return None
+        return resolved.parent / f"{resolved.name}.revocation-watermark"
+
+    def _watermark_fail(self, reason: str) -> int:
+        self._revocation_watermark_corrupt = True
+        self._revocation_watermark_error = reason
+        logger.error("Revocation watermark failure (failing closed): %s", reason)
+        return 0
 
     def _load_revocation_watermark(self) -> int:
-        if self._revocation_watermark_path is None or not self._revocation_watermark_path.is_file():
+        """Read the external watermark file; any anomaly fails closed (B12).
+
+        - path is a directory / unreadable / empty / non-integer / negative: corrupt;
+        - missing file: 0 (cross-checked against the stored revocation list at
+          evaluation time: a missing or zero watermark while the store holds a signed
+          list with ``sequence > 0`` denies all signed decisions).
+        """
+        path = self._revocation_watermark_path
+        self._revocation_watermark_loaded_for = path
+        if path is None:
             return 0
         try:
-            raw = self._revocation_watermark_path.read_text(encoding="utf-8").strip()
-            val = int(raw)
-            if val < 0:
-                self._revocation_watermark_corrupt = True
+            if path.is_dir():
+                return self._watermark_fail(f"watermark path is a directory: {path}")
+            if not path.exists():
                 return 0
-            return val
-        except (OSError, ValueError):
-            # Fail closed on corrupt/unreadable watermark file (B12)
-            self._revocation_watermark_corrupt = True
-            return 0
+            raw = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            return self._watermark_fail(f"cannot read watermark file {path}: {exc}")
+        if not raw:
+            return self._watermark_fail(f"watermark file is empty: {path}")
+        if not raw.isascii() or not raw.isdigit():
+            return self._watermark_fail(f"watermark file is not a non-negative integer: {path}")
+        return int(raw)
+
+    def _current_watermark_state(self) -> tuple[bool, int, bool]:
+        """Re-read the watermark file: ``(ok, value, file_present)``.
+
+        Re-reading on every signed decision catches a watermark that was deleted,
+        truncated or zeroed while this process was running.
+        """
+        path = self._revocation_watermark_path
+        if path is None:
+            return True, 0, False
+        if self._revocation_watermark_corrupt:
+            return False, 0, False
+        present = path.exists() or path.is_symlink()
+        val = self._load_revocation_watermark()
+        if self._revocation_watermark_corrupt:
+            return False, 0, present
+        if self._revocation_high_water_mark > 0 and (not present or val < self._revocation_high_water_mark):
+            # The file was deleted, zeroed or rolled back after we wrote/read a higher value.
+            self._watermark_fail(
+                f"watermark file {path} went backwards ({val} < {self._revocation_high_water_mark})"
+                if present
+                else f"watermark file {path} disappeared after sequence "
+                f"{self._revocation_high_water_mark} was recorded"
+            )
+            return False, 0, present
+        self._revocation_high_water_mark = max(self._revocation_high_water_mark, val)
+        return True, val, present
+
+    def _process_seq_key(self) -> str:
+        try:
+            return f"{self._store_cache_key()[0]}|{self.store_id}"
+        except Exception:  # noqa: BLE001
+            return self._store_cache_key()[0]
 
     def _update_revocation_watermark(self, seq: int) -> None:
+        key = self._process_seq_key()
+        if seq > PermissionGraph._process_revocation_seq.get(key, 0):
+            PermissionGraph._process_revocation_seq[key] = seq
         if seq > self._revocation_high_water_mark:
             self._revocation_high_water_mark = seq
-            if self._revocation_watermark_path is not None:
-                self._revocation_watermark_path.parent.mkdir(parents=True, exist_ok=True)
-                self._revocation_watermark_path.write_text(str(seq), encoding="utf-8")
+            path = self._revocation_watermark_path
+            if path is not None:
+                try:
+                    if path.is_dir():
+                        self._watermark_fail(f"watermark path is a directory: {path}")
+                        return
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_name(f"{path.name}.tmp")
+                    tmp.write_text(str(seq), encoding="utf-8")
+                    tmp.replace(path)
+                except OSError as exc:
+                    self._watermark_fail(f"cannot write watermark file {path}: {exc}")
+
+    def init_revocation_watermark(self, sequence: int) -> None:
+        """Operator action: record *sequence* as the trusted revocation watermark.
+
+        Needed once when a watermark path is configured for a store that already holds
+        a signed revocation list (``sequence > 0``); until then signed decisions deny.
+        """
+        if sequence < 0:
+            msg = "sequence must be non-negative"
+            raise ValueError(msg)
+        self._revocation_watermark_corrupt = False
+        self._revocation_watermark_error = None
+        self._revocation_high_water_mark = 0
+        self._update_revocation_watermark(sequence)
+        if self._revocation_watermark_corrupt:
+            msg = self._revocation_watermark_error or "cannot write revocation watermark"
+            raise RuntimeError(msg)
 
     def _resolve_signature_policy(self) -> tuple[bool, dict[str, Any], int | None]:
         """Return ``(require_signed, trusted_keys_map, max_approval_ttl_seconds)``."""
@@ -299,7 +401,13 @@ class PermissionGraph:
         return require, keys, max_ttl
 
     def assert_signing_configured(self) -> None:
-        """Fail fast if signed approvals are required but no trusted public keys are configured."""
+        """Fail fast if signed approvals are required but cannot be enforced safely.
+
+        Raises ``RuntimeError`` when no trusted public keys are configured, when no
+        revocation watermark location exists (HTTP store without an explicit
+        ``--revocation-watermark``), or when the watermark file is unusable (directory,
+        empty, non-integer, negative).
+        """
         require, keys, _ = self._resolve_signature_policy()
         if require and not keys:
             msg = (
@@ -308,6 +416,22 @@ class PermissionGraph:
                 "are configured. Set AGENT_RAC_TRUSTED_APPROVER_PUBKEYS or pass --trusted-pubkeys."
             )
             raise RuntimeError(msg)
+        if require:
+            if self._revocation_watermark_path is None:
+                msg = (
+                    "Signed approvals are required but no revocation watermark path is "
+                    "configured (set --revocation-watermark or "
+                    "AGENT_RAC_REVOCATION_WATERMARK_PATH); refusing to start because a "
+                    "rolled-back revocation list could not be detected."
+                )
+                raise RuntimeError(msg)
+            ok, _, _ = self._current_watermark_state()
+            if not ok:
+                msg = (
+                    "Revocation watermark is unusable; refusing to start: "
+                    f"{self._revocation_watermark_error}"
+                )
+                raise RuntimeError(msg)
 
     def _store_cache_key(self) -> tuple[str, str | None, Path | None]:
         store_url = self._store_url or os.getenv("PERMISSION_STORE_URL")

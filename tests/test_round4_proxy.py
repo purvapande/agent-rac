@@ -52,7 +52,7 @@ def _grant(
     mode: str = "standing",
 ) -> str:
     node = pg.propose_grant(subject, action, resource, proposed_by="test", execution_mode=mode)
-    pg.approve_grant(node.grant_id, "human:alice")
+    pg.approve_grant(node.grant_id, "human:alice", execution_mode=mode)
     return node.grant_id
 
 
@@ -599,7 +599,7 @@ def test_e11_pending_proposal_limit_per_agent(pg: PermissionGraph) -> None:
     # Another agent is unaffected.
     pg.propose_grant("agent:b", "read", "doc/1", proposed_by="t")
     # Resolving a proposal frees a slot.
-    pg.approve_grant(ids[0], "human:alice")
+    pg.approve_grant(ids[0], "human:alice", execution_mode="standing")
     pg.reject_grant(ids[1], "human:alice")
     pg.propose_grant("agent:a", "read", "doc/after1", proposed_by="t")
     pg.propose_grant("agent:a", "read", "doc/after2", proposed_by="t")

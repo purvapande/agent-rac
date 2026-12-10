@@ -251,9 +251,10 @@ def test_cli_scan_check_history_export_import(
     t_approve = datetime.now(UTC)
     approved = pg.approve_grant(
         orders_grant.grant_id,
-        "human_admin",
+        "human:admin",
         effective_from=t_approve - timedelta(seconds=5),
         approved_at=t_approve - timedelta(seconds=5),
+        execution_mode="standing",
     )
     assert approved.status == GrantStatus.APPROVED
 

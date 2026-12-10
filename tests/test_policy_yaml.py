@@ -50,7 +50,7 @@ def test_export_import_round_trip_produces_identical_normalized_grants(
         evidence="src/triage.py:12",
         reasoning="Reads order status for triage",
     )
-    pg1.approve_grant(g1.grant_id, "human:alice", effective_until=t_until)
+    pg1.approve_grant(g1.grant_id, "human:alice", effective_until=t_until, execution_mode="standing")
 
     pg1.propose_grant(
         "deploy-bot",
@@ -106,7 +106,7 @@ def test_export_include_history_controls_revoked_and_rejected(
 ) -> None:
     pg = PermissionGraph()
     g_approved = pg.propose_grant("bot-a", "read", "table/orders", proposed_by="dev")
-    pg.approve_grant(g_approved.grant_id, "human:alice")
+    pg.approve_grant(g_approved.grant_id, "human:alice", execution_mode="standing")
 
     g_proposed = pg.propose_grant("bot-b", "write", "doc/notes", proposed_by="dev")
     assert g_proposed.status == GrantStatus.PROPOSED
@@ -115,7 +115,7 @@ def test_export_include_history_controls_revoked_and_rejected(
     pg.reject_grant(g_rejected.grant_id, "human:sec", reason="Too dangerous")
 
     g_revoked = pg.propose_grant("bot-d", "execute", "infra/deploy.sh", proposed_by="dev")
-    pg.approve_grant(g_revoked.grant_id, "human:alice")
+    pg.approve_grant(g_revoked.grant_id, "human:alice", execution_mode="standing")
     pg.revoke_grant(g_revoked.grant_id, "human:alice", reason="Incident")
 
     default_yaml = export_graph_to_yaml(pg)
@@ -179,7 +179,7 @@ grants:
 
     # After human approval, can_act evaluates True
     triage_grant = next(g for g in imported if g.subject == "agent:triage-bot")
-    pg.approve_grant(triage_grant.grant_id, "human:alice")
+    pg.approve_grant(triage_grant.grant_id, "human:alice", execution_mode="standing")
     assert pg.can_act("triage-bot", "read", "table/orders") is True
     assert pg.can_act("billing-bot", "write", "table/invoices") is False
 
@@ -194,11 +194,11 @@ def test_diff_yaml_against_graph_detects_added_removed_and_modified(
 
     # Unchanged grant (approved in graph; YAML uses alias 'select' -> 'read')
     g_same = pg.propose_grant("bot-same", "read", "table/orders", proposed_by="dev")
-    pg.approve_grant(g_same.grant_id, "human:alice")
+    pg.approve_grant(g_same.grant_id, "human:alice", execution_mode="standing")
 
     # Modified action grant: read in graph -> write in YAML
     g_mod_action = pg.propose_grant("bot-mod", "read", "table/invoices", proposed_by="dev")
-    pg.approve_grant(g_mod_action.grant_id, "human:alice")
+    pg.approve_grant(g_mod_action.grant_id, "human:alice", execution_mode="standing")
 
     # Modified metadata grant: risk_level low in graph -> high in YAML
     pg.propose_grant(
@@ -211,11 +211,11 @@ def test_diff_yaml_against_graph_detects_added_removed_and_modified(
 
     # Removed grant: present in graph, absent in YAML
     g_removed = pg.propose_grant("bot-old", "delete", "table/legacy", proposed_by="dev")
-    pg.approve_grant(g_removed.grant_id, "human:alice")
+    pg.approve_grant(g_removed.grant_id, "human:alice", execution_mode="standing")
 
     # Revoked grant in graph should be ignored by diff
     g_revoked = pg.propose_grant("bot-revoked", "read", "secret/OLD_KEY", proposed_by="dev")
-    pg.approve_grant(g_revoked.grant_id, "human:alice")
+    pg.approve_grant(g_revoked.grant_id, "human:alice", execution_mode="standing")
     pg.revoke_grant(g_revoked.grant_id, "human:alice")
 
     desired_yaml = """

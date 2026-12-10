@@ -67,14 +67,40 @@ def _serialize_grant(g: GrantNode) -> dict[str, Any]:
 
 
 def _validate_server_approver(approver_id: str) -> str:
+    """Validate the immutable server-side approver (strict ``human:<name>``, not a bot)."""
+    from .grants import _validate_human_approver
+
     cleaned = (approver_id or "").strip()
     if not cleaned:
         msg = "approver_id must not be empty"
         raise ValueError(msg)
-    if cleaned.lower().startswith("agent:"):
-        msg = f"UI approver_id must be a human identity, not an agent: {cleaned!r}"
+    try:
+        return _validate_human_approver(cleaned)
+    except ValueError:
+        msg = f"UI approver_id must be a human identity ('human:<name>'), not an agent: {cleaned!r}"
+        raise ValueError(msg) from None
+
+
+# Proposals created through the local UI are attributed to the UI itself; the
+# authenticated human is recorded only when they approve (no self-approval of a
+# proposal recorded under their own identity, and no human provenance on proposals).
+_UI_PROPOSER_ID = "rac-ui"
+
+_STORE_UNAVAILABLE_DETAIL = (
+    "Permission store unavailable (it may be locked by another rac process such as "
+    "`rac mcp-proxy`, or an I/O error occurred). Retry once the other process exits."
+)
+
+
+def _require_execution_mode(body: dict[str, Any]) -> str:
+    raw = body.get("execution_mode")
+    if raw is None or not str(raw).strip():
+        msg = (
+            "execution_mode is required ('standing' or 'require_human_approval'); the "
+            "proposer's requested mode is never inherited"
+        )
         raise ValueError(msg)
-    return cleaned
+    return str(raw)
 
 
 class _LocalUiState:
@@ -379,8 +405,17 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"detail": str(exc)}, HTTPStatus.FORBIDDEN)
             except (ValueError, TypeError, FileNotFoundError) as exc:
                 self._send_json({"detail": str(exc)}, HTTPStatus.BAD_REQUEST)
-            except Exception as exc:  # noqa: BLE001  # pragma: no cover - defensive fallback
-                self._send_json({"detail": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            except (OSError, RuntimeError):
+                # B17: locked / unavailable store -> clean 503, never a stack trace
+                self._send_json(
+                    {"detail": _STORE_UNAVAILABLE_DETAIL, "code": "store_unavailable"},
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            except Exception:  # noqa: BLE001  # pragma: no cover - defensive fallback
+                self._send_json(
+                    {"detail": "Internal server error", "code": "internal_error"},
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
 
         def do_POST(self) -> None:
             if not self._check_host():
@@ -437,7 +472,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         str(body["subject"]),
                         str(body["action"]),
                         str(body["resource"]),
-                        proposed_by=state.approver_id,
+                        proposed_by=_UI_PROPOSER_ID,
                         risk_level=str(body.get("risk_level") or "medium"),
                         sensitivity=body.get("sensitivity"),
                         evidence=body.get("evidence"),
@@ -556,10 +591,11 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         node = state.graph.approve_grant(
                             grant_id,
                             approver,
+                            execution_mode=_require_execution_mode(body),
+                            risk_level=body.get("risk_level") or None,
                             ttl_seconds=int(ttl) if ttl is not None else None,
                             effective_from=_parse_iso_dt(body.get("effective_from")),
                             effective_until=_parse_iso_dt(body.get("effective_until")),
-                            execution_mode=body.get("execution_mode"),
                             signer=state.approval_signer,
                         )
                         self._send_json(_serialize_grant(node))
@@ -592,7 +628,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             effective_until=_parse_iso_dt(body.get("effective_until")),
                             risk_level=body.get("risk_level"),
                             reasoning=body.get("reasoning"),
-                            execution_mode=body.get("execution_mode"),
+                            execution_mode=_require_execution_mode(body),
                             signer=state.approval_signer,
                         )
                         self._send_json(_serialize_grant(node))
@@ -613,8 +649,17 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"detail": str(exc)}, HTTPStatus.FORBIDDEN)
             except (ValueError, TypeError, FileNotFoundError) as exc:
                 self._send_json({"detail": str(exc)}, HTTPStatus.BAD_REQUEST)
-            except Exception as exc:  # noqa: BLE001  # pragma: no cover - defensive fallback
-                self._send_json({"detail": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            except (OSError, RuntimeError):
+                # B17: locked / unavailable store -> clean 503, never a stack trace
+                self._send_json(
+                    {"detail": _STORE_UNAVAILABLE_DETAIL, "code": "store_unavailable"},
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            except Exception:  # noqa: BLE001  # pragma: no cover - defensive fallback
+                self._send_json(
+                    {"detail": "Internal server error", "code": "internal_error"},
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
 
     return LocalUiHandler
 

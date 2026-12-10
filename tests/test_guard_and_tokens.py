@@ -44,7 +44,7 @@ def _grant_approved(
     action: str,
     resource: str,
     *,
-    approver: str = "user:secadmin",
+    approver: str = "human:secadmin",
 ) -> None:
     node = graph.propose_grant(
         subject,
@@ -52,7 +52,7 @@ def _grant_approved(
         resource,
         proposed_by="scanner:test",
     )
-    graph.approve_grant(node.grant_id, approver)
+    graph.approve_grant(node.grant_id, approver, execution_mode="standing")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -141,11 +141,11 @@ class TestGuardEnforcement:
             get_metrics()
 
         # Approve -> allowed
-        graph.approve_grant(proposed.grant_id, "user:secadmin")
+        graph.approve_grant(proposed.grant_id, "human:secadmin", execution_mode="standing")
         assert get_metrics() == "metrics"
 
         # Revoke -> denied again
-        graph.revoke_grant(proposed.grant_id, "user:secadmin", reason="expired")
+        graph.revoke_grant(proposed.grant_id, "human:secadmin", reason="expired")
         with pytest.raises(AccessDeniedError):
             get_metrics()
 

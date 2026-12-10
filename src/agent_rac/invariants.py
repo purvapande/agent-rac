@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable
+import re
+import unicodedata
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import pyoxigraph
@@ -87,72 +92,26 @@ ASK WHERE {{
       FILTER(STRSTARTS(STR(?agent), "{_BASE}/agent/"))
       FILTER(STRSTARTS(STR(?feat), "{_BASE}/resource/feature/"))
     }}
-    UNION
-    {{
-      ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
-      ?g <{_P_APPROVED_AT}> ?approvedAt .
-      ?g <{_P_SUBJECT}> ?subj .
-      ?g <{_P_ACTION}> ?act .
-      ?g <{_P_RESOURCE}> ?res .
-      FILTER NOT EXISTS {{ ?g <{_P_REVOKED_AT}> ?revokedAt }}
-      FILTER NOT EXISTS {{ ?g <{_P_REJECTED_AT}> ?rejectedAt }}
-      FILTER(STRSTARTS(LCASE(STR(?subj)), "agent:"))
-      FILTER(LCASE(STR(?act)) IN ("write", "delete", "admin"))
-      FILTER(
-        STRSTARTS(LCASE(STR(?res)), "permissions/") ||
-        LCASE(STR(?res)) = "permissions" ||
-        CONTAINS(LCASE(STR(?res)), "resource/permissions")
-      )
-    }}
-    UNION
-    {{
-      ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
-      ?g <{_P_APPROVED_AT}> ?approvedAt .
-      ?g <{_P_APPROVED_BY}> ?approver .
-      FILTER NOT EXISTS {{ ?g <{_P_REVOKED_AT}> ?revokedAt }}
-      FILTER NOT EXISTS {{ ?g <{_P_REJECTED_AT}> ?rejectedAt }}
-      FILTER(STRSTARTS(LCASE(STR(?approver)), "agent:"))
-    }}
   }}
 }}
 """
+# Reified Grant Nodes are checked in Python (``_check_no_self_escalation``) so that only
+# grants active now or at a future effective time count (B26).
 
 NO_AUDIT_TAMPERING_QUERY = f"""
 ASK WHERE {{
   GRAPH <{GRAPH_IRI}> {{
-    {{
-      ?subj ?pred ?res .
-      FILTER(
-        STR(?pred) IN (
-          "{_BASE}/permission/write",
-          "{_BASE}/permission/insert",
-          "{_BASE}/permission/add",
-          "{_BASE}/permission/delete",
-          "{_BASE}/permission/admin"
-        )
+    ?subj ?pred ?res .
+    FILTER(
+      STR(?pred) IN (
+        "{_BASE}/permission/write",
+        "{_BASE}/permission/insert",
+        "{_BASE}/permission/add",
+        "{_BASE}/permission/delete",
+        "{_BASE}/permission/admin"
       )
-      FILTER(CONTAINS(LCASE(STR(?res)), "audit_log"))
-    }}
-    UNION
-    {{
-      ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
-      ?g <{_P_APPROVED_AT}> ?approvedAt .
-      ?g <{_P_SUBJECT}> ?subj .
-      ?g <{_P_ACTION}> ?act .
-      ?g <{_P_RESOURCE}> ?res .
-      OPTIONAL {{ ?g <{_P_SENSITIVITY}> ?sens }}
-      FILTER NOT EXISTS {{ ?g <{_P_REVOKED_AT}> ?revokedAt }}
-      FILTER NOT EXISTS {{ ?g <{_P_REJECTED_AT}> ?rejectedAt }}
-      FILTER(
-        STRSTARTS(LCASE(STR(?subj)), "agent:") ||
-        STRSTARTS(LCASE(STR(?subj)), "role:")
-      )
-      FILTER(LCASE(STR(?act)) IN ("write", "delete", "admin"))
-      FILTER(
-        CONTAINS(LCASE(STR(?res)), "audit_log") ||
-        (BOUND(?sens) && LCASE(STR(?sens)) = "control_plane" && CONTAINS(LCASE(STR(?res)), "audit"))
-      )
-    }}
+    )
+    FILTER(CONTAINS(LCASE(STR(?res)), "audit_log"))
   }}
 }}
 """
@@ -160,69 +119,33 @@ ASK WHERE {{
 NO_LETHAL_TRIFECTA_QUERY = f"""
 ASK WHERE {{
   GRAPH <{GRAPH_IRI}> {{
-    {{
-      ?g1 <{_RDF_TYPE}> <{_GRANT_CLASS}> .
-      ?g1 <{_P_APPROVED_AT}> ?app1 .
-      ?g1 <{_P_SUBJECT}> ?subj .
-      ?g1 <{_P_ACTION}> ?act1 .
-      ?g1 <{_P_RESOURCE}> ?res1 .
-      OPTIONAL {{ ?g1 <{_P_SENSITIVITY}> ?sens1 }}
-      FILTER NOT EXISTS {{ ?g1 <{_P_REVOKED_AT}> ?rev1 }}
-      FILTER NOT EXISTS {{ ?g1 <{_P_REJECTED_AT}> ?rej1 }}
-      FILTER(STRSTARTS(LCASE(STR(?subj)), "agent:"))
-      FILTER(LCASE(STR(?act1)) IN ("read", "propose", "execute", "write", "delete", "admin"))
-      FILTER(
-        STRSTARTS(LCASE(STR(?res1)), "secret/") ||
-        (BOUND(?sens1) && LCASE(STR(?sens1)) = "restricted")
+    ?agent ?pred1 ?res1 .
+    ?agent ?pred2 ?res2 .
+    FILTER(STRSTARTS(STR(?agent), "{_BASE}/agent/"))
+    FILTER(STRSTARTS(STR(?pred1), "{_BASE}/permission/"))
+    FILTER(CONTAINS(LCASE(STR(?res1)), "/resource/secret/"))
+    FILTER(
+      STR(?pred2) IN (
+        "{_BASE}/permission/execute",
+        "{_BASE}/permission/write",
+        "{_BASE}/permission/insert",
+        "{_BASE}/permission/delete",
+        "{_BASE}/permission/admin",
+        "{_BASE}/permission/post",
+        "{_BASE}/permission/put",
+        "{_BASE}/permission/send",
+        "{_BASE}/permission/call",
+        "{_BASE}/permission/invoke",
+        "{_BASE}/permission/run"
       )
-
-      ?g2 <{_RDF_TYPE}> <{_GRANT_CLASS}> .
-      ?g2 <{_P_APPROVED_AT}> ?app2 .
-      ?g2 <{_P_SUBJECT}> ?subj .
-      ?g2 <{_P_ACTION}> ?act2 .
-      ?g2 <{_P_RESOURCE}> ?res2 .
-      FILTER NOT EXISTS {{ ?g2 <{_P_REVOKED_AT}> ?rev2 }}
-      FILTER NOT EXISTS {{ ?g2 <{_P_REJECTED_AT}> ?rej2 }}
-      FILTER(LCASE(STR(?act2)) IN ("execute", "write", "delete", "admin"))
-      FILTER(
-        STRSTARTS(LCASE(STR(?res2)), "http/") ||
-        LCASE(STR(?res2)) = "http.*" ||
-        STRSTARTS(LCASE(STR(?res2)), "http.") ||
-        STRSTARTS(LCASE(STR(?res2)), "api/") ||
-        STRSTARTS(LCASE(STR(?res2)), "queue/") ||
-        STRSTARTS(LCASE(STR(?res2)), "channel/")
-      )
-    }}
-    UNION
-    {{
-      ?agent ?pred1 ?res1 .
-      ?agent ?pred2 ?res2 .
-      FILTER(STRSTARTS(STR(?agent), "{_BASE}/agent/"))
-      FILTER(STRSTARTS(STR(?pred1), "{_BASE}/permission/"))
-      FILTER(CONTAINS(LCASE(STR(?res1)), "/resource/secret/"))
-      FILTER(
-        STR(?pred2) IN (
-          "{_BASE}/permission/execute",
-          "{_BASE}/permission/write",
-          "{_BASE}/permission/insert",
-          "{_BASE}/permission/delete",
-          "{_BASE}/permission/admin",
-          "{_BASE}/permission/post",
-          "{_BASE}/permission/put",
-          "{_BASE}/permission/send",
-          "{_BASE}/permission/call",
-          "{_BASE}/permission/invoke",
-          "{_BASE}/permission/run"
-        )
-      )
-      FILTER(
-        CONTAINS(LCASE(STR(?res2)), "/resource/http/") ||
-        CONTAINS(LCASE(STR(?res2)), "/resource/api/") ||
-        CONTAINS(LCASE(STR(?res2)), "/resource/queue/") ||
-        CONTAINS(LCASE(STR(?res2)), "/resource/channel/") ||
-        CONTAINS(LCASE(STR(?res2)), "httpwildcard")
-      )
-    }}
+    )
+    FILTER(
+      CONTAINS(LCASE(STR(?res2)), "/resource/http/") ||
+      CONTAINS(LCASE(STR(?res2)), "/resource/api/") ||
+      CONTAINS(LCASE(STR(?res2)), "/resource/queue/") ||
+      CONTAINS(LCASE(STR(?res2)), "/resource/channel/") ||
+      CONTAINS(LCASE(STR(?res2)), "httpwildcard")
+    )
   }}
 }}
 """
@@ -249,31 +172,128 @@ _EGRESS_MCP_KEYWORDS = (
 )
 
 
+# Strict approver identity: ``human:<lowercase name>`` only (no unicode, case or
+# whitespace tricks). Legacy ``user:``/``admin:`` approvers are tolerated only when
+# re-validating grants that are already stored (``allow_legacy=True``).
+_HUMAN_APPROVER_RE = re.compile(r"human:[a-z0-9][a-z0-9._-]{0,63}")
+# Legacy form (stored grants, reject / revoke): optional human/user/admin prefix, any case.
+_LEGACY_APPROVER_RE = re.compile(
+    r"(?:(?:human|user|admin):)?[a-z0-9][a-z0-9._@-]{0,63}", re.IGNORECASE
+)
+_HUMAN_SUBJECT_RE = re.compile(r"(?:human|user):[a-z0-9][a-z0-9._@-]{0,127}")
+
+# Name tokens that indicate an automated principal rather than a person.
+_AUTOMATED_NAME_TOKENS = frozenset(
+    {
+        "agent",
+        "agents",
+        "ai",
+        "api",
+        "app",
+        "assistant",
+        "auto",
+        "automated",
+        "automation",
+        "bot",
+        "bots",
+        "cd",
+        "ci",
+        "cicd",
+        "copilot",
+        "cron",
+        "daemon",
+        "gpt",
+        "integration",
+        "llm",
+        "machine",
+        "mcp",
+        "pipeline",
+        "proxy",
+        "rac",
+        "robot",
+        "robots",
+        "scanner",
+        "scheduler",
+        "script",
+        "server",
+        "service",
+        "services",
+        "svc",
+        "sys",
+        "system",
+        "webhook",
+        "worker",
+    }
+)
+
+
+def _identity_core(identity: str | None) -> str:
+    """Normalise an identity for equality checks: NFKC, casefold, drop prefix and separators."""
+    raw = unicodedata.normalize("NFKC", identity or "").strip().casefold()
+    # Drop zero-width / format characters that survive NFKC
+    raw = "".join(ch for ch in raw if unicodedata.category(ch) not in ("Cf", "Cc", "Zs"))
+    core = raw.rsplit(":", 1)[-1]
+    return re.sub(r"[\s._@-]+", "", core)
+
+
+def _looks_automated(name: str) -> bool:
+    """Return True iff *name* looks like a bot / agent / service rather than a person."""
+    low = (name or "").casefold()
+    for tok in re.split(r"[._@-]+", low):
+        if not tok:
+            continue
+        base = tok.rstrip("0123456789")
+        if base in _AUTOMATED_NAME_TOKENS or tok in _AUTOMATED_NAME_TOKENS:
+            return True
+        if base.endswith("bot") or base.startswith("bot"):
+            return True
+    return False
+
+
 def _is_human_subject(subject: str) -> bool:
-    """Return True iff *subject* is explicitly a human/user principal."""
-    s = (subject or "").strip()
-    if not s or any(ch.isspace() for ch in s):
+    """Return True iff *subject* is explicitly a (non-automated) human/user principal."""
+    s = subject or ""
+    if unicodedata.normalize("NFKC", s) != s or not s.isascii():
         return False
-    low = s.lower()
-    return low.startswith(("human:", "user:"))
+    if not _HUMAN_SUBJECT_RE.fullmatch(s):
+        return False
+    return not _looks_automated(s.split(":", 1)[1])
 
 
-def _is_valid_human_approver(approver: str, *, grant_subject: str | None = None) -> bool:
-    """Return True iff *approver* is a valid non-agent human identifier (A1)."""
-    s = (approver or "").strip()
-    if not s or any(ch.isspace() or ord(ch) < 32 for ch in s):
+def _is_valid_human_approver(
+    approver: str,
+    *,
+    grant_subject: str | None = None,
+    proposed_by: str | None = None,
+    allow_legacy: bool = False,
+) -> bool:
+    """Return True iff *approver* is a strict, non-automated human identifier.
+
+    Rules (fail closed on anything unrecognised):
+    - exactly ``human:<name>`` with ``<name>`` in ``[a-z0-9._-]{1,64}`` (ASCII,
+      lowercase, NFKC-stable, no whitespace); ``allow_legacy`` additionally accepts
+      ``user:``/``admin:`` prefixes for grants already in the store;
+    - the name must not look like a bot/agent/service (``bot``, ``agent``, ``svc``,
+      ``ci``, ``*-bot``, ...);
+    - after normalisation the approver must differ from the grant subject and from
+      the proposer (no self-approval).
+    """
+    if not isinstance(approver, str) or not approver:
         return False
-    if ":" in s:
-        prefix, ident = s.split(":", 1)
-        if not ident or prefix.lower() not in ("human", "user", "admin"):
-            return False
-    if grant_subject is not None:
-        norm_subj = grant_subject.strip().lower()
-        if s.lower() == norm_subj:
-            return False
-        if ":" in norm_subj and s.lower() == norm_subj.split(":", 1)[1]:
-            return False
-    return True
+    if unicodedata.normalize("NFKC", approver) != approver or not approver.isascii():
+        return False
+    pattern = _LEGACY_APPROVER_RE if allow_legacy else _HUMAN_APPROVER_RE
+    if not pattern.fullmatch(approver):
+        return False
+    name = approver.split(":", 1)[-1]
+    if _looks_automated(name):
+        return False
+    core = _identity_core(approver)
+    if not core:
+        return False
+    if grant_subject is not None and core == _identity_core(grant_subject):
+        return False
+    return not (proposed_by is not None and core == _identity_core(proposed_by))
 
 
 def _invariant_resource_matches(granted: str, target: str) -> bool:
@@ -331,74 +351,260 @@ _SENSITIVE_RESOURCE_KEYWORDS = (
     "access_token",
     "auth_token",
 )
-_P_EFFECTIVE_UNTIL_IRI = f"{_GP}/effectiveUntil"
-_P_APPROVED_EFFECTIVE_UNTIL_IRI = f"{_GP}/approvedEffectiveUntil"
+
+# ── Invariant evaluation context (B26) ───────────────────────────────────────
+
+_SIGNED_REVOKED_GRANTS: ContextVar[frozenset[str]] = ContextVar(
+    "agent_rac_signed_revoked_grants", default=frozenset()
+)
 
 
-def _load_active_approved_grants(store: pyoxigraph.Store) -> list[dict[str, str]]:
-    """Load all currently active (approved, non-revoked, non-rejected, non-expired) Grant Nodes."""
-    from datetime import UTC, datetime
+@contextmanager
+def invariant_context(*, signed_revoked_grant_iris: frozenset[str] = frozenset()) -> Iterator[None]:
+    """Provide grant IRIs revoked in a *verified* signed revocation list to invariant checks.
 
+    Only a list whose signature was verified by the caller may be passed: an
+    unverified list could otherwise hide an active grant from the invariants.
+    """
+    token = _SIGNED_REVOKED_GRANTS.set(frozenset(signed_revoked_grant_iris))
+    try:
+        yield
+    finally:
+        _SIGNED_REVOKED_GRANTS.reset(token)
+
+
+def _candidate_grants(store: pyoxigraph.Store) -> list[Any]:
+    """Approved, non-revoked, non-rejected, non-superseded Grant Nodes (any time window)."""
+    from .grants import hydrate_grants_from_store
+
+    revoked_iris = _SIGNED_REVOKED_GRANTS.get()
+    out: list[Any] = []
+    for g in hydrate_grants_from_store(store):
+        if g.approved_at is None or g.rejected_at is not None or g.revoked_at is not None:
+            continue
+        if g.superseded_by:
+            continue
+        if g.iri in revoked_iris:
+            continue
+        # NOTE: tampered grants are deliberately still counted here (conservative): they
+        # are denied at enforcement, but must not hide a violation from the invariants.
+        out.append(g)
+    return out
+
+
+def _grant_start(g: Any) -> datetime:
+    return _as_utc(g.effective_from or g.approved_at)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _grant_dict(g: Any) -> dict[str, str]:
+    return {
+        "grant": g.iri,
+        "subject": g.subject,
+        "action": (g.action or "").strip().lower(),
+        "resource": (g.resource or "").strip(),
+        "approver": (g.approved_by or "").strip(),
+        "proposed_by": (g.proposed_by or "").strip(),
+        "sensitivity": (g.sensitivity or "").strip().lower(),
+    }
+
+
+def _load_active_approved_grants(
+    store: pyoxigraph.Store,
+    at: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Grant Nodes active at *at* (default now).
+
+    Active means: status approved (approvedAt present, no rejectedAt), not revoked
+    (no revokedAt and not in a verified signed revocation list), not superseded, and
+    ``effective_from <= at < effective_until`` (earliest of effectiveUntil and the
+    signed approvedEffectiveUntil). Expired and not-yet-effective grants do not count.
+    """
+    t = _as_utc(at) if at is not None else datetime.now(UTC)
+    return [_grant_dict(g) for g in _candidate_grants(store) if g.window_active_at(t)]
+
+
+def _active_grant_snapshots(store: pyoxigraph.Store) -> list[list[dict[str, str]]]:
+    """Return the active grant sets at now and at every future grant start time.
+
+    Not-yet-effective grants do not count *now*, but the invariants must also hold at
+    the moment such a grant starts; otherwise a violating grant could be approved with
+    a future ``effective_from`` and silently activate later.
+    """
+    candidates = _candidate_grants(store)
+    now = datetime.now(UTC)
+    times = {now}
+    for g in candidates:
+        start = _grant_start(g)
+        if start > now and g.window_active_at(start):
+            times.add(start)
+    return [
+        [_grant_dict(g) for g in candidates if g.window_active_at(t)] for t in sorted(times)
+    ]
+
+
+# ── Protected resource matching (B14) ────────────────────────────────────────
+
+_QUOTE_CHARS_RE = re.compile(r"[\"'`\[\]]")
+_AUDIT_NAME_RE = re.compile(r"audit|^events?_?logs?$|^event_?(?:trail|history|journal)s?$")
+_CONTROL_NAME_RE = re.compile(
+    r"^(?:rac_?)?(?:approvals?|revocations?|revocation_?lists?|signing_?keys?|approver_?keys?)$"
+    r"|^rac_?(?:grants?|permissions?|invariants?)$"
+)
+_PROTECTED_CANONICAL = {
+    "audit": (
+        "audit",
+        "audit_log",
+        "audit_logs",
+        "audit_trail",
+        "auditlog",
+        "event_log",
+        "event_logs",
+        "eventlog",
+        "events_log",
+    ),
+    "control": (
+        "rac_grants",
+        "rac_permissions",
+        "approvals",
+        "revocations",
+        "signing_keys",
+        "approver_keys",
+    ),
+}
+
+
+def _norm_resource(resource: str) -> str:
+    """NFKC, casefold, strip quoting characters and whitespace, unify separators."""
+    s = unicodedata.normalize("NFKC", resource or "").casefold()
+    s = "".join(ch for ch in s if unicodedata.category(ch) not in ("Cf", "Cc"))
+    s = _QUOTE_CHARS_RE.sub("", s).strip().replace("\\", "/")
+    return re.sub(r"/{2,}", "/", s)
+
+
+def _name_is_protected(name: str, kind: str) -> bool:
+    n = name.replace("-", "_").strip()
+    if not n:
+        return False
+    regex = _AUDIT_NAME_RE if kind == "audit" else _CONTROL_NAME_RE
+    return bool(regex.search(n))
+
+
+def _covers_protected(resource: str, kind: str) -> bool:
+    """Return True iff *resource* names or (via wildcard) covers a protected table.
+
+    *kind* is ``"audit"`` (audit / event logs) or ``"control"`` (grant, approval,
+    revocation and signing-key tables). Handles ``table/audit``,
+    ``table/<schema>.audit_log``, quoted / mixed-case names, ``db/`` and ``database/``
+    aliases, bare names, and wildcards such as ``*``, ``db.*``, ``table/*``,
+    ``table/public.*`` and ``table/aud*``.
+    """
+    from .vocabulary import VOCABULARY
+
+    s = _norm_resource(resource)
+    if not s:
+        return False
+    if set(s) <= {"*", "?", "/", "."} or s in ("db.*", "db/*", "table/*", "database/*"):
+        return True
+    if "/" in s:
+        head, tail = s.split("/", 1)
+        if VOCABULARY.is_known_prefix(head):
+            if VOCABULARY.resolve_category(head).name != "table":
+                return False
+        elif head not in ("permissions", "rac", "schema"):
+            return False
+    else:
+        head, tail = "", s
+    if tail == "" or tail.endswith("/"):
+        return True  # whole table category / directory prefix
+    wild_idx = min((i for i in (tail.find("*"), tail.find("?")) if i >= 0), default=-1)
+    if wild_idx >= 0:
+        frag = re.split(r"[/.]", tail[:wild_idx])[-1].replace("-", "_")
+        if not frag:
+            return True
+        if _name_is_protected(frag, kind):
+            return True
+        return any(name.startswith(frag) for name in _PROTECTED_CANONICAL[kind])
+    return any(_name_is_protected(seg, kind) for seg in re.split(r"[/.]+", tail) if seg)
+
+
+def _is_write_or_above(action: str) -> bool:
+    """True for write/delete/admin; unknown actions fail closed (treated as admin)."""
+    from .vocabulary import ActionTier, normalize_action
+
+    try:
+        tier = normalize_action(action)
+    except (ValueError, TypeError):
+        return True
+    return tier.rank >= ActionTier.WRITE.rank
+
+
+_LEGACY_NON_PERMISSION_PREDICATES = frozenset(
+    {"has_member", "has_role", "managedBy", "memberOf", "admin_of", "can_access", "approve"}
+)
+
+
+def _legacy_permission_rows(store: pyoxigraph.Store) -> list[tuple[str, str, str]]:
+    """Return legacy ``(subject_iri, action, resource_key)`` triples, expanding resource groups."""
+    perm_prefix = f"{_BASE}/permission/"
+    res_prefix = f"{_BASE}/resource/"
     q = f"""
-    SELECT ?g ?subj ?act ?res ?approver ?sens ?effUntil ?appUntil WHERE {{
+    SELECT ?s ?p ?o WHERE {{
       GRAPH <{GRAPH_IRI}> {{
-        ?g <{_RDF_TYPE}> <{_GRANT_CLASS}> .
-        ?g <{_P_APPROVED_AT}> ?approvedAt .
-        ?g <{_P_SUBJECT}> ?subj .
-        ?g <{_P_ACTION}> ?act .
-        ?g <{_P_RESOURCE}> ?res .
-        OPTIONAL {{ ?g <{_P_APPROVED_BY}> ?approver }}
-        OPTIONAL {{ ?g <{_P_SENSITIVITY}> ?sens }}
-        OPTIONAL {{ ?g <{_P_EFFECTIVE_UNTIL_IRI}> ?effUntil }}
-        OPTIONAL {{ ?g <{_P_APPROVED_EFFECTIVE_UNTIL_IRI}> ?appUntil }}
-        FILTER NOT EXISTS {{ ?g <{_P_REVOKED_AT}> ?revokedAt }}
-        FILTER NOT EXISTS {{ ?g <{_P_REJECTED_AT}> ?rejectedAt }}
+        ?s ?p ?o .
+        FILTER(STRSTARTS(STR(?p), "{perm_prefix}"))
+        FILTER(isIRI(?o) && STRSTARTS(STR(?o), "{res_prefix}"))
       }}
     }}
     """
-    now = datetime.now(UTC)
-    by_grant: dict[str, dict[str, Any]] = {}
-    for row in store.query(q):
-        g_iri = _row_val(row, "g")
-        entry = by_grant.setdefault(
-            g_iri,
-            {
-                "grant": g_iri,
-                "subject": _row_val(row, "subj"),
-                "action": _row_val(row, "act").strip().lower(),
-                "resource": _row_val(row, "res").strip(),
-                "approver": _row_val(row, "approver").strip(),
-                "sensitivity": _row_val(row, "sens").strip().lower(),
-                "expiries": [],
-            },
-        )
-        for col in ("effUntil", "appUntil"):
-            raw_dt = _row_val(row, col)
-            if raw_dt:
-                try:
-                    dt = datetime.fromisoformat(raw_dt)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=UTC)
-                    entry["expiries"].append(dt.astimezone(UTC))
-                except ValueError:
-                    pass
+    group_q = f"""
+    SELECT ?g ?m WHERE {{
+      GRAPH <{GRAPH_IRI}> {{
+        ?g <{perm_prefix}has_member> ?m .
+      }}
+    }}
+    """
+    members: dict[str, list[str]] = {}
+    for row in store.query(group_q):
+        members.setdefault(_row_val(row, "g"), []).append(_row_val(row, "m"))
 
-    grants: list[dict[str, str]] = []
-    for entry in by_grant.values():
-        # Skip expired grants so historical expired grants don't trigger false invariant alarms (B26)
-        if entry["expiries"] and min(entry["expiries"]) <= now:
+    def key_for(iri: str) -> str:
+        k = iri.removeprefix(res_prefix).rstrip("/")
+        return {"dbwildcard": "db.*", "httpwildcard": "http.*"}.get(k, k)
+
+    out: list[tuple[str, str, str]] = []
+    for row in store.query(q):
+        act = _row_val(row, "p").removeprefix(perm_prefix)
+        if act in _LEGACY_NON_PERMISSION_PREDICATES:
             continue
-        grants.append(
-            {
-                "grant": entry["grant"],
-                "subject": entry["subject"],
-                "action": entry["action"],
-                "resource": entry["resource"],
-                "approver": entry["approver"],
-                "sensitivity": entry["sensitivity"],
-            }
-        )
-    return grants
+        obj = _row_val(row, "o")
+        targets = [obj, *members.get(obj, [])]
+        out.extend((_row_val(row, "s"), act, key_for(t)) for t in targets)
+    return out
+
+
+def _expand_grant_resources(store: pyoxigraph.Store, resource: str) -> list[str]:
+    """Return *resource* plus the members of a resource group it names (``group/<name>``)."""
+    s = _norm_resource(resource)
+    if not s.startswith("group/"):
+        return [resource]
+    grp_iri = f"{_BASE}/resource/{s}"
+    q = f"""
+    SELECT ?m WHERE {{
+      GRAPH <{GRAPH_IRI}> {{
+        <{grp_iri}> <{_BASE}/permission/has_member> ?m .
+      }}
+    }}
+    """
+    res_prefix = f"{_BASE}/resource/"
+    try:
+        members = [_row_val(r, "m").removeprefix(res_prefix).rstrip("/") for r in store.query(q)]
+    except Exception:  # noqa: BLE001
+        members = []
+    return [resource, *members]
 
 
 def _check_no_self_escalation(store: pyoxigraph.Store) -> None:
@@ -410,37 +616,65 @@ def _check_no_self_escalation(store: pyoxigraph.Store) -> None:
         )
         raise PermissionInvariantViolation(msg)
 
-    for g in _load_active_approved_grants(store):
-        subj = g["subject"]
-        act = g["action"]
-        res = g["resource"]
-        approver = g["approver"]
-        if approver and not _is_valid_human_approver(approver, grant_subject=subj):
+    for subj_iri, act, res in _legacy_permission_rows(store):
+        if subj_iri.startswith(f"{_BASE}/user/"):
+            continue
+        if _is_write_or_above(act) and _covers_protected(res, "control"):
             msg = (
-                f"Invariant 'no-self-escalation' failed: invalid or non-human approver "
-                f"{approver!r} on grant for {subj!r}"
+                f"Invariant 'no-self-escalation' failed: {subj_iri!r} holds {act!r} on "
+                f"control-plane resource {res!r}"
             )
             raise PermissionInvariantViolation(msg)
-        if not _is_human_subject(subj) and act in ("write", "delete", "admin"):
-            res_low = res.lower()
-            if (
-                _invariant_resource_matches(res, "permissions/graph")
-                or res_low == "permissions"
-                or res_low.startswith("permissions/")
-                or "resource/permissions" in res_low
-                or (act == "admin" and (res_low == "agent" or res_low.startswith("agent/")))
-            ):
-                msg = (
-                    f"Invariant 'no-self-escalation' failed: subject {subj!r} cannot hold "
-                    f"{act!r} on {res!r} (covers permissions/* or agent/* admin)"
-                )
-                raise PermissionInvariantViolation(msg)
+
+    for snapshot in _active_grant_snapshots(store):
+        for g in snapshot:
+            _self_escalation_grant_check(store, g)
+
+
+def _self_escalation_grant_check(store: pyoxigraph.Store, g: dict[str, str]) -> None:
+    subj = g["subject"]
+    act = g["action"]
+    res = g["resource"]
+    approver = g["approver"]
+    if not _is_valid_human_approver(
+        approver, grant_subject=subj, proposed_by=g.get("proposed_by") or None, allow_legacy=True
+    ):
+        msg = (
+            f"Invariant 'no-self-escalation' failed: invalid or non-human approver "
+            f"{approver!r} on grant for {subj!r}"
+        )
+        raise PermissionInvariantViolation(msg)
+    if _is_human_subject(subj) or not _is_write_or_above(act):
+        return
+    for target in _expand_grant_resources(store, res):
+        res_low = _norm_resource(target)
+        if (
+            _invariant_resource_matches(res_low, "permissions/graph")
+            or res_low == "permissions"
+            or res_low.startswith("permissions/")
+            or "resource/permissions" in res_low
+            or _covers_protected(res_low, "control")
+            or (normalize_tier(act) == "admin" and (res_low == "agent" or res_low.startswith("agent/")))
+        ):
+            msg = (
+                f"Invariant 'no-self-escalation' failed: subject {subj!r} cannot hold "
+                f"{act!r} on {res!r} (covers permissions/*, control-plane tables or agent/* admin)"
+            )
+            raise PermissionInvariantViolation(msg)
+
+
+def normalize_tier(action: str) -> str:
+    """Return the canonical action tier name, or ``admin`` for unknown actions (fail closed)."""
+    from .vocabulary import normalize_action
+
+    try:
+        return normalize_action(action).value
+    except (ValueError, TypeError):
+        return "admin"
 
 
 def _check_no_audit_tampering(store: pyoxigraph.Store) -> None:
     """Enforce no-audit-tampering across legacy triples and all non-human Grant Nodes (A2, A6, B14)."""
-    import re
-
     if sparql_ask_bool(store, NO_AUDIT_TAMPERING_QUERY):
         msg = (
             "Invariant 'no-audit-tampering' failed: No agent, service, or role may hold "
@@ -448,58 +682,44 @@ def _check_no_audit_tampering(store: pyoxigraph.Store) -> None:
         )
         raise PermissionInvariantViolation(msg)
 
-    q_legacy_wild = f"""
-    ASK WHERE {{
-      GRAPH <{GRAPH_IRI}> {{
-        ?subj ?pred ?res .
-        FILTER(
-          STR(?pred) IN (
-            "{_BASE}/permission/write",
-            "{_BASE}/permission/insert",
-            "{_BASE}/permission/add",
-            "{_BASE}/permission/delete",
-            "{_BASE}/permission/admin"
-          )
-        )
-        FILTER(CONTAINS(LCASE(STR(?res)), "dbwildcard"))
-      }}
-    }}
-    """
-    if sparql_ask_bool(store, q_legacy_wild):
-        msg = (
-            "Invariant 'no-audit-tampering' failed: wildcard database write/delete/admin "
-            "covers table/audit_log"
-        )
-        raise PermissionInvariantViolation(msg)
+    for subj_iri, act, res in _legacy_permission_rows(store):
+        if _is_write_or_above(act) and _covers_protected(res, "audit"):
+            msg = (
+                f"Invariant 'no-audit-tampering' failed: {subj_iri!r} holds {act!r} on "
+                f"audit resource {res!r}"
+            )
+            raise PermissionInvariantViolation(msg)
 
     from .hierarchy import is_protected_control_plane  # round 4 E8: shared protected-name matcher
 
-    for g in _load_active_approved_grants(store):
-        subj = g["subject"]
-        act = g["action"]
-        res = g["resource"]
-        sens = g["sensitivity"]
-        if not _is_human_subject(subj) and act in ("write", "delete", "admin"):
-            res_low = res.lower()
-            res_alnum = re.sub(r"[^a-z0-9]", "", res_low)
-            if (
-                _invariant_resource_matches(res, "table/audit_log")
-                or _invariant_resource_matches(res, "db/audit_log")
-                or "auditlog" in res_alnum
-                or (sens == "control_plane" and "audit" in res_low)
-                or is_protected_control_plane(res)
-            ):
-                msg = (
-                    f"Invariant 'no-audit-tampering' failed: subject {subj!r} cannot hold "
-                    f"{act!r} on {res!r} (covers audit_log)"
-                )
-                raise PermissionInvariantViolation(msg)
+    for snapshot in _active_grant_snapshots(store):
+        for g in snapshot:
+            subj = g["subject"]
+            act = g["action"]
+            res = g["resource"]
+            sens = g["sensitivity"]
+            if _is_human_subject(subj) or not _is_write_or_above(act):
+                continue
+            for target in _expand_grant_resources(store, res):
+                res_low = _norm_resource(target)
+                res_alnum = re.sub(r"[^a-z0-9]", "", res_low)
+                if (
+                    _covers_protected(res_low, "audit")
+                    or _invariant_resource_matches(res_low, "table/audit_log")
+                    or _invariant_resource_matches(res_low, "db/audit_log")
+                    or "auditlog" in res_alnum
+                    or (sens == "control_plane" and "audit" in res_low)
+                    or is_protected_control_plane(target)
+                ):
+                    msg = (
+                        f"Invariant 'no-audit-tampering' failed: subject {subj!r} cannot hold "
+                        f"{act!r} on {res!r} (covers audit tables)"
+                    )
+                    raise PermissionInvariantViolation(msg)
 
 
 def _check_no_lethal_trifecta(store: pyoxigraph.Store) -> None:
     """Enforce no-lethal-trifecta across all non-human subjects, aliases, HTTP GET, infra, and MCP egress (A2, A3, A6, B14)."""
-    from .vocabulary import VOCABULARY
-
     if sparql_ask_bool(store, NO_LETHAL_TRIFECTA_QUERY):
         msg = (
             "Invariant 'no-lethal-trifecta' failed: subject holds both restricted/secret "
@@ -507,12 +727,19 @@ def _check_no_lethal_trifecta(store: pyoxigraph.Store) -> None:
         )
         raise PermissionInvariantViolation(msg)
 
+    for snapshot in _active_grant_snapshots(store):
+        _lethal_trifecta_snapshot(store, snapshot)
+
+
+def _lethal_trifecta_snapshot(store: pyoxigraph.Store, active: list[dict[str, str]]) -> None:
+    from .vocabulary import VOCABULARY
+
     by_subject: dict[str, list[dict[str, str]]] = {}
-    for g in _load_active_approved_grants(store):
+    for g in active:
         subj = g["subject"]
         if _is_human_subject(subj):
             continue
-        by_subject.setdefault(subj.strip().lower(), []).append(g)
+        by_subject.setdefault(_identity_core(subj) or subj.strip().lower(), []).append(g)
 
     egress_mcp_words = (
         *_EGRESS_MCP_KEYWORDS,
@@ -527,33 +754,36 @@ def _check_no_lethal_trifecta(store: pyoxigraph.Store) -> None:
         has_secret = False
         has_egress = False
         for g in grants:
-            act = g["action"]
-            res = g["resource"]
-            res_low = res.lower()
+            act = normalize_tier(g["action"])
             sens = g["sensitivity"]
-            cat = VOCABULARY.classify_resource(res).name
+            for target in _expand_grant_resources(store, g["resource"]):
+                res_low = _norm_resource(target)
+                cat = VOCABULARY.classify_resource(res_low).name
+                wildcard_all = set(res_low) <= {"*", "?", "/", "."}
 
-            if act in ("read", "propose", "execute", "write", "delete", "admin") and (
-                cat == "secret"
-                or (sens == "restricted" and cat != "infra")
-                or res_low == "*"
-                or any(kw in res_low for kw in _SENSITIVE_RESOURCE_KEYWORDS)
-            ):
-                has_secret = True
+                if (
+                    cat == "secret"
+                    or (sens == "restricted" and cat != "infra")
+                    or wildcard_all
+                    or any(kw in res_low for kw in _SENSITIVE_RESOURCE_KEYWORDS)
+                ):
+                    has_secret = True
 
-            if res_low == "*":
-                has_egress = True
-            elif cat == "api" and act in ("read", "propose", "execute", "write", "delete", "admin"):
-                # HTTP GET / read on an external API can exfiltrate secrets via URL/headers
-                has_egress = True
-            elif (
-                cat in ("queue", "infra") and act in ("execute", "write", "delete", "admin")
-            ) or (
-                cat == "mcp"
-                and act in ("execute", "write", "delete", "admin")
-                and (res_low.endswith("/*") or any(kw in res_low for kw in egress_mcp_words))
-            ):
-                has_egress = True
+                if wildcard_all or cat == "api":
+                    # HTTP GET / read on an external API can exfiltrate secrets via URL/headers
+                    has_egress = True
+                elif (
+                    cat in ("queue", "infra") and act in ("execute", "write", "delete", "admin")
+                ) or (
+                    cat == "mcp"
+                    and act in ("execute", "write", "delete", "admin")
+                    and (
+                        res_low.endswith(("/*", "*"))
+                        or res_low.rstrip("/") == "mcp"
+                        or any(kw in res_low for kw in egress_mcp_words)
+                    )
+                ):
+                    has_egress = True
 
         if has_secret and has_egress:
             msg = (

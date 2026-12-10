@@ -369,7 +369,7 @@ def test_compile_egress_allowlist_rejects_alt_encodings(oxigraph_tmp_path: Path)
 
     def _approve(subject: str, action: str, resource: str) -> None:
         p = pg.propose_grant(subject, action, resource, proposed_by="test")
-        pg.approve_grant(p.grant_id, "human:alice")
+        pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
 
     for bad in (
         "api/127.1",

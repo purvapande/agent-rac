@@ -33,7 +33,7 @@ def _grant_approved(
     approver: str = "human:alice",
 ) -> str:
     g = pg.propose_grant(agent_id, action, resource, proposed_by="test-setup")
-    pg.approve_grant(g.grant_id, approver)
+    pg.approve_grant(g.grant_id, approver, execution_mode="standing")
     return g.grant_id
 
 
