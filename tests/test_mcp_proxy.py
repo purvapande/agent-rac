@@ -326,7 +326,9 @@ def test_tools_call_with_custom_tool_resource_mapper(oxigraph_tmp_path: Path) ->
 def test_map_resource_uri_canonical_forms() -> None:
     assert map_resource_uri("file:///workspace/src/main.py") == "code/workspace/src/main.py"
     assert map_resource_uri("https://API.Stripe.com/v1/charges") == "api/api.stripe.com"
-    assert map_resource_uri("http://internal.svc:8080/health") == "api/internal.svc"
+    # Round 4 (E9/F2): internal-only hosts fail closed
+    with pytest.raises(ValueError):
+        map_resource_uri("http://internal.svc:8080/health")
     assert map_resource_uri("notion://page/123") == "doc/notion://page/123"
 
 

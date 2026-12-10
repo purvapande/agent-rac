@@ -13,7 +13,6 @@ parser-differential mismatch:
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import re
 from datetime import UTC, datetime
@@ -21,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .grants import ExecutionMode, GrantNode, _ensure_utc, _normalize_subject
+from .netsafety import is_public_egress_host
 from .vocabulary import VOCABULARY, ActionTier, normalize_action
 
 _SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_$]*$")
@@ -65,30 +65,18 @@ def _default_pg_role(agent_id: str) -> str:
     return f"rac_{clean[:50]}_{digest}"
 
 
-def _is_valid_egress_host(host: str) -> bool:
-    """Validate an egress hostname strictly; reject userinfo, IPs, metadata, regex, trailing dots (C12)."""
-    h = host.strip().lower()
-    if not h or h.endswith(".") or "@" in h or "/" in h or ":" in h:
+def _is_valid_egress_host(host: str, *, resolve: bool = False) -> bool:
+    """Validate an egress hostname strictly (C12, E9).
+
+    Only canonical public DNS names are accepted. Rejected: userinfo, ports, trailing
+    dots, IP literals in any encoding (``127.1``, ``0x7f.1``, ``2130706433``, ``[::1]``),
+    internal suffixes (``.local``, ``.svc``, ``.home.arpa``, ...), single-label names,
+    wildcard DNS services (``nip.io``, ``sslip.io``, ...). With *resolve*, every resolved
+    address must be globally routable.
+    """
+    if not isinstance(host, str):
         return False
-    if h in ("localhost", "localhost.localdomain") or h.endswith((".local", ".internal", ".localhost")):
-        return False
-    try:
-        ip = ipaddress.ip_address(h)
-        # Reject all private, loopback, link-local (169.254.169.254), multicast, reserved IPs
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            return False
-        # Even public raw IPs are rejected in favor of explicit hostnames
-        return False
-    except ValueError:
-        pass
-    return len(h) <= 253 and bool(_VALID_HOSTNAME_RE.match(h))
+    return is_public_egress_host(host.strip().lower(), resolve=resolve)
 
 
 def _active_verified_grants(
@@ -225,8 +213,13 @@ def compile_egress_allowlist(
     agent_id: str,
     *,
     at: datetime | None = None,
+    resolve: bool = False,
 ) -> dict[str, Any]:
-    """Compile active approved standing ``api/*`` / ``http/*`` / ``endpoint/*`` grants into an egress allowlist."""
+    """Compile active approved standing ``api/*`` / ``http/*`` / ``endpoint/*`` grants into an egress allowlist.
+
+    With ``resolve=True`` each host is resolved via DNS and dropped unless every resolved
+    address is globally routable (off by default so compilation stays offline).
+    """
     grants = _active_verified_grants(graph, agent_id, at=at)
     host_methods: dict[str, set[str]] = {}
     for g in grants:
@@ -238,7 +231,7 @@ def compile_egress_allowlist(
             continue
         raw_target = res.split("/", 1)[1].lower() if "/" in res else res.lower()
         host = raw_target.split("/", 1)[0]
-        if not _is_valid_egress_host(host):
+        if not _is_valid_egress_host(host, resolve=resolve):
             continue
         tier = normalize_action(g.action)
         methods = host_methods.setdefault(host, set())
