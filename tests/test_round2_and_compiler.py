@@ -374,9 +374,9 @@ def test_phase2_rac_compile_postgres_egress_and_docker_mounts(tmp_path: Path) ->
 
     # 1. PostgreSQL DDL
     ddl = compile_postgres_grants(pg, "agent:billing-bot")
-    assert 'CREATE ROLE "rac_billing_bot" NOLOGIN;' in ddl
-    assert 'GRANT SELECT ON TABLE "public"."orders" TO "rac_billing_bot";' in ddl
-    assert 'GRANT SELECT, INSERT, UPDATE ON TABLE "public"."invoices" TO "rac_billing_bot";' in ddl
+    assert 'CREATE ROLE "rac_billing_bot_' in ddl
+    assert 'GRANT SELECT ON TABLE "public"."orders" TO "rac_billing_bot_' in ddl
+    assert 'GRANT SELECT, INSERT, UPDATE ON TABLE "public"."invoices" TO "rac_billing_bot_' in ddl
     assert 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE "public"."audit_log"' in ddl
 
     # 2. Egress allowlist

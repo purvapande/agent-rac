@@ -149,12 +149,37 @@ class GrantNode(BaseModel):
             store_id=store_id,
             execution_mode=self.execution_mode.value,
         )
-        return verify_approval_signature(
+        if verify_approval_signature(
             payload,
             self.approval_signature,
             trusted_keys=trusted_keys,
             key_id=self.approval_key_id,
-        )
+        ):
+            return True
+        # C14: Backwards compatibility for pre-execution_mode signed standing grants
+        if self.execution_mode == ExecutionMode.STANDING:
+            legacy_payload = canonical_approval_payload(
+                grant_id=self.grant_id,
+                subject=self.subject,
+                action=self.action,
+                resource=self.resource,
+                approved_by=self.approved_by,
+                approved_at=self.approved_at,
+                effective_from=self.effective_from,
+                approved_effective_until=self.approved_effective_until,
+                risk_level=self.risk_level.value,
+                sensitivity=self.sensitivity,
+                status=GrantStatus.APPROVED.value,
+                store_id=store_id,
+                include_execution_mode=False,
+            )
+            return verify_approval_signature(
+                legacy_payload,
+                self.approval_signature,
+                trusted_keys=trusted_keys,
+                key_id=self.approval_key_id,
+            )
+        return False
 
     def status_as_of(self, at: datetime) -> GrantStatus | None:
         """Return this grant's status at timestamp *at*, or None if not yet proposed."""
@@ -360,6 +385,17 @@ class GrantStore:
         norm_resource = resource.strip()
         if not norm_resource:
             msg = "resource must not be empty"
+            raise ValueError(msg)
+        from .hierarchy import MAX_HIERARCHY_DEPTH, MAX_RESOURCE_LENGTH
+
+        if len(norm_resource) > MAX_RESOURCE_LENGTH:
+            msg = f"resource length exceeds maximum ({MAX_RESOURCE_LENGTH} characters)"
+            raise ValueError(msg)
+        if ".." in norm_resource.split("/"):
+            msg = "resource must not contain '..' path traversal segments"
+            raise ValueError(msg)
+        if len([s for s in norm_resource.split("/") if s]) > MAX_HIERARCHY_DEPTH:
+            msg = f"resource hierarchy depth exceeds maximum ({MAX_HIERARCHY_DEPTH} segments)"
             raise ValueError(msg)
         if not (proposed_by or "").strip():
             msg = "proposed_by must not be empty"
@@ -1086,11 +1122,20 @@ class GrantStore:
                 P_EXECUTION_MODE,
             )
             tampered = any(len(set(props.get(p, []))) > 1 for p in single_valued_signed)
-            exec_mode_raw = (props.get(P_EXECUTION_MODE) or [ExecutionMode.STANDING.value])[0]
-            try:
-                exec_mode_val = ExecutionMode(exec_mode_raw)
-            except ValueError:
+            exec_modes_raw = set(props.get(P_EXECUTION_MODE, []))
+            if not exec_modes_raw:
                 exec_mode_val = ExecutionMode.STANDING
+            elif (
+                len(exec_modes_raw) > 1
+                or ExecutionMode.REQUIRE_HUMAN_APPROVAL.value in exec_modes_raw
+            ):
+                exec_mode_val = ExecutionMode.REQUIRE_HUMAN_APPROVAL
+            else:
+                try:
+                    exec_mode_val = ExecutionMode(next(iter(exec_modes_raw)))
+                except ValueError:
+                    # C13: Unknown/corrupted executionMode fails closed
+                    exec_mode_val = ExecutionMode.REQUIRE_HUMAN_APPROVAL
 
             out.append(
                 GrantNode(
@@ -1313,7 +1358,17 @@ class GrantStore:
         t: datetime,
     ) -> str:
         """Return ``'allow'``, ``'approval_required'``, or ``'deny'`` for *subject* at *t*."""
-        from .hierarchy import ancestors_for_resource, can_inherit_from_parent, get_tool_mode
+        from .hierarchy import (
+            ancestors_for_resource,
+            can_inherit_from_parent,
+            get_declared_tool_mode,
+            get_tool_mode,
+        )
+
+        # C9: Reject path traversal segments directly in can_act / evaluate_access
+        clean_res = (resource or "").strip()
+        if not clean_res or ".." in clean_res.split("/"):
+            return "deny"
 
         norm_subject = _normalize_subject(subject)
         require_signed, trusted_keys, max_ttl = self._graph._resolve_signature_policy()
@@ -1327,8 +1382,10 @@ class GrantStore:
             if not srl_ok:
                 return "deny"
 
-        ancestors = set(ancestors_for_resource(self._store, resource))
-        child_tool_mode = get_tool_mode(self._store, resource)
+        ancestors = set(ancestors_for_resource(self._store, clean_res))
+        declared_tool_mode = get_declared_tool_mode(self._store, clean_res)
+        child_tool_mode = declared_tool_mode or get_tool_mode(self._store, clean_res)
+        saw_allow = False
         saw_approval_required = False
 
         for g in self._hydrate_grants():
@@ -1352,40 +1409,50 @@ class GrantStore:
                     continue
 
             g_res = g.resource.strip()
-            direct_or_wild = _resource_matches(g_res, resource)
-            inherited_parent = g_res in ancestors and g_res != resource.strip()
+            direct_or_wild = _resource_matches(g_res, clean_res)
+            inherited_parent = g_res in ancestors and g_res != clean_res
 
             if not direct_or_wild and not inherited_parent:
                 continue
 
-            # Apply sensitivity-guarded inheritance & MCP toolMode check when matching via parent/wildcard
-            if g_res != resource.strip():
+            # Apply sensitivity-guarded inheritance & fail-closed MCP toolMode check
+            if g_res != clean_res:
                 ok_inherit, _ = can_inherit_from_parent(
                     g_res,
-                    resource,
+                    clean_res,
                     granted_action=g.action,
                     child_tool_mode=child_tool_mode,
+                    tool_mode_declared=(declared_tool_mode is not None),
                 )
                 if not ok_inherit:
                     continue
 
-            # For MCP server -> read-tool inheritance, `read` on server satisfies tool execution
+            # C2: For MCP server -> read-tool inheritance, ONLY an explicit `read` grant on the
+            # server covers a tool whose perm:toolMode was explicitly declared as "read" in the graph.
+            # `propose` NEVER grants tool execution.
+            g_tier = normalize_action(g.action)
             if (
                 inherited_parent
-                and child_tool_mode == "read"
+                and declared_tool_mode == "read"
                 and action == ActionTier.EXECUTE
-                and normalize_action(g.action).rank >= ActionTier.READ.rank
+                and g_tier == ActionTier.READ
             ):
                 pass
             elif not action_satisfies(g.action, action):
                 continue
 
+            # C4: Never short-circuit on standing allow — scan all grants so a narrower
+            # `require_human_approval` (Stop List) grant ALWAYS overrides a broader standing grant.
             if g.execution_mode == ExecutionMode.REQUIRE_HUMAN_APPROVAL:
                 saw_approval_required = True
-                continue
-            return "allow"
+            else:
+                saw_allow = True
 
-        return "approval_required" if saw_approval_required else "deny"
+        if saw_approval_required:
+            return "approval_required"
+        if saw_allow:
+            return "allow"
+        return "deny"
 
     def _subject_has_grant_at(
         self,

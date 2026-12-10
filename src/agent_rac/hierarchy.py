@@ -36,6 +36,11 @@ P_TOOL_MODE = f"{_BASE}/permission/toolMode"
 P_RESOURCE_SENSITIVITY = f"{_BASE}/permission/sensitivity"
 P_RESOURCE_KEY = f"{_BASE}/permission/resourceKey"
 
+MAX_HIERARCHY_DEPTH = 32
+MAX_RESOURCE_LENGTH = 512
+
+_ASCII_TOOL_RE = re.compile(r"^[a-z0-9_.-]+$")
+
 _SENSITIVE_LEAF_PATTERNS = (
     ".env",
     "api_key",
@@ -48,6 +53,22 @@ _SENSITIVE_LEAF_PATTERNS = (
     "privatekey",
     "access_token",
     "auth_token",
+    "token.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "authorized_keys",
+    "known_hosts",
+    "kubeconfig",
+    "tfstate",
+    "tfvars",
+    "npmrc",
+    "pypirc",
+    "netrc",
+    "pgpass",
+    "htpasswd",
+    "dockercfg",
     "ssn",
     "tax_id",
     "credit_card",
@@ -55,9 +76,99 @@ _SENSITIVE_LEAF_PATTERNS = (
     "cvv",
 )
 
+_SENSITIVE_DIR_SEGMENTS = frozenset(
+    {
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        "secrets",
+        "secret",
+        "env",
+        "envs",
+        "credentials",
+        "creds",
+        "private",
+    }
+)
+
+_SENSITIVE_EXTENSIONS = frozenset(
+    {
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".kdbx",
+        ".tfstate",
+        ".tfvars",
+        ".env",
+        ".crt",
+        ".cer",
+        ".der",
+        ".ppk",
+    }
+)
+
+_SAFE_CODE_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".scala",
+        ".md",
+        ".rst",
+        ".txt",
+        ".html",
+        ".css",
+        ".scss",
+        ".sql",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".xml",
+        ".csv",
+        ".sh",
+        ".Makefile",
+    }
+)
+
+_BENIGN_DOTFILES = frozenset({".gitignore", ".editorconfig", ".gitattributes"})
+
 _DELETE_TOOL_HINTS = ("delete", "remove", "drop", "destroy", "purge", "unlink", "rm", "terminate")
 _ADMIN_TOOL_HINTS = ("admin", "grant", "revoke", "manage_members", "rotate_key", "set_role", "iam")
-_READ_WRITE_TOOL_HINTS = ("sql", "query_db", "run_query", "execute_query", "http_request", "git_op", "file_op", "shell")
+_READ_WRITE_TOOL_HINTS = (
+    "sql",
+    "query_db",
+    "run_query",
+    "execute_query",
+    "http_request",
+    "git_op",
+    "file_op",
+    "shell",
+    "exec",
+    "eval",
+    "run",
+)
 _WRITE_TOOL_HINTS = (
     "create",
     "write",
@@ -75,6 +186,54 @@ _WRITE_TOOL_HINTS = (
     "append",
     "mkdir",
     "deploy",
+    "push",
+    "move",
+    "rename",
+    "copy",
+    "transfer",
+    "charge",
+    "pay",
+    "refund",
+    "modify",
+    "set",
+)
+_SAFE_READ_TOOL_PREFIXES = (
+    "get_",
+    "list_",
+    "read_",
+    "fetch_",
+    "search_",
+    "find_",
+    "describe_",
+    "inspect_",
+    "show_",
+    "view_",
+    "count_",
+    "check_",
+    "stat_",
+    "status_",
+    "lookup_",
+    "query_",
+)
+_SAFE_READ_TOOL_EXACT = frozenset(
+    {
+        "get",
+        "list",
+        "read",
+        "fetch",
+        "search",
+        "find",
+        "describe",
+        "inspect",
+        "show",
+        "view",
+        "count",
+        "check",
+        "stat",
+        "status",
+        "ping",
+        "health",
+    }
 )
 
 
@@ -101,14 +260,20 @@ def classify_mcp_tool_mode(
     *,
     annotations: dict[str, Any] | None = None,
 ) -> str:
-    """Classify an MCP tool into ``read``, ``write``, ``read-write``, ``delete``, or ``admin``."""
+    """Classify an MCP tool into ``read``, ``write``, ``read-write``, ``delete``, or ``admin``.
+
+    Fails closed (C2): non-ASCII/homoglyph names and unrecognized tool names
+    default to ``write``, never ``read``.
+    """
     ann = annotations or {}
     if ann.get("destructiveHint") is True:
         return "delete"
-    if ann.get("readOnlyHint") is True:
-        return "read"
 
     low = (tool_name or "").strip().lower()
+    # C2: Reject non-ASCII homoglyphs (e.g., Cyrillic 'е' in dеlete_repo) by failing closed to write
+    if not low or not _ASCII_TOOL_RE.match(low):
+        return "write"
+
     if any(tok in low for tok in _ADMIN_TOOL_HINTS):
         return "admin"
     if any(tok in low for tok in _DELETE_TOOL_HINTS):
@@ -117,11 +282,16 @@ def classify_mcp_tool_mode(
         return "read-write"
     if any(tok in low for tok in _WRITE_TOOL_HINTS):
         return "write"
-    return "read"
+    if ann.get("readOnlyHint") is True:
+        return "read"
+    if low in _SAFE_READ_TOOL_EXACT or low.startswith(_SAFE_READ_TOOL_PREFIXES):
+        return "read"
+    # Fail closed: any unknown tool name defaults to write
+    return "write"
 
 
 def resource_sensitivity(resource: str) -> SensitivityLevel:
-    """Derive the sensitivity tier of a specific resource node (including sensitive leaf files/columns)."""
+    """Derive the sensitivity tier of a specific resource node (C8: fail-closed for sensitive/unlisted files)."""
     low = (resource or "").strip().lower()
     alnum = re.sub(r"[^a-z0-9]", "", low)
     if (
@@ -134,12 +304,38 @@ def resource_sensitivity(resource: str) -> SensitivityLevel:
 
     cat_spec = VOCABULARY.classify_resource(resource)
     base = cat_spec.default_sensitivity
-    if any(pat in low for pat in _SENSITIVE_LEAF_PATTERNS):
+
+    def _restrict() -> SensitivityLevel:
         return (
             SensitivityLevel.RESTRICTED
             if SensitivityLevel.RESTRICTED.rank > base.rank
             else base
         )
+
+    if any(pat in low for pat in _SENSITIVE_LEAF_PATTERNS):
+        return _restrict()
+
+    # Check path segments & file names for code/doc resources
+    if "/" in low:
+        _, rest = low.split("/", 1)
+        path_only = rest.split("::", 1)[0]
+        segs = [s for s in path_only.split("/") if s]
+        if any(s in _SENSITIVE_DIR_SEGMENTS for s in segs):
+            return _restrict()
+        if segs and cat_spec.name == "code":
+            leaf = segs[-1]
+            # Any dotfile (except benign repo config) is restricted
+            if leaf.startswith(".") and leaf not in _BENIGN_DOTFILES:
+                return _restrict()
+            # Explicit sensitive extensions
+            if any(leaf.endswith(ext) for ext in _SENSITIVE_EXTENSIONS):
+                return _restrict()
+            # Unlisted file extensions on code/* leaves fail closed as restricted
+            if "." in leaf:
+                ext = "." + leaf.rsplit(".", 1)[1]
+                if ext not in _SAFE_CODE_EXTENSIONS:
+                    return _restrict()
+
     return base
 
 
@@ -157,7 +353,10 @@ def is_protected_control_plane(resource: str) -> bool:
 def derive_parent_chain(resource: str) -> list[tuple[str, str]]:
     """Return ordered ``[(resource_key, resource_kind), ...]`` from root -> leaf for *resource*."""
     raw = (resource or "").strip()
-    if not raw or raw == "*":
+    if not raw or raw == "*" or len(raw) > MAX_RESOURCE_LENGTH:
+        return []
+    # C9: Reject path traversal segments
+    if ".." in raw.split("/"):
         return []
     raw = raw.removesuffix("/*")
     if "/" not in raw:
@@ -261,7 +460,7 @@ def materialize_resource_hierarchy(
     sensitivity: SensitivityLevel | str | None = None,
 ) -> list[tuple[str, str]]:
     """Persist ``perm:parent``, ``perm:resourceKind``, ``perm:toolMode``, and ``perm:sensitivity`` quads."""
-    chain = derive_parent_chain(resource)
+    chain = derive_parent_chain(resource)[:MAX_HIERARCHY_DEPTH]
     if not chain:
         return []
 
@@ -339,8 +538,8 @@ def ancestors_for_resource(store: Any, resource: str) -> list[str]:
     return found
 
 
-def get_tool_mode(store: Any, resource: str) -> str | None:
-    """Look up materialized ``perm:toolMode`` for an MCP tool, falling back to deterministic classification."""
+def get_declared_tool_mode(store: Any, resource: str) -> str | None:
+    """Look up explicitly materialized ``perm:toolMode`` for an MCP tool (returns None if undeclared, C2)."""
     cat = VOCABULARY.classify_resource(resource).name
     if cat != "mcp":
         return None
@@ -361,7 +560,21 @@ def get_tool_mode(store: Any, resource: str) -> str | None:
             if term is not None:
                 return str(term.value) if hasattr(term, "value") else str(term)
     except Exception:
-        logger.debug("Fallback tool mode classification for %r", resource, exc_info=True)
+        logger.debug("Declared tool mode lookup failed for %r", resource, exc_info=True)
+    return None
+
+
+def get_tool_mode(store: Any, resource: str) -> str | None:
+    """Look up materialized ``perm:toolMode`` for an MCP tool, falling back to fail-closed classification."""
+    declared = get_declared_tool_mode(store, resource)
+    if declared is not None:
+        return declared
+    cat = VOCABULARY.classify_resource(resource).name
+    if cat != "mcp":
+        return None
+    parts = [p for p in resource.strip("/").split("/") if p]
+    if len(parts) < 3:
+        return None
     return classify_mcp_tool_mode(parts[-1])
 
 
@@ -371,20 +584,24 @@ def can_inherit_from_parent(
     *,
     granted_action: str | ActionTier,
     child_tool_mode: str | None = None,
+    tool_mode_declared: bool = True,
 ) -> tuple[bool, str | None]:
     """Check whether a grant on *parent_resource* may inherit down to *child_resource*.
 
-    Implements **sensitivity-guarded inheritance** and MCP tool-mode scoping:
-    1. ``secret/*`` resources never inherit from a parent by default.
-    2. Higher-sensitivity children (e.g. ``code/src/.env``, ``table/orders.customer_ssn``)
-       are excluded from lower-sensitivity parent grants.
-    3. Protected control-plane resources (``table/audit_log``, ``permissions/*``)
+    Implements **sensitivity-guarded inheritance** and fail-closed MCP tool-mode scoping (C2/C8/C9):
+    1. Path traversal segments (``..``) are always denied.
+    2. ``secret/*`` resources never inherit from a parent by default.
+    3. Higher-sensitivity children (e.g. ``code/src/.env``, ``code/src/.ssh/id_rsa``,
+       ``table/orders.customer_ssn``) are excluded from lower-sensitivity parent grants.
+    4. Protected control-plane resources (``table/audit_log``, ``permissions/*``)
        never inherit write/delete/admin from a parent.
-    4. For MCP server -> tool inheritance, a server-level ``read`` grant only covers
-       ``read`` tools (not ``write``/``delete``/``admin`` tools).
+    5. For MCP server -> tool inheritance, ``propose`` never covers ``execute``; ``read``
+       only covers tools explicitly declared with ``perm:toolMode = "read"`` in the graph.
     """
-    p_clean = parent_resource.strip().rstrip("/*")
+    p_clean = parent_resource.strip().removesuffix("/*")
     c_clean = child_resource.strip()
+    if ".." in c_clean.split("/") or ".." in p_clean.split("/"):
+        return False, "Path traversal segments ('..') are not allowed."
     if p_clean == c_clean:
         return True, None
 
@@ -416,29 +633,44 @@ def can_inherit_from_parent(
             ),
         )
 
-    if child_cat == "mcp" and child_tool_mode is not None:
-        mode = child_tool_mode.strip().lower()
+    if child_cat == "mcp":
         is_explicit_wildcard = parent_resource.strip().endswith("/*")
-        if tier == ActionTier.EXECUTE:
-            allowed_modes = (
-                {"read", "write", "read-write", "delete", "admin"}
-                if is_explicit_wildcard
-                else {"read", "write", "read-write", "delete"}
-            )
-        elif tier in (ActionTier.READ, ActionTier.PROPOSE):
-            allowed_modes = {"read"}
-        elif tier == ActionTier.WRITE:
-            allowed_modes = {"read", "write", "read-write"}
-        elif tier == ActionTier.DELETE:
-            allowed_modes = {"read", "write", "read-write", "delete"}
-        else:
-            allowed_modes = {"read", "write", "read-write", "delete", "admin"}
-
-        if mode not in allowed_modes:
+        if tier == ActionTier.PROPOSE:
             return (
                 False,
-                f"MCP tool mode is '{mode}', which exceeds server-level '{tier.value}' grant on {p_clean}.",
+                f"Server-level 'propose' grant on {p_clean} does not grant MCP tool execution.",
             )
+        if tier == ActionTier.READ:
+            if not tool_mode_declared or child_tool_mode != "read":
+                return (
+                    False,
+                    (
+                        f"Server-level 'read' grant on {p_clean} only covers MCP tools explicitly "
+                        "declared with perm:toolMode='read' in the graph."
+                    ),
+                )
+            return True, None
+
+        if child_tool_mode is not None:
+            mode = child_tool_mode.strip().lower()
+            if tier == ActionTier.EXECUTE:
+                allowed_modes = (
+                    {"read", "write", "read-write", "delete", "admin"}
+                    if is_explicit_wildcard
+                    else {"read", "write", "read-write", "delete"}
+                )
+            elif tier == ActionTier.WRITE:
+                allowed_modes = {"read", "write", "read-write"}
+            elif tier == ActionTier.DELETE:
+                allowed_modes = {"read", "write", "read-write", "delete"}
+            else:
+                allowed_modes = {"read", "write", "read-write", "delete", "admin"}
+
+            if mode not in allowed_modes:
+                return (
+                    False,
+                    f"MCP tool mode is '{mode}', which exceeds server-level '{tier.value}' grant on {p_clean}.",
+                )
 
     return True, None
 
@@ -554,11 +786,14 @@ def build_resource_tree(
         else:
             roots.append(node)
 
-    # Propagate inheritance & sensitivity-guarded exclusion metadata downward
+    # Propagate inheritance & sensitivity-guarded exclusion metadata downward (C10: depth-capped)
     def _propagate(
         node: dict[str, Any],
         inherited_grant: tuple[str, str, str | None] | None,
+        depth: int = 0,
     ) -> list[str]:
+        if depth >= MAX_HIERARCHY_DEPTH:
+            return []
         res = node["resource"]
         own_active = active_by_res.get(res, [])
         next_inherited = inherited_grant
@@ -594,18 +829,20 @@ def build_resource_tree(
                 or child["category"] == "secret"
             ):
                 excluded_desc.append(child["label"])
-            excluded_desc.extend(_propagate(child, next_inherited))
+            excluded_desc.extend(_propagate(child, next_inherited, depth + 1))
 
         node["excluded_descendants"] = sorted(set(excluded_desc))
         return node["excluded_descendants"]
 
     for root in roots:
-        _propagate(root, None)
+        _propagate(root, None, 0)
 
     return roots
 
 
 __all__ = [
+    "MAX_HIERARCHY_DEPTH",
+    "MAX_RESOURCE_LENGTH",
     "P_PARENT",
     "P_RESOURCE_KEY",
     "P_RESOURCE_KIND",
@@ -616,6 +853,7 @@ __all__ = [
     "can_inherit_from_parent",
     "classify_mcp_tool_mode",
     "derive_parent_chain",
+    "get_declared_tool_mode",
     "get_tool_mode",
     "is_protected_control_plane",
     "materialize_resource_hierarchy",

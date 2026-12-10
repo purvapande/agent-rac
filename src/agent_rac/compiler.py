@@ -12,16 +12,28 @@ parser-differential mismatch:
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .grants import GrantNode, _ensure_utc, _normalize_subject
+from .grants import ExecutionMode, GrantNode, _ensure_utc, _normalize_subject
 from .vocabulary import VOCABULARY, ActionTier, normalize_action
 
 _SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_$]*$")
+_SAFE_MOUNT_REL_RE = re.compile(r"^[a-zA-Z0-9_./-]+$")
+_VALID_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_BLOCKED_PG_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
+
+
+def _sanitize_sql_comment(text: str) -> str:
+    """Strip newlines and control characters so SQL comment lines cannot be broken (C11)."""
+    return "".join(ch for ch in text if ord(ch) >= 32 and ch not in ("\r", "\n"))[:128]
 
 
 def _quote_pg_ident(ident: str) -> str:
@@ -38,10 +50,45 @@ def _quote_pg_ident(ident: str) -> str:
     return ".".join(quoted)
 
 
+def _is_blocked_pg_schema(schema_name: str) -> bool:
+    low = schema_name.strip().lower()
+    return low in _BLOCKED_PG_SCHEMAS or low.startswith("pg_")
+
+
 def _default_pg_role(agent_id: str) -> str:
-    slug = agent_id.removeprefix("agent:").strip().lower()
+    """Derive a collision-free PostgreSQL role name <= 63 bytes (C7)."""
+    norm = _normalize_subject(agent_id)
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+    slug = norm.removeprefix("agent:").strip().lower()
     clean = re.sub(r"[^a-z0-9_]", "_", slug).strip("_") or "agent"
-    return f"rac_{clean}"
+    # Keep total length <= 63 bytes: "rac_" (4) + clean (<=50) + "_" (1) + digest (8) = 63
+    return f"rac_{clean[:50]}_{digest}"
+
+
+def _is_valid_egress_host(host: str) -> bool:
+    """Validate an egress hostname strictly; reject userinfo, IPs, metadata, regex, trailing dots (C12)."""
+    h = host.strip().lower()
+    if not h or h.endswith(".") or "@" in h or "/" in h or ":" in h:
+        return False
+    if h in ("localhost", "localhost.localdomain") or h.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        # Reject all private, loopback, link-local (169.254.169.254), multicast, reserved IPs
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False
+        # Even public raw IPs are rejected in favor of explicit hostnames
+        return False
+    except ValueError:
+        pass
+    return len(h) <= 253 and bool(_VALID_HOSTNAME_RE.match(h))
 
 
 def _active_verified_grants(
@@ -50,7 +97,7 @@ def _active_verified_grants(
     *,
     at: datetime | None = None,
 ) -> list[GrantNode]:
-    """Return active, signature- and revocation-verified grants for *agent_id*."""
+    """Return active, signature- and revocation-verified *standing* grants for *agent_id* (C1)."""
     t = _ensure_utc(at or datetime.now(UTC))
     norm_subj = _normalize_subject(agent_id)
     gs = graph.grant_store
@@ -69,6 +116,9 @@ def _active_verified_grants(
     out: list[GrantNode] = []
     for g in gs._hydrate_grants():
         if g.subject != norm_subj:
+            continue
+        # C1: Never compile require_human_approval grants into standing executor privileges
+        if g.execution_mode != ExecutionMode.STANDING:
             continue
         if g.grant_id in revoked_map:
             rev_at = revoked_map[g.grant_id]
@@ -96,13 +146,21 @@ def compile_postgres_grants(
     schema: str = "public",
     at: datetime | None = None,
 ) -> str:
-    """Compile active approved ``table/*`` grants into least-privilege PostgreSQL DDL."""
+    """Compile active approved standing ``table/*`` grants into least-privilege PostgreSQL DDL."""
     role = role_name or _default_pg_role(agent_id)
+    if not _SAFE_SQL_IDENT_RE.match(role) or len(role) > 63:
+        msg = f"Unsafe or overly long PostgreSQL role name: {role!r}"
+        raise ValueError(msg)
+    if _is_blocked_pg_schema(schema) or not _SAFE_SQL_IDENT_RE.match(schema):
+        msg = f"Unsafe or system PostgreSQL schema: {schema!r}"
+        raise ValueError(msg)
+
     q_role = _quote_pg_ident(role)
     q_schema = _quote_pg_ident(schema)
     grants = _active_verified_grants(graph, agent_id, at=at)
 
     table_privs: dict[str, set[str]] = {}
+    schemas_used: set[str] = {schema}
     for g in grants:
         cat = VOCABULARY.classify_resource(g.resource).name
         if cat != "table":
@@ -113,6 +171,12 @@ def compile_postgres_grants(
         table_name = res.split("/", 1)[1] if "/" in res else res
         if not table_name or "auditlog" in re.sub(r"[^a-z0-9]", "", table_name.lower()):
             continue
+        # C6: Block PostgreSQL system catalogs (pg_catalog.*, information_schema.*, etc.)
+        if "." in table_name:
+            tbl_schema = table_name.split(".", 1)[0]
+            if _is_blocked_pg_schema(tbl_schema):
+                continue
+            schemas_used.add(tbl_schema)
         tier = normalize_action(g.action)
         privs = table_privs.setdefault(table_name, set())
         if tier.rank >= ActionTier.READ.rank:
@@ -122,14 +186,24 @@ def compile_postgres_grants(
         if tier.rank >= ActionTier.DELETE.rank:
             privs.add("DELETE")
 
+    safe_agent_comment = _sanitize_sql_comment(agent_id)
     lines = [
-        f"-- Compiled by Agent RAC for {agent_id} (default-deny PostgreSQL role)",
+        f"-- Compiled by Agent RAC for {safe_agent_comment} (default-deny PostgreSQL role)",
         f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN",
         f"  CREATE ROLE {q_role} NOLOGIN;",
         "END IF; END $$;",
-        f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA {q_schema} FROM {q_role};",
-        f"GRANT USAGE ON SCHEMA {q_schema} TO {q_role};",
+        # C6: Revoke privileges across ALL non-system schemas, not only --schema
+        "DO $$ DECLARE s record; BEGIN",
+        (
+            "  FOR s IN SELECT nspname FROM pg_namespace "
+            "WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema' LOOP"
+        ),
+        f"    EXECUTE format('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I FROM {q_role}', s.nspname);",
+        "  END LOOP;",
+        "END $$;",
     ]
+    for sc in sorted(schemas_used):
+        lines.append(f"GRANT USAGE ON SCHEMA {_quote_pg_ident(sc)} TO {q_role};")
     for tbl in sorted(table_privs):
         q_tbl = _quote_pg_ident(tbl if "." in tbl else f"{schema}.{tbl}")
         ordered = [p for p in ("SELECT", "INSERT", "UPDATE", "DELETE") if p in table_privs[tbl]]
@@ -140,7 +214,7 @@ def compile_postgres_grants(
     )
     lines.append(
         f"DO $$ BEGIN IF to_regclass('{schema}.audit_log') IS NOT NULL THEN "
-        f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE {q_schema}.\"audit_log\" FROM {q_role}; "
+        f'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE {q_schema}."audit_log" FROM {q_role}; '
         "END IF; END $$;"
     )
     return "\n".join(lines) + "\n"
@@ -152,7 +226,7 @@ def compile_egress_allowlist(
     *,
     at: datetime | None = None,
 ) -> dict[str, Any]:
-    """Compile active approved ``api/*`` / ``http/*`` / ``endpoint/*`` grants into an egress allowlist."""
+    """Compile active approved standing ``api/*`` / ``http/*`` / ``endpoint/*`` grants into an egress allowlist."""
     grants = _active_verified_grants(graph, agent_id, at=at)
     host_methods: dict[str, set[str]] = {}
     for g in grants:
@@ -162,8 +236,9 @@ def compile_egress_allowlist(
         res = g.resource.strip()
         if "*" in res:
             continue
-        host = res.split("/", 1)[1].lower() if "/" in res else res.lower()
-        if not host:
+        raw_target = res.split("/", 1)[1].lower() if "/" in res else res.lower()
+        host = raw_target.split("/", 1)[0]
+        if not _is_valid_egress_host(host):
             continue
         tier = normalize_action(g.action)
         methods = host_methods.setdefault(host, set())
@@ -184,6 +259,16 @@ def compile_egress_allowlist(
     }
 
 
+def _has_symlink_in_path(root: Path, rel: str) -> bool:
+    """Return True if any component along root/rel is a symlink (C5)."""
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def compile_docker_mounts(
     graph: Any,
     agent_id: str,
@@ -192,9 +277,16 @@ def compile_docker_mounts(
     container_root: str = "/workspace",
     at: datetime | None = None,
 ) -> list[str]:
-    """Compile active approved ``code/*`` grants into Docker ``--mount`` bind flags."""
+    """Compile active approved standing ``code/*`` grants into safe Docker ``--mount`` bind flags."""
     root = Path(workspace_root).resolve()
     c_root = container_root.rstrip("/")
+    if not _SAFE_MOUNT_REL_RE.match(c_root) or "," in c_root:
+        msg = f"Unsafe container_root for Docker mounts: {container_root!r}"
+        raise ValueError(msg)
+    if not _SAFE_MOUNT_REL_RE.match(str(root)) or "," in str(root):
+        msg = f"Unsafe workspace_root for Docker mounts: {workspace_root!r}"
+        raise ValueError(msg)
+
     grants = _active_verified_grants(graph, agent_id, at=at)
     path_modes: dict[str, bool] = {}  # rel_path -> is_rw
 
@@ -204,8 +296,11 @@ def compile_docker_mounts(
             continue
         res = g.resource.strip()
         rel = res.split("/", 1)[1] if "/" in res else res
-        rel = rel.rstrip("/*").lstrip("/")
+        rel = rel.removesuffix("/*").lstrip("/")
         if not rel or ".." in rel.split("/"):
+            continue
+        # C5: Strict safe-character allowlist (no commas, spaces, quotes, shell metachars)
+        if not _SAFE_MOUNT_REL_RE.match(rel) or "," in rel:
             continue
         tier = normalize_action(g.action)
         is_rw = tier.rank >= ActionTier.WRITE.rank
@@ -213,7 +308,12 @@ def compile_docker_mounts(
 
     mounts: list[str] = []
     for rel in sorted(path_modes):
+        # C5: Reject symlinks anywhere along the path & enforce containment inside workspace_root
+        if _has_symlink_in_path(root, rel):
+            continue
         src = (root / rel).resolve()
+        if not src.is_relative_to(root):
+            continue
         dst = f"{c_root}/{rel}"
         mode = "" if path_modes[rel] else ",readonly"
         mounts.append(f"--mount type=bind,source={src},target={dst}{mode}")
@@ -231,7 +331,7 @@ def compile_policy(
     container_root: str = "/workspace",
     at: datetime | None = None,
 ) -> str:
-    """Compile active approved grants for *agent_id* into the requested native *target*."""
+    """Compile active approved standing grants for *agent_id* into the requested native *target*."""
     norm_target = target.strip().lower()
     if norm_target == "postgres":
         return compile_postgres_grants(

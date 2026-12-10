@@ -792,6 +792,8 @@ class McpPolicyProxy:
         *,
         evidence: str,
         reasoning: str,
+        execution_mode: str = "standing",
+        risk_level: str = "medium",
     ) -> str | None:
         """Stage a deduplicated ``status='proposed'`` Grant Node if ``auto_propose=True``."""
         if not self.auto_propose or not hasattr(self._graph, "propose_grant"):
@@ -821,6 +823,8 @@ class McpPolicyProxy:
             norm_action,
             norm_resource,
             proposed_by="mcp-proxy",
+            risk_level=risk_level,
+            execution_mode=execution_mode,
             evidence=self._sanitize_proposal_text(evidence),
             reasoning=self._sanitize_proposal_text(reasoning),
         )
@@ -1104,6 +1108,10 @@ class McpPolicyProxy:
                 denied_action,
                 denied_resource,
                 evidence=f"mcp:{tool_name}",
+                execution_mode=(
+                    "require_human_approval" if is_approval_required else "standing"
+                ),
+                risk_level="high" if is_approval_required else "medium",
                 reasoning=(
                     f"Per-call human approval required for tools/call '{tool_name}' "
                     f"on server '{self.server_name}'"
