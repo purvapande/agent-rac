@@ -146,7 +146,21 @@ def extract_file_resource(
         if not isinstance(raw, (str, os.PathLike)):
             msg = f"Expected path-like value for {arg_name!r}, got {type(raw).__name__}"
             raise TypeError(msg)
-        path_str = os.fspath(raw).strip().replace("\\", "/")
+        path_str = os.fspath(raw).strip()
+        # D6: Reject NUL bytes in paths
+        if "\x00" in path_str:
+            msg = f"NUL byte not allowed in path for {arg_name!r}"
+            raise ValueError(msg)
+        # D6: Handle file:// URIs directly in extract_file_resource
+        if path_str.lower().startswith("file:"):
+            from urllib.parse import unquote
+
+            parsed_file = urlparse(path_str)
+            path_str = unquote(parsed_file.path or "")
+        # D6: Expand ~ home directory prefixes before normalization
+        if path_str.startswith("~"):
+            path_str = os.path.expanduser(path_str)
+        path_str = path_str.replace("\\", "/")
         if not path_str:
             msg = f"Empty path for {arg_name!r}"
             raise ValueError(msg)
@@ -163,6 +177,26 @@ def extract_file_resource(
         return norm_action, f"code/{normalized}"
 
     return _extractor
+
+
+def _validate_extracted_host(host: str, raw: str) -> str:
+    """Reject non-ASCII homoglyphs and obfuscated decimal/hex/octal IP hosts (D5)."""
+    h = host.strip().lower().rstrip(".")
+    if not h or not h.isascii():
+        msg = f"Non-ASCII or empty host in URL (fail-closed): {raw!r}"
+        raise ValueError(msg)
+    # Reject single-integer decimal/hex IP encodings (e.g. 2130706433, 0x7f000001)
+    if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", h):
+        msg = f"Numeric/hex IP host encoding not allowed: {raw!r}"
+        raise ValueError(msg)
+    # Reject octal/hex dotted IP labels (e.g. 0177.0.0.1, 0x7f.0.0.1)
+    labels = h.split(".")
+    if all(re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", lbl) for lbl in labels) and any(
+        lbl.startswith(("0x", "0")) and len(lbl) > 1 for lbl in labels
+    ):
+        msg = f"Obfuscated octal/hex IP host not allowed: {raw!r}"
+        raise ValueError(msg)
+    return h
 
 
 def extract_http_resource(
@@ -189,7 +223,8 @@ def extract_http_resource(
         if not host:
             msg = f"Could not extract host from URL: {raw!r}"
             raise ValueError(msg)
-        return norm_action, f"api/{host.lower()}"
+        safe_host = _validate_extracted_host(host, raw)
+        return norm_action, f"api/{safe_host}"
 
     return _extractor
 
@@ -213,7 +248,7 @@ _SQL_CTE_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Mutation patterns scanned across the entire statement (including data-modifying CTEs)
+# Mutation patterns scanned across the entire statement (including data-modifying CTEs and SELECT INTO)
 _SQL_MUTATION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(rf"\bINSERT\s+(?:INTO\s+)?{_TABLE_IDENT}", re.IGNORECASE), "write"),
     (re.compile(rf"\bUPDATE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
@@ -222,6 +257,14 @@ _SQL_MUTATION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(rf"\bALTER\s+TABLE\s+{_TABLE_IDENT}", re.IGNORECASE), "write"),
     (
         re.compile(rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_TABLE_IDENT}", re.IGNORECASE),
+        "write",
+    ),
+    # D2: SELECT ... INTO [TEMP|UNLOGGED] [TABLE] target_table creates a table (write)
+    (
+        re.compile(
+            rf"\bSELECT\b.+?\bINTO\s+(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?(?:TABLE\s+)?{_TABLE_IDENT}",
+            re.IGNORECASE | re.DOTALL,
+        ),
         "write",
     ),
 )
@@ -337,6 +380,15 @@ def _split_top_level_commas(text: str) -> list[str]:
     return parts
 
 
+_SQL_DISALLOWED_QUOTING_RE = re.compile(
+    r"\$[a-zA-Z0-9_]*\$"  # D1: PostgreSQL dollar-quoted strings ($t$...$t$, $$...$$)
+    r"|(?:^|[^a-zA-Z0-9_])[eEuU]&?'"  # D1/D4: C-escape (E'...') or Unicode-escape (U&'...')
+    r"|(?:^|[^a-zA-Z0-9_])[uU]&\""  # D4: Unicode-escape identifiers (U&"...")
+    r"|\\'"  # Backslash-escaped single quotes (MySQL/PG differential)
+    r"|\"[^\"]*\"\"[^\"]*\"",  # D4: Escaped doubled-quote identifiers ("a""b")
+)
+
+
 def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
     """Deterministically extract ALL ``(action, 'table/<name>')`` pairs from a SQL statement (defense-in-depth).
 
@@ -346,6 +398,14 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
     """
     if not isinstance(raw, str) or not raw.strip():
         msg = "Expected non-empty SQL string"
+        raise ValueError(msg)
+
+    # D1/D4: Fail closed on dollar-quoted strings, escape-quoted literals/identifiers, etc.
+    if _SQL_DISALLOWED_QUOTING_RE.search(raw):
+        msg = (
+            "Disallowed SQL quoting syntax (dollar-quotes / escape-strings / escaped identifiers) "
+            "rejected fail-closed; use parameterized tools or `rac compile --target postgres`."
+        )
         raise ValueError(msg)
 
     # Strip string literals BEFORE comments so `'--'` inside strings cannot hide SQL (B1)

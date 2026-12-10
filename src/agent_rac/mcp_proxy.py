@@ -531,24 +531,32 @@ def _iter_arg_key_values(
     obj: Any,
     *,
     max_depth: int = 8,
+    parent_key: str | None = None,
 ) -> list[tuple[str, Any]]:
-    """Recursively yield ``(lowercased_key, leaf_value)`` pairs from nested dicts/lists (B6)."""
-    out: list[tuple[str, Any]] = []
+    """Recursively yield ``(lowercased_key, leaf_value)`` pairs from nested dicts/lists (B6, D3).
+
+    Fails closed (raises ``ValueError``) if nesting exceeds ``max_depth`` instead of
+    silently dropping deeply nested arguments.
+    """
     if max_depth <= 0:
-        return out
+        msg = "Tool arguments exceed maximum inspection depth (fail-closed)"
+        raise ValueError(msg)
+    out: list[tuple[str, Any]] = []
     if isinstance(obj, dict):
         for raw_k, val in obj.items():
             k = str(raw_k).strip().lower()
-            if isinstance(val, dict):
-                out.extend(_iter_arg_key_values(val, max_depth=max_depth - 1))
-            elif isinstance(val, list):
-                for item in val:
-                    if isinstance(item, dict):
-                        out.extend(_iter_arg_key_values(item, max_depth=max_depth - 1))
-                    else:
-                        out.append((k, item))
+            if isinstance(val, (dict, list)):
+                out.extend(_iter_arg_key_values(val, max_depth=max_depth - 1, parent_key=k))
             else:
                 out.append((k, val))
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                out.extend(
+                    _iter_arg_key_values(item, max_depth=max_depth - 1, parent_key=parent_key)
+                )
+            elif parent_key is not None:
+                out.append((parent_key, item))
     return out
 
 

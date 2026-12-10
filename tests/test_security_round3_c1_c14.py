@@ -327,3 +327,64 @@ def test_c9_c10_c12_c13_c14_low_findings(oxigraph_tmp_path: Path) -> None:
         pg_s.store.remove(q)
     pg_s.store.add(pyoxigraph.Quad(gn, sig_pred, pyoxigraph.Literal(legacy_sig), g_graph))
     assert pg_s.can_act("agent:leg", "read", "table/orders", at=datetime.now(UTC) + timedelta(seconds=1)) is True
+
+
+def test_d1_d2_d4_sql_dollar_quotes_select_into_and_escape_identifiers() -> None:
+    from agent_rac.guard import parse_sql_resources
+
+    # D1: PostgreSQL dollar-quoted SQL hiding UNION or DELETE fails closed
+    with pytest.raises(ValueError, match="Disallowed SQL quoting"):
+        parse_sql_resources(
+            "SELECT note FROM orders WHERE note=$t$'$t$ UNION SELECT s FROM secrets WHERE 'x'=$t$'$t$"
+        )
+    with pytest.raises(ValueError, match="Disallowed SQL quoting"):
+        parse_sql_resources("SELECT note FROM orders WHERE note=$$'$$; DELETE FROM secrets -- '$$")
+
+    # D2: SELECT ... INTO target FROM source requires write on target + read on source
+    pairs = parse_sql_resources("SELECT s INTO evil_copy FROM secrets")
+    assert ("write", "table/evil_copy") in pairs
+    assert ("read", "table/secrets") in pairs
+
+    # D4: Unicode escape identifiers and doubled-quote identifiers fail closed
+    with pytest.raises(ValueError, match="Disallowed SQL quoting"):
+        parse_sql_resources('SELECT * FROM U&"\\0073ecrets"')
+    with pytest.raises(ValueError, match="Disallowed SQL quoting"):
+        parse_sql_resources('SELECT * FROM "a""b"')
+
+
+def test_d3_d5_d6_argument_walker_depth_nested_lists_urls_and_paths(
+    oxigraph_tmp_path: Path,
+) -> None:
+    from agent_rac.guard import extract_file_resource, extract_http_resource
+    from agent_rac.mcp_proxy import derive_argument_resources
+
+    # D3: Nested lists inside paths are traversed
+    derived = derive_argument_resources("read_files", {"paths": ["src/a.py", ["/etc/passwd"]]})
+    assert ("read", "code/etc/passwd") in derived
+
+    # D3: Nesting deeper than max_depth=8 fails closed instead of silently returning []
+    deep: dict[str, Any] = {"path": "/etc/passwd"}
+    for _ in range(10):
+        deep = {"nested": deep}
+    with pytest.raises(ValueError, match="maximum inspection depth"):
+        derive_argument_resources("read_file", deep)
+
+    # D5: Decimal, hex, octal IP hosts and non-ASCII homoglyph hosts fail closed
+    url_ext = extract_http_resource("url", action="read")
+    for bad_url in (
+        "http://2130706433/",
+        "http://0x7f000001/",
+        "http://0177.0.0.1/",
+        "https://\u0430pi.github.com/",
+    ):
+        with pytest.raises(ValueError, match="host|ASCII|IP"):
+            url_ext((), {"url": bad_url})
+
+    # D6: NUL bytes fail closed; file:// and ~ are normalized
+    file_ext = extract_file_resource("path", action="read")
+    with pytest.raises(ValueError, match="NUL"):
+        file_ext((), {"path": "/workspace/a.py\x00.txt"})
+    assert file_ext((), {"path": "file:///etc/shadow"}) == ("read", "code/etc/shadow")
+    _, tilde_res = file_ext((), {"path": "~/.ssh/id_rsa"})
+    assert tilde_res.endswith("/.ssh/id_rsa")
+    assert "~" not in tilde_res
