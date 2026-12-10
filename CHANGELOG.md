@@ -5,6 +5,14 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-10
+
+### Security
+- **Hardened Embedded Local UI (`agent_rac.ui_server`, `ui_static/index.html`)**:
+  - Removed `approver_id` acceptance from request bodies (`approve`, `reject`, `revoke`, `supersede`); all mutations are strictly attributed to the server-side human `approver_id` validated at startup (never `agent:*`).
+  - Added mandatory 256-bit CSPRNG per-session bootstrap token (printed only to the human operator's terminal, never exposed in unauthenticated `GET /` HTML) exchanged via `GET /?token=...` or `POST /api/auth/unlock` for an `HttpOnly; SameSite=Strict` session cookie plus a session-bound `X-RAC-CSRF` header required on all browser `POST` mutations.
+  - Added strict loopback `Host` allow-list and same-origin `Origin` validation to block DNS rebinding and cross-site request forgery.
+
 ## [0.2.2] - 2026-12-10
 
 ### Added

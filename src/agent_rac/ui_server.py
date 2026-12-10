@@ -3,16 +3,31 @@
 Serves a single-developer embedded local dashboard (Approval Queue, Active Grants,
 History & Time-Travel Simulator, and the 4-Step Guided Onboarding Wizard) using
 only the Python standard library ``http.server`` — no Node.js or FastAPI required.
+
+Security model:
+- Generates a 256-bit CSPRNG per-session bootstrap token printed only to the
+  human operator's terminal (never embedded in unauthenticated ``GET /`` HTML).
+- Exchanges the token via ``GET /?token=...`` or ``POST /api/auth/unlock`` for
+  an ``HttpOnly; SameSite=Strict`` session cookie plus a session-bound CSRF
+  token required in ``X-RAC-CSRF`` on every browser ``POST`` mutation.
+- Enforces strict loopback ``Host`` and same-origin ``Origin`` checks to block
+  DNS rebinding and cross-site request forgery.
+- Never accepts ``approver_id`` from request bodies: all mutations are strictly
+  attributed to the server-side human ``approver_id`` configured at startup.
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
+import secrets
+import threading
 import webbrowser
 from datetime import datetime
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -35,6 +50,7 @@ _STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 _INDEX_HTML = _STATIC_DIR / "index.html"
 
 _GRANT_ACTION_RE = re.compile(r"^/api/grants/([^/]+)/(approve|reject|revoke|supersede|lineage)$")
+_SESSION_COOKIE = "rac_session"
 
 
 def _parse_iso_dt(raw: str | None) -> datetime | None:
@@ -47,6 +63,17 @@ def _serialize_grant(g: GrantNode) -> dict[str, Any]:
     return g.model_dump(mode="json")
 
 
+def _validate_server_approver(approver_id: str) -> str:
+    cleaned = (approver_id or "").strip()
+    if not cleaned:
+        msg = "approver_id must not be empty"
+        raise ValueError(msg)
+    if cleaned.lower().startswith("agent:"):
+        msg = f"UI approver_id must be a human identity, not an agent: {cleaned!r}"
+        raise ValueError(msg)
+    return cleaned
+
+
 class _LocalUiState:
     def __init__(
         self,
@@ -54,10 +81,35 @@ class _LocalUiState:
         *,
         approver_id: str = "human:local-admin",
         scan_root: Path | None = None,
+        auth_token: str | None = None,
+        bind_host: str = "127.0.0.1",
     ) -> None:
         self.graph = graph
-        self.approver_id = approver_id
+        self.approver_id = _validate_server_approver(approver_id)
         self.scan_root = scan_root
+        self.auth_token = auth_token or secrets.token_urlsafe(32)
+        self.bind_host = bind_host
+        self._sessions: dict[str, str] = {}  # session_id -> csrf_token
+        self._lock = threading.Lock()
+
+    def create_session(self) -> tuple[str, str]:
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        with self._lock:
+            self._sessions[sid] = csrf
+        return sid, csrf
+
+    def get_csrf(self, session_id: str | None) -> str | None:
+        if not session_id:
+            return None
+        with self._lock:
+            return self._sessions.get(session_id)
+
+    def revoke_session(self, session_id: str | None) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            self._sessions.pop(session_id, None)
 
 
 def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
@@ -65,16 +117,83 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
 
     class LocalUiHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
-            # Quiet stdlib access logs during tests / CLI usage unless verbose
             if os.getenv("AGENT_RAC_UI_VERBOSE"):
                 super().log_message(format, *args)
 
-        def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+        def _allowed_hosts(self) -> set[str]:
+            port = self.server.server_address[1]
+            hosts = {
+                f"127.0.0.1:{port}",
+                f"localhost:{port}",
+                f"[::1]:{port}",
+                "127.0.0.1",
+                "localhost",
+                "[::1]",
+            }
+            if state.bind_host and state.bind_host not in ("0.0.0.0", "::"):
+                hosts.add(f"{state.bind_host}:{port}")
+                hosts.add(state.bind_host)
+            return hosts
+
+        def _check_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return True
+            return host in self._allowed_hosts()
+
+        def _check_origin(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if not origin:
+                return True
+            parsed = urlparse(origin)
+            if parsed.scheme not in ("http", "https"):
+                return False
+            return parsed.netloc in self._allowed_hosts()
+
+        def _session_cookie_id(self) -> str | None:
+            raw_cookie = self.headers.get("Cookie")
+            if not raw_cookie:
+                return None
+            jar = SimpleCookie()
+            jar.load(raw_cookie)
+            morsel = jar.get(_SESSION_COOKIE)
+            return morsel.value if morsel is not None else None
+
+        def _authenticate(self, *, require_csrf: bool) -> tuple[bool, int, str]:
+            """Authenticate via ``X-RAC-Token`` header or ``rac_session`` cookie (+ CSRF on POST)."""
+            header_token = (self.headers.get("X-RAC-Token") or "").strip()
+            if header_token:
+                if hmac.compare_digest(header_token, state.auth_token):
+                    return True, HTTPStatus.OK, ""
+                return False, HTTPStatus.UNAUTHORIZED, "Invalid X-RAC-Token"
+
+            sid = self._session_cookie_id()
+            expected_csrf = state.get_csrf(sid)
+            if expected_csrf is None:
+                return False, HTTPStatus.UNAUTHORIZED, "Authentication required"
+
+            if require_csrf:
+                provided_csrf = (self.headers.get("X-RAC-CSRF") or "").strip()
+                if not provided_csrf or not hmac.compare_digest(provided_csrf, expected_csrf):
+                    return False, HTTPStatus.FORBIDDEN, "Missing or invalid X-RAC-CSRF token"
+
+            return True, HTTPStatus.OK, ""
+
+        def _send_json(
+            self,
+            payload: Any,
+            status: int = HTTPStatus.OK,
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             body = json.dumps(payload, default=str).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
@@ -107,12 +226,33 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
             return state.scan_root or get_scan_root()
 
         def do_GET(self) -> None:
+            if not self._check_host():
+                self._send_json({"detail": "Forbidden Host header"}, HTTPStatus.FORBIDDEN)
+                return
+
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
 
             try:
                 if path in ("/", "/index.html"):
+                    # Bootstrap session when human opens tokenized terminal URL: /?token=...
+                    token_param = (qs.get("token") or [None])[0]
+                    if token_param is not None:
+                        if not hmac.compare_digest(token_param.strip(), state.auth_token):
+                            self._send_json({"detail": "Invalid session token"}, HTTPStatus.FORBIDDEN)
+                            return
+                        sid, _csrf = state.create_session()
+                        self.send_response(HTTPStatus.FOUND)
+                        self.send_header(
+                            "Set-Cookie",
+                            f"{_SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/",
+                        )
+                        self.send_header("Location", "/")
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
+
                     if not _INDEX_HTML.is_file():
                         self._send_json(
                             {"detail": "UI assets missing from installation"},
@@ -123,16 +263,31 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/health":
+                    self._send_json({"status": "ok", "mode": "oss-local-ui"})
+                    return
+
+                if path == "/api/session":
+                    ok, status, detail = self._authenticate(require_csrf=False)
+                    if not ok:
+                        self._send_json({"authenticated": False, "detail": detail}, status)
+                        return
+                    sid = self._session_cookie_id()
+                    csrf = state.get_csrf(sid)
                     sr = self._effective_scan_root()
                     self._send_json(
                         {
-                            "status": "ok",
-                            "mode": "oss-local-ui",
+                            "authenticated": True,
                             "approver_id": state.approver_id,
+                            "csrf_token": csrf,
                             "scan_root_configured": sr is not None,
-                            "scan_root": str(sr) if sr is not None else None,
                         }
                     )
+                    return
+
+                # All other /api/* GET endpoints require authentication
+                ok, status, detail = self._authenticate(require_csrf=False)
+                if not ok:
+                    self._send_json({"detail": detail}, status)
                     return
 
                 if path == "/api/grants":
@@ -171,7 +326,9 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     grant_id = m.group(1)
                     chain = state.graph.get_supersedes_chain(grant_id)
                     if not chain:
-                        self._send_json({"detail": f"Grant not found: {grant_id}"}, HTTPStatus.NOT_FOUND)
+                        self._send_json(
+                            {"detail": f"Grant not found: {grant_id}"}, HTTPStatus.NOT_FOUND
+                        )
                         return
                     self._send_json({"lineage": [_serialize_grant(g) for g in chain]})
                     return
@@ -187,18 +344,61 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"detail": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_POST(self) -> None:
+            if not self._check_host():
+                self._send_json({"detail": "Forbidden Host header"}, HTTPStatus.FORBIDDEN)
+                return
+            if not self._check_origin():
+                self._send_json({"detail": "Cross-origin POST blocked"}, HTTPStatus.FORBIDDEN)
+                return
+
             parsed = urlparse(self.path)
             path = parsed.path
 
             try:
                 body = self._read_json_body()
 
+                if path == "/api/auth/unlock":
+                    provided = str(body.get("token") or "").strip()
+                    if not provided or not hmac.compare_digest(provided, state.auth_token):
+                        self._send_json({"detail": "Invalid session token"}, HTTPStatus.UNAUTHORIZED)
+                        return
+                    sid, csrf = state.create_session()
+                    self._send_json(
+                        {
+                            "authenticated": True,
+                            "approver_id": state.approver_id,
+                            "csrf_token": csrf,
+                        },
+                        HTTPStatus.OK,
+                        extra_headers={
+                            "Set-Cookie": f"{_SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/"
+                        },
+                    )
+                    return
+
+                # All other POST endpoints require session + CSRF (or X-RAC-Token)
+                ok, status, detail = self._authenticate(require_csrf=True)
+                if not ok:
+                    self._send_json({"detail": detail}, status)
+                    return
+
+                if path == "/api/auth/logout":
+                    state.revoke_session(self._session_cookie_id())
+                    self._send_json(
+                        {"authenticated": False},
+                        HTTPStatus.OK,
+                        extra_headers={
+                            "Set-Cookie": f"{_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                        },
+                    )
+                    return
+
                 if path == "/api/grants/propose":
                     node = state.graph.propose_grant(
                         str(body["subject"]),
                         str(body["action"]),
                         str(body["resource"]),
-                        proposed_by=str(body.get("proposed_by") or "local-ui"),
+                        proposed_by=state.approver_id,
                         risk_level=str(body.get("risk_level") or "medium"),
                         sensitivity=body.get("sensitivity"),
                         evidence=body.get("evidence"),
@@ -308,7 +508,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 m = _GRANT_ACTION_RE.match(path)
                 if m:
                     grant_id, op = m.group(1), m.group(2)
-                    approver = str(body.get("approver_id") or state.approver_id)
+                    # Always use the authenticated server-side human identity; never trust body!
+                    approver = state.approver_id
                     if op == "approve":
                         ttl = body.get("ttl_seconds")
                         node = state.graph.approve_grant(
@@ -353,11 +554,15 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
 
                 self._send_json({"detail": f"Not found: {path}"}, HTTPStatus.NOT_FOUND)
             except KeyError as exc:
-                self._send_json({"detail": f"Missing required field: {exc}"}, HTTPStatus.BAD_REQUEST)
+                self._send_json(
+                    {"detail": f"Missing required field: {exc}"}, HTTPStatus.BAD_REQUEST
+                )
             except LookupError as exc:
                 self._send_json({"detail": str(exc)}, HTTPStatus.NOT_FOUND)
             except PermissionInvariantViolation as exc:
-                self._send_json({"detail": str(exc), "code": "invariant_violation"}, HTTPStatus.CONFLICT)
+                self._send_json(
+                    {"detail": str(exc), "code": "invariant_violation"}, HTTPStatus.CONFLICT
+                )
             except PermissionError as exc:
                 self._send_json({"detail": str(exc)}, HTTPStatus.FORBIDDEN)
             except (ValueError, TypeError, FileNotFoundError) as exc:
@@ -368,6 +573,12 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
     return LocalUiHandler
 
 
+class LocalUiServer(ThreadingHTTPServer):
+    """``ThreadingHTTPServer`` subclass exposing the per-session ``auth_token``."""
+
+    auth_token: str
+
+
 def create_ui_server(
     graph: PermissionGraph,
     *,
@@ -375,11 +586,20 @@ def create_ui_server(
     port: int = 8787,
     approver_id: str = "human:local-admin",
     scan_root: Path | None = None,
-) -> ThreadingHTTPServer:
-    """Instantiate a ``ThreadingHTTPServer`` serving the Agent RAC local OSS UI."""
-    state = _LocalUiState(graph, approver_id=approver_id, scan_root=scan_root)
+    auth_token: str | None = None,
+) -> LocalUiServer:
+    """Instantiate a ``LocalUiServer`` serving the Agent RAC local OSS UI."""
+    state = _LocalUiState(
+        graph,
+        approver_id=approver_id,
+        scan_root=scan_root,
+        auth_token=auth_token,
+        bind_host=host,
+    )
     handler_cls = create_ui_handler(state)
-    return ThreadingHTTPServer((host, port), handler_cls)
+    server = LocalUiServer((host, port), handler_cls)
+    server.auth_token = state.auth_token
+    return server
 
 
 def serve_ui(
@@ -400,15 +620,21 @@ def serve_ui(
         scan_root=scan_root,
     )
     actual_port = server.server_address[1]
-    url = f"http://{host}:{actual_port}"
-    print(f"Agent RAC Local UI (Open Source) running at {url}")
+    base_url = f"http://{host}:{actual_port}"
+    tokenized_url = f"{base_url}/?token={server.auth_token}"
+    print(f"Agent RAC Local UI (Open Source) running at {base_url}")
+    print(f"  Authenticated URL (keep private): {tokenized_url}")
+    print(f"  Approver identity: {approver_id}")
     if scan_root or get_scan_root():
         print(f"  Directory Explorer sandbox root: {scan_root or get_scan_root()}")
     else:
-        print("  Directory Explorer: pass --scan-root <dir> or set AGENT_RAC_SCAN_ROOT to browse local dirs")
+        print(
+            "  Directory Explorer: pass --scan-root <dir> or set AGENT_RAC_SCAN_ROOT "
+            "to browse local dirs"
+        )
     print("  Press Ctrl+C to stop.")
     if open_browser:
-        webbrowser.open(url)
+        webbrowser.open(tokenized_url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -417,4 +643,4 @@ def serve_ui(
         server.server_close()
 
 
-__all__ = ["create_ui_handler", "create_ui_server", "serve_ui"]
+__all__ = ["LocalUiServer", "create_ui_handler", "create_ui_server", "serve_ui"]

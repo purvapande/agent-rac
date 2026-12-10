@@ -1,4 +1,4 @@
-"""Tests for the embedded local Open Source UI (`rac ui`) and Guided Onboarding."""
+"""Tests for the embedded local Open Source UI (`rac ui`), Guided Onboarding, and security."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from agent_rac.ui_server import create_ui_server
 
 
 @pytest.fixture
-def ui_client(oxigraph_tmp_path: Path, tmp_path: Path) -> Iterator[tuple[httpx.Client, Path]]:
+def ui_env(
+    oxigraph_tmp_path: Path, tmp_path: Path
+) -> Iterator[tuple[str, str, Path, PermissionGraph]]:
     scan_root = tmp_path / "workspace"
     app_dir = scan_root / "billing_agent"
     app_dir.mkdir(parents=True)
@@ -34,30 +36,151 @@ def ui_client(oxigraph_tmp_path: Path, tmp_path: Path) -> Iterator[tuple[httpx.C
         scan_root=scan_root,
     )
     port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
-            yield client, scan_root
+        yield base_url, server.auth_token, scan_root, graph
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
 
 
-def test_ui_serves_html_and_health(ui_client: tuple[httpx.Client, Path]) -> None:
-    client, _ = ui_client
-    r_html = client.get("/")
-    assert r_html.status_code == 200
-    assert "text/html" in r_html.headers["content-type"]
-    assert "Guided Agent Onboarding Wizard" in r_html.text
+@pytest.fixture
+def ui_client(
+    ui_env: tuple[str, str, Path, PermissionGraph],
+) -> Iterator[tuple[httpx.Client, Path]]:
+    base_url, token, scan_root, _graph = ui_env
+    with httpx.Client(
+        base_url=base_url,
+        headers={"X-RAC-Token": token},
+        timeout=5.0,
+    ) as client:
+        yield client, scan_root
 
-    r_health = client.get("/api/health")
-    assert r_health.status_code == 200
-    data = r_health.json()
-    assert data["status"] == "ok"
-    assert data["mode"] == "oss-local-ui"
-    assert data["scan_root_configured"] is True
+
+def test_ui_serves_html_without_leaking_token_and_health(
+    ui_env: tuple[str, str, Path, PermissionGraph],
+) -> None:
+    base_url, token, _, _ = ui_env
+    with httpx.Client(base_url=base_url, timeout=5.0) as anon:
+        r_html = anon.get("/")
+        assert r_html.status_code == 200
+        assert "text/html" in r_html.headers["content-type"]
+        assert "Guided Agent Onboarding Wizard" in r_html.text
+        # Critical: unauthenticated HTML must NEVER leak the session token
+        assert token not in r_html.text
+
+        r_health = anon.get("/api/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["status"] == "ok"
+
+
+def test_security_unauthenticated_requests_rejected(
+    ui_env: tuple[str, str, Path, PermissionGraph],
+) -> None:
+    base_url, _token, _scan_root, graph = ui_env
+    proposal = graph.propose_grant("agent:rogue", "write", "table/orders", proposed_by="agent:rogue")
+
+    with httpx.Client(base_url=base_url, timeout=5.0) as anon:
+        assert anon.get("/api/grants").status_code == 401
+        assert anon.get("/api/onboarding/catalog").status_code == 401
+        assert anon.get("/api/onboarding/browse?path=").status_code == 401
+        assert anon.post("/api/grants/propose", json={"subject": "a", "action": "read", "resource": "table/x"}).status_code == 401
+        assert anon.post(f"/api/grants/{proposal.grant_id}/approve", json={}).status_code == 401
+        assert anon.post(f"/api/grants/{proposal.grant_id}/reject", json={}).status_code == 401
+        assert anon.post(f"/api/grants/{proposal.grant_id}/revoke", json={}).status_code == 401
+        assert anon.post(f"/api/grants/{proposal.grant_id}/supersede", json={}).status_code == 401
+        assert anon.post("/api/onboarding/sample", json={}).status_code == 401
+
+    # Proposal must remain unapproved
+    reloaded = graph.get_grant(proposal.grant_id)
+    assert reloaded is not None
+    assert reloaded.status.value == "proposed"
+
+
+def test_security_approver_id_in_body_is_ignored_and_never_spoofable(
+    ui_client: tuple[httpx.Client, Path],
+) -> None:
+    client, _ = ui_client
+    r_prop = client.post(
+        "/api/grants/propose",
+        json={"subject": "agent:bot", "action": "read", "resource": "table/orders"},
+    )
+    assert r_prop.status_code == 201
+    grant_id = r_prop.json()["grant_id"]
+
+    # Attempt to spoof approver_id in body on approve and revoke
+    r_app = client.post(
+        f"/api/grants/{grant_id}/approve",
+        json={"approver_id": "human:spoofed-boss"},
+    )
+    assert r_app.status_code == 200
+    assert r_app.json()["approved_by"] == "human:alice"
+
+    r_rev = client.post(
+        f"/api/grants/{grant_id}/revoke",
+        json={"approver_id": "human:spoofed-boss", "reason": "done"},
+    )
+    assert r_rev.status_code == 200
+    assert r_rev.json()["revoked_by"] == "human:alice"
+
+
+def test_security_cookie_bootstrap_csrf_and_origin_host_checks(
+    ui_env: tuple[str, str, Path, PermissionGraph],
+) -> None:
+    base_url, token, _scan_root, graph = ui_env
+    proposal = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by="scanner")
+
+    with httpx.Client(base_url=base_url, follow_redirects=False, timeout=5.0) as browser:
+        # Invalid bootstrap token rejected
+        assert browser.get("/?token=wrong-token").status_code == 403
+
+        # Valid bootstrap token sets HttpOnly SameSite=Strict cookie and redirects to /
+        r_boot = browser.get(f"/?token={token}")
+        assert r_boot.status_code == 302
+        assert r_boot.headers["location"] == "/"
+        set_cookie = r_boot.headers.get("set-cookie", "")
+        assert "HttpOnly" in set_cookie
+        assert "SameSite=Strict" in set_cookie
+
+        # Authenticated session endpoint returns CSRF token
+        r_sess = browser.get("/api/session")
+        assert r_sess.status_code == 200
+        csrf = r_sess.json()["csrf_token"]
+        assert csrf
+
+        # Cookie POST without X-RAC-CSRF is blocked (403)
+        r_no_csrf = browser.post(f"/api/grants/{proposal.grant_id}/approve", json={})
+        assert r_no_csrf.status_code == 403
+
+        # Cross-origin POST is blocked (403)
+        r_cross = browser.post(
+            f"/api/grants/{proposal.grant_id}/approve",
+            json={},
+            headers={"X-RAC-CSRF": csrf, "Origin": "https://evil.example"},
+        )
+        assert r_cross.status_code == 403
+
+        # DNS-rebinding Host header is blocked (403)
+        r_host = browser.get("/api/grants", headers={"Host": "evil.example:8787"})
+        assert r_host.status_code == 403
+
+        # Cookie POST WITH valid X-RAC-CSRF and same-origin succeeds
+        r_ok = browser.post(
+            f"/api/grants/{proposal.grant_id}/approve",
+            json={},
+            headers={"X-RAC-CSRF": csrf, "Origin": base_url},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["approved_by"] == "human:alice"
+
+
+def test_security_rejects_agent_approver_at_startup(oxigraph_tmp_path: Path) -> None:
+    graph = PermissionGraph(store_path=oxigraph_tmp_path)
+    with pytest.raises(ValueError, match="human identity"):
+        create_ui_server(graph, port=0, approver_id="agent:evil")
 
 
 def test_ui_grant_lifecycle_and_time_travel_simulation(
@@ -65,7 +188,6 @@ def test_ui_grant_lifecycle_and_time_travel_simulation(
 ) -> None:
     client, _ = ui_client
 
-    # Propose grant
     r_prop = client.post(
         "/api/grants/propose",
         json={
@@ -79,7 +201,6 @@ def test_ui_grant_lifecycle_and_time_travel_simulation(
     assert r_prop.status_code == 201
     grant_id = r_prop.json()["grant_id"]
 
-    # Default-deny before approval
     r_sim_before = client.post(
         "/api/simulate",
         json={"agent_id": "agent:demo-bot", "action": "read", "resource": "table/orders"},
@@ -87,13 +208,11 @@ def test_ui_grant_lifecycle_and_time_travel_simulation(
     assert r_sim_before.status_code == 200
     assert r_sim_before.json()["allowed"] is False
 
-    # Approve with 1h TTL
     r_app = client.post(f"/api/grants/{grant_id}/approve", json={"ttl_seconds": 3600})
     assert r_app.status_code == 200
     assert r_app.json()["status"] == "approved"
     assert r_app.json()["approved_by"] == "human:alice"
 
-    # Now allowed
     r_sim_after = client.post(
         "/api/simulate",
         json={"agent_id": "agent:demo-bot", "action": "read", "resource": "table/orders"},
@@ -101,12 +220,10 @@ def test_ui_grant_lifecycle_and_time_travel_simulation(
     assert r_sim_after.status_code == 200
     assert r_sim_after.json()["allowed"] is True
 
-    # Lineage endpoint
     r_lin = client.get(f"/api/grants/{grant_id}/lineage")
     assert r_lin.status_code == 200
     assert len(r_lin.json()["lineage"]) == 1
 
-    # Revoke
     r_rev = client.post(f"/api/grants/{grant_id}/revoke", json={"reason": "Done"})
     assert r_rev.status_code == 200
     assert r_rev.json()["status"] == "revoked"
@@ -117,7 +234,6 @@ def test_ui_guided_onboarding_catalog_browse_scan_and_stage(
 ) -> None:
     client, _ = ui_client
 
-    # 1. Tool catalog (9 categories)
     r_cat = client.get("/api/onboarding/catalog")
     assert r_cat.status_code == 200
     tools = r_cat.json()["tools"]
@@ -125,7 +241,6 @@ def test_ui_guided_onboarding_catalog_browse_scan_and_stage(
     tool_ids = {t["id"] for t in tools}
     assert {"email", "database", "github", "payments", "chat"}.issubset(tool_ids)
 
-    # 2. Sandboxed directory browse + path traversal blocked
     r_browse = client.get("/api/onboarding/browse?path=")
     assert r_browse.status_code == 200
     names = {e["name"] for e in r_browse.json()["entries"]}
@@ -134,7 +249,6 @@ def test_ui_guided_onboarding_catalog_browse_scan_and_stage(
     r_escape = client.get("/api/onboarding/browse?path=../../etc")
     assert r_escape.status_code in (400, 403)
 
-    # 3. Scan ONLY mapped directory
     r_scan = client.post(
         "/api/onboarding/scan",
         json={"agent_id": "billing-bot", "paths": ["billing_agent"]},
@@ -142,7 +256,6 @@ def test_ui_guided_onboarding_catalog_browse_scan_and_stage(
     assert r_scan.status_code == 200
     assert r_scan.json()["finding_count"] >= 2
 
-    # 4. Stage proposals + receive integration snippets
     r_stage = client.post(
         "/api/onboarding/stage",
         json={

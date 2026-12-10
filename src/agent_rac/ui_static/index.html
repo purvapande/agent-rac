@@ -304,6 +304,7 @@
         <div class="brand-logo">R</div>
         <h1>Agent RAC</h1>
         <span class="tag">Open Source · Local UI</span>
+        <span class="tag hidden" id="approver-badge"></span>
       </div>
       <div class="header-actions">
         <button onclick="loadSampleAgent()">Load Sample Agent</button>
@@ -553,10 +554,34 @@
     </div>
   </div>
 
+  <!-- Session Unlock Modal -->
+  <div id="lock-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:460px;">
+      <div class="modal-header">
+        <strong>Unlock Local Session</strong>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <p style="font-size:13px;color:var(--muted);">
+          Paste the per-session token printed in your <code>rac ui</code> terminal (or open the tokenized URL printed on startup).
+        </p>
+        <div id="lock-error" class="banner error hidden"></div>
+        <div class="field">
+          <label>Session Token</label>
+          <input id="unlock-token" type="password" placeholder="Paste token from terminal..." autocomplete="off" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span style="font-size:12px;color:var(--muted);">Protects local approvals from unauthenticated processes.</span>
+        <button class="primary" onclick="unlockSession()">Unlock</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let allGrants = [];
     let catalogTools = [];
     let scanRootConfigured = false;
+    let csrfToken = '';
     let wizStep = 1;
     let selectedFuncKeys = new Set(); // "toolId::funcId"
     let selectedDirs = new Set();
@@ -574,15 +599,57 @@
     }
 
     async function api(path, opts = {}) {
+      const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+      if ((opts.method || 'GET').toUpperCase() !== 'GET' && csrfToken) {
+        headers['X-RAC-CSRF'] = csrfToken;
+      }
       const res = await fetch(path, {
-        headers: { 'Content-Type': 'application/json' },
         ...opts,
+        headers,
+        credentials: 'same-origin',
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && path !== '/api/auth/unlock') {
+        document.getElementById('lock-modal').classList.remove('hidden');
+      }
       if (!res.ok) {
         throw new Error(data.detail || `Request failed (${res.status})`);
       }
       return data;
+    }
+
+    async function initSession() {
+      try {
+        const sess = await api('/api/session');
+        csrfToken = sess.csrf_token || '';
+        const badge = document.getElementById('approver-badge');
+        if (sess.approver_id) {
+          badge.textContent = `Approver: ${sess.approver_id}`;
+          badge.classList.remove('hidden');
+        }
+        document.getElementById('lock-modal').classList.add('hidden');
+        await refreshAll();
+      } catch (_err) {
+        document.getElementById('lock-modal').classList.remove('hidden');
+      }
+    }
+
+    async function unlockSession() {
+      const token = document.getElementById('unlock-token').value.trim();
+      const errEl = document.getElementById('lock-error');
+      errEl.classList.add('hidden');
+      try {
+        const res = await api('/api/auth/unlock', {
+          method: 'POST',
+          body: JSON.stringify({ token }),
+        });
+        csrfToken = res.csrf_token || '';
+        document.getElementById('unlock-token').value = '';
+        await initSession();
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.classList.remove('hidden');
+      }
     }
 
     function switchTab(tab) {
@@ -1077,7 +1144,7 @@
       }
     }
 
-    refreshAll();
+    initSession();
   </script>
 </body>
 </html>
