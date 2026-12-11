@@ -640,6 +640,33 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     approver = state.approver_id
                     if op == "approve":
                         ttl = body.get("ttl_seconds")
+                        pending = state.graph.get_grant(grant_id)
+                        if pending is not None and pending.recommendation == "blocked":
+                            self._send_json(
+                                {
+                                    "detail": "A permanent rule refuses this grant for an agent.",
+                                    "code": "blocked_by_rule",
+                                    "reasons": pending.recommendation_reasons,
+                                },
+                                HTTPStatus.CONFLICT,
+                            )
+                            return
+                        acknowledged = body.get("acknowledge_recommendation") is True
+                        if (
+                            pending is not None
+                            and pending.recommendation == "reject"
+                            and not acknowledged
+                        ):
+                            # The human decides, but must confirm they saw why it was flagged.
+                            self._send_json(
+                                {
+                                    "detail": "Flagged as not recommended. Confirm to approve.",
+                                    "code": "acknowledge_required",
+                                    "reasons": pending.recommendation_reasons,
+                                },
+                                HTTPStatus.CONFLICT,
+                            )
+                            return
                         node = state.graph.approve_grant(
                             grant_id,
                             approver,
@@ -649,6 +676,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             effective_from=_parse_iso_dt(body.get("effective_from")),
                             effective_until=_parse_iso_dt(body.get("effective_until")),
                             signer=state.approval_signer,
+                            acknowledge_recommendation=acknowledged,
                         )
                         self._send_json(_serialize_grant(node))
                         return

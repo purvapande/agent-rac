@@ -80,6 +80,10 @@ P_REQUESTED_RISK_LEVEL = f"{_GP}/requestedRiskLevel"
 P_REQUESTED_EXECUTION_MODE = f"{_GP}/requestedExecutionMode"
 # Records whether the approval carried an Ed25519 signature ("signed") or not ("unsigned").
 P_APPROVAL_SIGNED = f"{_GP}/approvalSigned"
+# Advisory onboarding screening ("review" | "reject" | "blocked") and its reasons (JSON list).
+# Never read by evaluation; only shown to the human admin.
+P_RECOMMENDATION = f"{_GP}/recommendation"
+P_RECOMMENDATION_REASONS = f"{_GP}/recommendationReasons"
 _REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
 P_REVOCATION_LIST_JSON = f"{_GP}/revocationListJson"
 
@@ -138,6 +142,8 @@ class GrantNode(BaseModel):
     approval_signed: bool | None = None
     requested_risk_level: RiskLevel | None = None
     requested_execution_mode: ExecutionMode | None = None
+    recommendation: str | None = None
+    recommendation_reasons: list[str] = Field(default_factory=list)
     tampered: bool = False
     tamper_reasons: list[str] = Field(default_factory=list)
     all_subjects: list[str] = Field(default_factory=list)
@@ -543,6 +549,47 @@ def _safe_parse_dt(raw: str | None, reasons: list[str], pred: str) -> datetime |
         return None
 
 
+def _hydrate_recommendation(
+    stored: str | None,
+    stored_reasons: str | None,
+    *,
+    pending: bool,
+    subject: str | None,
+    action: str | None,
+    resource: str | None,
+    sensitivity: str | None,
+) -> tuple[str | None, list[str]]:
+    """Advisory screening for a grant. For pending proposals the live rules are re-applied,
+    so an edited store can make a recommendation stricter but never looser."""
+    import json as _json
+
+    from .screening import assess_proposal, normalize_recommendation, stricter
+
+    reasons: list[str] = []
+    if stored_reasons:
+        try:
+            loaded = _json.loads(stored_reasons)
+            if isinstance(loaded, list):
+                reasons = [str(r) for r in loaded][:12]
+        except (ValueError, TypeError):
+            reasons = []
+    rec = normalize_recommendation(stored) if stored is not None else None
+    if stored is not None and rec is None:
+        rec = "reject"
+        reasons.append("Stored recommendation was unreadable; treated as reject.")
+    if not pending or not subject or not action or not resource:
+        return rec, reasons
+    try:
+        live, live_reasons = assess_proposal(subject, action, resource, sensitivity=sensitivity)
+    except Exception:  # noqa: BLE001 - advisory only
+        return rec, reasons
+    merged = stricter(rec or "review", live)
+    for r in live_reasons:
+        if r not in reasons:
+            reasons.append(r)
+    return merged, reasons[:12]
+
+
 def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
     """Build a ``GrantNode`` from raw predicate values, recording integrity failures.
 
@@ -700,6 +747,16 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
     else:
         approval_signed = bool(first(P_APPROVAL_SIGNATURE))
 
+    rec_val, rec_reasons = _hydrate_recommendation(
+        first(P_RECOMMENDATION),
+        first(P_RECOMMENDATION_REASONS),
+        pending=approved_at is None and rejected_at is None,
+        subject=subject,
+        action=action,
+        resource=resource,
+        sensitivity=sens,
+    )
+
     return GrantNode(
         grant_id=_extract_grant_id(g_iri),
         iri=g_iri,
@@ -731,6 +788,8 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
         approval_signed=approval_signed,
         requested_risk_level=risk_req,
         requested_execution_mode=mode_req,
+        recommendation=rec_val,
+        recommendation_reasons=rec_reasons,
         tampered=tampered,
         tamper_reasons=reasons,
         all_subjects=subjects,
@@ -921,8 +980,16 @@ class GrantStore:
         supersedes: str | None = None,
         proposed_at: datetime | None = None,
         execution_mode: ExecutionMode | str = ExecutionMode.STANDING,
+        recommendation: str | None = None,
+        recommendation_reasons: list[str] | None = None,
     ) -> GrantNode:
-        """Stage a new Grant Node with ``status='proposed'`` (never active until approved)."""
+        """Stage a new Grant Node with ``status='proposed'`` (never active until approved).
+
+        The system screens every proposal and stores an advisory recommendation
+        (``review``, ``reject`` or ``blocked``) with reasons for the human admin. A proposer
+        may pass its own *recommendation* and *recommendation_reasons*; they can only make
+        the result stricter.
+        """
         norm_subject = _normalize_subject(subject)
         norm_action = normalize_action(action).value
         norm_resource = resource.strip()
@@ -1016,6 +1083,36 @@ class GrantStore:
                 )
             )
 
+        import json as _json
+
+        from .screening import assess_proposal
+
+        try:
+            existing_for_subject = self.list_grants(subject=norm_subject)
+        except Exception:  # noqa: BLE001 - screening is advisory
+            existing_for_subject = []
+        rec, rec_reasons = assess_proposal(
+            norm_subject,
+            norm_action,
+            norm_resource,
+            sensitivity=sens_val,
+            existing_grants=existing_for_subject,
+            proposer_recommendation=recommendation,
+            proposer_reasons=[str(r)[:500] for r in (recommendation_reasons or [])][:6],
+        )
+        quads.append(
+            pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_RECOMMENDATION), _lit(rec), graph_node)
+        )
+        if rec_reasons:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node,
+                    pyoxigraph.NamedNode(P_RECOMMENDATION_REASONS),
+                    _lit(_json.dumps(rec_reasons)),
+                    graph_node,
+                )
+            )
+
         self._add_quads_atomic(quads, check_invariants=False)
         from .hierarchy import materialize_resource_hierarchy
 
@@ -1041,8 +1138,14 @@ class GrantStore:
         approved_at: datetime | None = None,
         signer: Any = None,
         inherit_proposed_expiry: bool = False,
+        acknowledge_recommendation: bool = False,
     ) -> GrantNode:
         """Approve a proposed grant (append-only, never deletes committed triples).
+
+        If screening recommended ``reject``, the approval still goes ahead (the human
+        decides), and an ``approval_override`` record naming the approver and the reasons
+        is written to the decision log. Interfaces for people (the dashboard) require
+        ``acknowledge_recommendation=True`` first.
 
         E14: the approver must pass ``execution_mode`` explicitly (``ValueError`` if
         omitted). ``risk_level`` is the approver's choice, or recomputed server-side
@@ -1241,6 +1344,24 @@ class GrantStore:
         self._materialize_approved_resource(existing.resource, signed=eff_signer is not None)
         updated = self.get_grant(grant_id)
         assert updated is not None
+        if existing.recommendation == "reject":
+            log = getattr(self._graph, "decision_log", None)
+            if log is not None:
+                log.write(
+                    {
+                        "record_version": 1,
+                        "record_type": "approval_override",
+                        "timestamp": _utcnow().isoformat(),
+                        "grant_id": existing.grant_id,
+                        "agent_id": existing.subject,
+                        "action": existing.action,
+                        "resource": existing.resource,
+                        "approved_by": approver,
+                        "recommendation": existing.recommendation,
+                        "reasons": existing.recommendation_reasons,
+                        "acknowledged": bool(acknowledge_recommendation),
+                    }
+                )
         return updated
 
     def _materialize_approved_resource(self, resource: str, *, signed: bool) -> None:
@@ -2289,6 +2410,8 @@ __all__ = [
     "P_PROPOSED_AT",
     "P_PROPOSED_BY",
     "P_REASONING",
+    "P_RECOMMENDATION",
+    "P_RECOMMENDATION_REASONS",
     "P_REJECTED_AT",
     "P_REJECTED_BY",
     "P_REJECTION_REASON",

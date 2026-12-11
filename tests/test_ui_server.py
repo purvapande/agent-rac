@@ -292,7 +292,13 @@ def test_ui_sample_agent_and_lethal_trifecta_block(
     secret_g = next(g for g in grants if g["resource"] == "secret/STRIPE_API_KEY")
     egress_g = next(g for g in grants if g["resource"] == "api/hooks.partner.example/notify")
 
-    standing = {"execution_mode": "standing"}
+    # Raw secrets are flagged "not recommended"; the admin confirms to approve anyway.
+    assert secret_g["recommendation"] == "reject"
+    flagged = client.post(
+        f"/api/grants/{secret_g['grant_id']}/approve", json={"execution_mode": "standing"}
+    )
+    assert flagged.status_code == 409 and flagged.json()["code"] == "acknowledge_required"
+    standing = {"execution_mode": "standing", "acknowledge_recommendation": True}
     assert client.post(f"/api/grants/{secret_g['grant_id']}/approve", json=standing).status_code == 200
     r_blocked = client.post(f"/api/grants/{egress_g['grant_id']}/approve", json=standing)
     assert r_blocked.status_code == 409

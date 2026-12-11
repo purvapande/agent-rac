@@ -187,6 +187,23 @@ class GrantSpec(BaseModel):
     status: GrantStatus | None = None
     proposed_by: str | None = None
     approved_by: str | None = None
+    # Onboarding screening flags (advisory). They can only make the system's own
+    # recommendation stricter: "reject" marks a resource as not to be permitted.
+    recommendation: str | None = None
+    recommendation_reasons: list[str] | None = None
+
+    @field_validator("recommendation", mode="before")
+    @classmethod
+    def _validate_recommendation(cls, v: Any) -> str | None:
+        from .screening import normalize_recommendation
+
+        if v is None:
+            return None
+        rec = normalize_recommendation(v)
+        if rec is None:
+            msg = f"Invalid recommendation: {v!r} (expected review, reject or blocked)"
+            raise ValueError(msg)
+        return rec
 
     @field_validator("subject")
     @classmethod
@@ -552,6 +569,8 @@ def import_yaml_as_proposals(
             sensitivity=grant.sensitivity,
             effective_from=grant.effective_from,
             effective_until=grant.effective_until,
+            recommendation=grant.recommendation,
+            recommendation_reasons=grant.recommendation_reasons,
         )
         created.append(node)
     return created
@@ -614,6 +633,10 @@ def export_graph_to_yaml(
             entry["effective_from"] = _ensure_utc(g.effective_from).isoformat()  # type: ignore[union-attr]
         if g.effective_until is not None:
             entry["effective_until"] = _ensure_utc(g.effective_until).isoformat()  # type: ignore[union-attr]
+        if g.status == GrantStatus.PROPOSED and g.recommendation in ("reject", "blocked"):
+            entry["recommendation"] = g.recommendation
+            if g.recommendation_reasons:
+                entry["recommendation_reasons"] = list(g.recommendation_reasons)
         grants_out.append(entry)
 
     payload["grants"] = grants_out

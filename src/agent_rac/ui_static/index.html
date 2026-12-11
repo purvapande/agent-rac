@@ -824,6 +824,13 @@
           ? 'require_human_approval'
           : defaultExecModeFor(g.action, g.risk_level, g.resource);
         const recStepUp = defaultMode === 'require_human_approval';
+        const rec = g.recommendation || 'review';
+        const recReasons = (g.recommendation_reasons || []).map(r => `<li>${esc(r)}</li>`).join('');
+        const recBanner = rec === 'blocked'
+          ? `<div class="rec-flag rec-blocked" style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);font-size:12px;"><strong>&#10007; Cannot be approved</strong>: a permanent rule refuses this for an agent.<ul style="margin:4px 0 0 16px;">${recReasons}</ul></div>`
+          : rec === 'reject'
+            ? `<div class="rec-flag rec-reject" style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.45);font-size:12px;"><strong>&#10007; Not recommended</strong>: you decide, but read why first.<ul style="margin:4px 0 0 16px;">${recReasons}</ul></div>`
+            : '';
         return `
         <div class="grant-item">
           <div class="grant-meta">
@@ -838,6 +845,7 @@
             <div class="grant-sub">
               ${g.reasoning ? `<div>${esc(g.reasoning)}</div>` : ''}
               <div>Proposed by <code>${esc(g.proposed_by)}</code> · Start: <code>${esc(g.effective_from || 'Immediate')}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
+              ${recBanner}
             </div>
           </div>
           <div class="grant-actions">
@@ -851,7 +859,7 @@
               <option value="3600" selected>1h TTL</option>
               <option value="86400">24h TTL</option>
             </select>
-            <button class="success sm" data-action="approveGrant" data-arg="${esc(g.grant_id)}">Approve</button>
+            <button class="success sm" data-action="approveGrant" data-arg="${esc(g.grant_id)}" ${rec === 'blocked' ? 'disabled title="A permanent rule refuses this grant"' : ''}>${rec === 'reject' ? 'Approve anyway' : 'Approve'}</button>
             <button class="danger sm" data-action="rejectGrant" data-arg="${esc(g.grant_id)}">Reject</button>
           </div>
         </div>
@@ -1073,6 +1081,16 @@
       if (ttlVal) body.ttl_seconds = Number(ttlVal);
       // execution_mode is mandatory server-side; never fall back to the proposer's request
       body.execution_mode = (execEl && execEl.value) ? execEl.value : 'require_human_approval';
+      const g = allGrants.find(x => x.grant_id === id);
+      if (g && g.recommendation === 'blocked') {
+        showBanner('A permanent rule refuses this grant for an agent.', 'error');
+        return;
+      }
+      if (g && g.recommendation === 'reject') {
+        const why = (g.recommendation_reasons || []).map(r => '- ' + r).join('\n');
+        if (!window.confirm(`This proposal is flagged as not recommended:\n\n${why}\n\nApprove it anyway? This is recorded in the decision log under your name.`)) return;
+        body.acknowledge_recommendation = true;
+      }
       try {
         await api(`/api/grants/${id}/approve`, { method: 'POST', body: JSON.stringify(body) });
         showBanner('Grant approved and active.', 'success');

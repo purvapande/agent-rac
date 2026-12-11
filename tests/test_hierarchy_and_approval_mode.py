@@ -277,10 +277,22 @@ def test_ui_resource_tree_endpoint_and_approval_mode(oxigraph_tmp_path: Path) ->
             assert prop.status_code == 201
             gid = prop.json()["grant_id"]
 
-            appr = client.post(
+            # Delete rights are flagged "not recommended": the admin must confirm first.
+            first = client.post(
                 f"/api/grants/{gid}/approve",
                 headers=headers,
                 json={"execution_mode": "require_human_approval", "ttl_seconds": 3600},
+            )
+            assert first.status_code == 409
+            assert first.json()["code"] == "acknowledge_required"
+            appr = client.post(
+                f"/api/grants/{gid}/approve",
+                headers=headers,
+                json={
+                    "execution_mode": "require_human_approval",
+                    "ttl_seconds": 3600,
+                    "acknowledge_recommendation": True,
+                },
             )
             assert appr.status_code == 200
             assert appr.json()["execution_mode"] == "require_human_approval"

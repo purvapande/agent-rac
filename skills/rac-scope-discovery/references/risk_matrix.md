@@ -56,3 +56,16 @@ Every grant lifecycle transition that activates permissions in Oxigraph runs all
 - **Proposals are safe to stage**: Staging `status="proposed"` grants does not activate them; invariants guard active (`approved`) grants.
 - **Self-approval is impossible**: Attempting to approve as `agent:*` is blocked both by `approve_grant` input validation and by `no-self-escalation`, while approving one's own proposal is blocked by `separation-of-duties`.
 - **Resolving Lethal Trifecta**: When a codebase triggers `lethal_trifecta`, human administrators must either reject/remove the external egress grant, reject/remove the secret/restricted grant, or split the agent into isolated sub-agents before approval.
+
+
+## Onboarding Recommendations (advisory)
+
+Every proposal carries a mark for the human admin. It never changes runtime decisions.
+
+| Mark | Set by | Typical triggers |
+| --- | --- | --- |
+| `blocked` | System only | Agent access to the permission system (any action); agent write/delete/admin on protected system tables. |
+| `reject` | System or proposer | Wildcards; `admin` or `delete`; raw secrets/credentials; restricted or secret sensitivity; infra execution; sensitive data plus egress. |
+| `review` | Default | Everything else. |
+
+A proposer's mark can only raise the level. The stored mark is re-checked against the live rules whenever a proposal is read, so editing the store cannot loosen it.

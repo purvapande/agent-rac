@@ -1212,6 +1212,10 @@ def write_discovery_yaml(report: DiscoveryReport, yaml_out: str | Path) -> str:
         }
         if f.reasoning:
             entry["reasoning"] = f.reasoning
+        rec, why = _screen_finding(subject, f)
+        if rec != "review":
+            entry["recommendation"] = rec
+            entry["recommendation_reasons"] = why
         grants_list.append(entry)
 
     payload: dict[str, Any] = {
@@ -1229,6 +1233,15 @@ def write_discovery_yaml(report: DiscoveryReport, yaml_out: str | Path) -> str:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(yaml_text, encoding="utf-8")
     return yaml_text
+
+
+def _screen_finding(subject: str, f: DiscoveredResource) -> tuple[str, list[str]]:
+    from .screening import assess_proposal
+
+    try:
+        return assess_proposal(subject, f.action, f.resource, sensitivity=f.sensitivity.value)
+    except Exception:  # noqa: BLE001 - advisory only
+        return "review", []
 
 
 def render_risk_report_markdown(report: DiscoveryReport) -> str:
@@ -1273,18 +1286,46 @@ def render_risk_report_markdown(report: DiscoveryReport) -> str:
         [
             "## Discovered Resource Findings",
             "",
-            "| Category | Resource | Action | Sensitivity | Risk | Evidence | Flags | Reasoning |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            (
+                "| Category | Resource | Action | Sensitivity | Risk | Evidence | Flags "
+                "| Reasoning | Recommendation |"
+            ),
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
+    subject = report.agent_id if ":" in report.agent_id else f"agent:{report.agent_id}"
+    flagged: list[tuple[DiscoveredResource, str, list[str]]] = []
     for f in report.findings:
         flags_str = ", ".join(f.flags) if f.flags else "-"
         reason = f.reasoning.replace("|", "\\|")
+        rec, why = _screen_finding(subject, f)
+        rec_cell = {"blocked": "✗ cannot be approved", "reject": "✗ not recommended"}.get(
+            rec, "human review"
+        )
+        if rec != "review":
+            flagged.append((f, rec, why))
         lines.append(
             f"| `{f.category}` | `{f.resource}` | `{f.action}` | `{f.sensitivity.value}` "
-            f"| **{f.risk_level.value.upper()}** | `{f.evidence}` | {flags_str} | {reason} |"
+            f"| **{f.risk_level.value.upper()}** | `{f.evidence}` | {flags_str} | {reason} "
+            f"| {rec_cell} |"
         )
     lines.append("")
+    if flagged:
+        lines.extend(
+            [
+                "## Flagged: should not be permitted",
+                "",
+                (
+                    "A person makes the final call on every item in the Approval Queue. "
+                    "Items marked *cannot be approved* break a permanent rule."
+                ),
+                "",
+            ]
+        )
+        for f, rec, why in flagged:
+            label = "cannot be approved" if rec == "blocked" else "not recommended"
+            lines.append(f"- ✗ `{f.action}` on `{f.resource}` ({label}): " + "; ".join(why))
+        lines.append("")
     return "\n".join(lines)
 
 
