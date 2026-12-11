@@ -46,8 +46,16 @@ def assess_proposal(
     existing_grants: list[Any] | None = None,
     proposer_recommendation: str | None = None,
     proposer_reasons: list[str] | None = None,
+    data_scope: Any = None,
+    onboarding_facts: Any = None,
 ) -> tuple[Recommendation, list[str]]:
-    """Return ``(recommendation, reasons)`` for one proposed grant."""
+    """Return ``(recommendation, reasons)`` for one proposed grant.
+
+    *data_scope* is the requested row/column scope (``DataScope`` or None).
+    *onboarding_facts* is a set of facts found while onboarding the agent's database:
+    ``admin_key`` (the agent holds a key that skips row rules) and
+    ``row_protection_off`` (the table has row-level security turned off).
+    """
     from .hierarchy import (
         is_permission_system_resource,
         is_protected_control_plane,
@@ -129,6 +137,27 @@ def assess_proposal(
                         "block approval.",
                     )
                     break
+
+    # Row and column scope (onboarding warnings; a person decides).
+    facts = {str(f) for f in (onboarding_facts or ())}
+    if not human and "admin_key" in facts:
+        flag(
+            "reject",
+            "This is a master key that skips all row rules. Give the agent a key limited "
+            "to one user.",
+        )
+    if not human and category == "table":
+        rows = getattr(getattr(data_scope, "rows", None), "value", None)
+        if rows in ("person", "filter") and "row_protection_off" in facts:
+            flag(
+                "reject",
+                "This table does not protect rows. The agent would see every customer's rows "
+                "until the database rules are applied.",
+            )
+        if rows in (None, "all") and sensitivity in ("confidential", "restricted", "secret"):
+            flag("review", "This agent will see every customer's records.")
+        if data_scope is not None and data_scope.missing_link():
+            flag("review", "Choose how a row links to a person before approving.")
 
     # The proposer may only make it stricter.
     extra = normalize_recommendation(proposer_recommendation)

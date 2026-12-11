@@ -23,6 +23,12 @@ from typing import TYPE_CHECKING, Any
 import pyoxigraph
 from pydantic import BaseModel, Field
 
+from .data_scope import (
+    DATA_SCOPE_INVALID,
+    ROW_LINK_REQUIRED,
+    DataScope,
+    coerce_data_scope,
+)
 from .decision_log import CandidateOutcome, DecisionRecord, SubjectDecision
 from .invariants import _BASE, GRAPH_IRI, run_all_invariants
 from .vocabulary import ActionTier, SensitivityLevel, action_satisfies, normalize_action
@@ -86,6 +92,9 @@ P_APPROVAL_SIGNED = f"{_GP}/approvalSigned"
 # Never read by evaluation; only shown to the human admin.
 P_RECOMMENDATION = f"{_GP}/recommendation"
 P_RECOMMENDATION_REASONS = f"{_GP}/recommendationReasons"
+# Row and column scope (data_scope.py): requested by the proposer, final at approval.
+P_DATA_SCOPE = f"{_GP}/dataScope"
+P_REQUESTED_DATA_SCOPE = f"{_GP}/requestedDataScope"
 _REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
 P_REVOCATION_LIST_JSON = f"{_GP}/revocationListJson"
 
@@ -199,6 +208,28 @@ class ProposalRefusedError(ValueError):
         self.decision_id = decision_id
 
 
+class DataScopeError(ValueError):
+    """A row/column scope cannot be used (for example no row link chosen yet)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _validate_scope_for(resource: str, scope: DataScope | None) -> DataScope | None:
+    """Row and column scope applies to one named table only."""
+    if scope is None:
+        return None
+    from .vocabulary import VOCABULARY
+
+    res = resource.strip()
+    if VOCABULARY.classify_resource(res).name != "table" or "*" in res:
+        raise DataScopeError(
+            DATA_SCOPE_INVALID, "Row and column scope applies to one named table only"
+        )
+    return scope
+
+
 class GrantNode(BaseModel):
     """Pydantic representation of a reified temporal RDF Grant Node."""
 
@@ -234,6 +265,8 @@ class GrantNode(BaseModel):
     requested_execution_mode: ExecutionMode | None = None
     recommendation: str | None = None
     recommendation_reasons: list[str] = Field(default_factory=list)
+    data_scope: DataScope | None = None
+    requested_data_scope: DataScope | None = None
     tampered: bool = False
     tamper_reasons: list[str] = Field(default_factory=list)
     all_subjects: list[str] = Field(default_factory=list)
@@ -269,6 +302,7 @@ class GrantNode(BaseModel):
             status=GrantStatus.APPROVED.value,
             store_id=store_id,
             execution_mode=self.execution_mode.value,
+            data_scope=self.data_scope.to_json() if self.data_scope is not None else None,
         )
         if verify_approval_signature(
             payload,
@@ -278,7 +312,8 @@ class GrantNode(BaseModel):
         ):
             return True
         # C14: Backwards compatibility for pre-execution_mode signed standing grants
-        if self.execution_mode == ExecutionMode.STANDING:
+        # (those predate data scopes, so a scoped grant never takes this path).
+        if self.execution_mode == ExecutionMode.STANDING and self.data_scope is None:
             legacy_payload = canonical_approval_payload(
                 grant_id=self.grant_id,
                 subject=self.subject,
@@ -627,6 +662,8 @@ _SINGLE_VALUED_PREDICATES = (
     P_REQUESTED_EXECUTION_MODE,
     P_SUPERSEDES,
     P_SUPERSEDED_BY,
+    P_DATA_SCOPE,
+    P_REQUESTED_DATA_SCOPE,
 )
 _STATUS_VALUES = frozenset(s.value for s in GrantStatus)
 
@@ -648,6 +685,7 @@ def _hydrate_recommendation(
     action: str | None,
     resource: str | None,
     sensitivity: str | None,
+    data_scope: DataScope | None = None,
 ) -> tuple[str | None, list[str]]:
     """Advisory screening for a grant. For pending proposals the live rules are re-applied,
     so an edited store can make a recommendation stricter but never looser."""
@@ -670,7 +708,9 @@ def _hydrate_recommendation(
     if not pending or not subject or not action or not resource:
         return rec, reasons
     try:
-        live, live_reasons = assess_proposal(subject, action, resource, sensitivity=sensitivity)
+        live, live_reasons = assess_proposal(
+            subject, action, resource, sensitivity=sensitivity, data_scope=data_scope
+        )
     except Exception:  # noqa: BLE001 - advisory only
         return rec, reasons
     merged = stricter(rec or "review", live)
@@ -837,6 +877,22 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
     else:
         approval_signed = bool(first(P_APPROVAL_SIGNATURE))
 
+    def parse_scope(pred: str) -> DataScope | None:
+        raw = first(pred)
+        if raw is None:
+            return None
+        try:
+            return DataScope.from_json(raw)
+        except (ValueError, TypeError):
+            reasons.append(f"invalid value for {pred.rsplit('/', 1)[-1]}")
+            return None
+
+    scope_eff = parse_scope(P_DATA_SCOPE)
+    scope_req = parse_scope(P_REQUESTED_DATA_SCOPE)
+    if P_DATA_SCOPE in props and approved_at is None:
+        reasons.append("unapproved grant carries an effective dataScope")
+    tampered = bool(reasons)
+
     rec_val, rec_reasons = _hydrate_recommendation(
         first(P_RECOMMENDATION),
         first(P_RECOMMENDATION_REASONS),
@@ -845,6 +901,7 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
         action=action,
         resource=resource,
         sensitivity=sens,
+        data_scope=scope_req,
     )
 
     return GrantNode(
@@ -880,6 +937,8 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
         requested_execution_mode=mode_req,
         recommendation=rec_val,
         recommendation_reasons=rec_reasons,
+        data_scope=scope_eff,
+        requested_data_scope=scope_req,
         tampered=tampered,
         tamper_reasons=reasons,
         all_subjects=subjects,
@@ -1072,6 +1131,8 @@ class GrantStore:
         execution_mode: ExecutionMode | str = ExecutionMode.STANDING,
         recommendation: str | None = None,
         recommendation_reasons: list[str] | None = None,
+        data_scope: DataScope | dict[str, Any] | str | None = None,
+        onboarding_facts: list[str] | set[str] | None = None,
     ) -> GrantNode:
         """Stage a new Grant Node with ``status='proposed'`` (never active until approved).
 
@@ -1097,6 +1158,7 @@ class GrantStore:
         if len([s for s in norm_resource.split("/") if s]) > MAX_HIERARCHY_DEPTH:
             msg = f"resource hierarchy depth exceeds maximum ({MAX_HIERARCHY_DEPTH} segments)"
             raise ValueError(msg)
+        req_scope = _validate_scope_for(norm_resource, coerce_data_scope(data_scope))
         proposer = _normalize_proposer(proposed_by)
         norm_action_early = normalize_action(action).value
         session = (
@@ -1231,6 +1293,15 @@ class GrantStore:
                     graph_node,
                 )
             )
+        if req_scope is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node,
+                    pyoxigraph.NamedNode(P_REQUESTED_DATA_SCOPE),
+                    _lit(req_scope.to_json()),
+                    graph_node,
+                )
+            )
 
         import json as _json
 
@@ -1246,6 +1317,8 @@ class GrantStore:
             norm_resource,
             sensitivity=sens_val,
             existing_grants=existing_for_subject,
+            data_scope=req_scope,
+            onboarding_facts=onboarding_facts,
             proposer_recommendation=recommendation,
             proposer_reasons=[str(r)[:500] for r in (recommendation_reasons or [])][:6],
         )
@@ -1487,6 +1560,7 @@ class GrantStore:
         signer: Any = None,
         inherit_proposed_expiry: bool = False,
         acknowledge_recommendation: bool = False,
+        data_scope: DataScope | dict[str, Any] | str | None = None,
     ) -> GrantNode:
         """Approve a proposed grant (append-only, never deletes committed triples).
 
@@ -1559,6 +1633,18 @@ class GrantStore:
                 )
                 raise ValueError(msg)
 
+        # Row and column scope: the approver's choice, else what was requested.
+        eff_scope = _validate_scope_for(
+            existing.resource,
+            coerce_data_scope(data_scope) if data_scope is not None else existing.requested_data_scope,
+        )
+        if eff_scope is not None and eff_scope.missing_link():
+            raise DataScopeError(
+                ROW_LINK_REQUIRED,
+                "Choose how a row links to a person before approving "
+                "(a column such as account_owner, or a link table such as account_team)",
+            )
+
         eff_sens = _derive_sensitivity(existing.resource, existing.sensitivity)
         eff_risk = (
             _coerce_risk_level(risk_level)
@@ -1628,6 +1714,12 @@ class GrantStore:
                     g_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(eff_sens), graph_node
                 )
             )
+        if eff_scope is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_DATA_SCOPE), _lit(eff_scope.to_json()), graph_node
+                )
+            )
         if eff_until is not None:
             quads.append(
                 pyoxigraph.Quad(
@@ -1661,6 +1753,7 @@ class GrantStore:
                 status=GrantStatus.APPROVED.value,
                 store_id=self._graph.store_id,
                 execution_mode=eff_exec_mode.value,
+                data_scope=eff_scope.to_json() if eff_scope is not None else None,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(

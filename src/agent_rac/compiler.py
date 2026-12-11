@@ -20,9 +20,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .data_scope import PERSON_SETTING, DataScope, RowScope
 from .grants import ExecutionMode, GrantNode, _ensure_utc, _normalize_subject
 from .hierarchy import resource_sensitivity
 from .netsafety import is_public_egress_host
+from .row_scope import row_rule_name
 from .vocabulary import VOCABULARY, ActionTier, SensitivityLevel, normalize_action
 
 _SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_$]*$")
@@ -153,6 +155,148 @@ def _active_verified_grants(
     return out
 
 
+def _is_audit_table(table_name: str) -> bool:
+    return "auditlog" in re.sub(r"[^a-z0-9]", "", table_name.lower())
+
+
+def _sql_literal(value: str) -> str:
+    """Single-quoted SQL text literal (quotes doubled; values are already validated)."""
+    if any(ord(ch) < 32 or ch == "\\" for ch in value):
+        msg = f"Unsafe SQL literal: {value!r}"
+        raise ValueError(msg)
+    return "'" + value.replace("'", "''") + "'"
+
+
+# NULLIF: a transaction-local setting reverts to '' (not NULL) once it has been set in
+# the session, so an unset person must compare as NULL to match no row.
+_PERSON_EXPR = f"NULLIF(current_setting('{PERSON_SETTING}', true), '')"
+
+
+class _Policy:
+    """One compiled row rule (CREATE POLICY) for the agent's role."""
+
+    __slots__ = ("command", "enables_rls", "expr", "name", "q_tbl", "role")
+
+    def __init__(
+        self, name: str, q_tbl: str, command: str, expr: str, role: str, *, enables_rls: bool
+    ) -> None:
+        self.name = name
+        self.q_tbl = q_tbl
+        self.command = command
+        self.expr = expr
+        self.role = role
+        self.enables_rls = enables_rls
+
+    def lines(self) -> list[str]:
+        q_name = _quote_pg_ident(self.name)
+        stmt = (
+            f"CREATE POLICY {q_name} ON {self.q_tbl} AS PERMISSIVE FOR {self.command} "
+            f"TO {self.role} USING ({self.expr})"
+        )
+        if self.command == "ALL":
+            stmt += f" WITH CHECK ({self.expr})"
+        return [f"DROP POLICY IF EXISTS {q_name} ON {self.q_tbl};", stmt + ";"]
+
+
+def _policy_command(tier: ActionTier) -> str:
+    return "ALL" if tier.rank >= ActionTier.WRITE.rank else "SELECT"
+
+
+def _all_rows_policy(name: str, q_tbl: str, tier: ActionTier, q_role: str) -> _Policy:
+    return _Policy(name, q_tbl, _policy_command(tier), "true", q_role, enables_rls=False)
+
+
+def _row_scope_parts(
+    scope: DataScope,
+    q_tbl: str,
+    schema: str,
+    grant_id: str,
+    tier: ActionTier,
+    q_role: str,
+) -> tuple[_Policy | None, tuple[str, list[str], str] | None, str | None] | None:
+    """Compile one grant's row scope: (policy, link-table grant, note), or None to deny."""
+    name = row_rule_name(grant_id, scope)
+    command = _policy_command(tier)
+    if scope.rows == RowScope.ALL:
+        # Inert while row security is off; keeps all rows visible once anyone turns it on.
+        return _all_rows_policy(name, q_tbl, tier, q_role), None, None
+    if scope.rows == RowScope.FILTER:
+        f = scope.filter
+        if f is None:
+            return None
+        col = f"({_quote_pg_ident(f.column)})::text"
+        if f.op == "in":
+            expr = f"{col} IN ({', '.join(_sql_literal(v) for v in f.values())})"
+        else:
+            op = "=" if f.op == "=" else "<>"
+            expr = f"{col} {op} {_sql_literal(f.values()[0])}"
+        return _Policy(name, q_tbl, command, expr, q_role, enables_rls=True), None, None
+    # Person scope.
+    if scope.setup == "A":
+        note = (
+            f"-- {_sanitize_sql_comment(q_tbl)}: rows limited to the person by the "
+            "database's own user rules (setup A); no rac row rule is created."
+        )
+        return None, None, note
+    link = scope.link
+    if link is None:
+        return None  # cannot be approved; never compile it into an unlimited grant
+    if link.column is not None:
+        expr = f"({_quote_pg_ident(link.column)})::text = {_PERSON_EXPR}"
+        return _Policy(name, q_tbl, command, expr, q_role, enables_rls=True), None, None
+    link_name = link.table or ""
+    parsed = _parse_pg_table_name(link_name)
+    if parsed is None or _is_audit_table(link_name):
+        return None
+    link_schema = parsed[0] or schema
+    q_link = _quote_pg_ident(f"{link_schema}.{parsed[1]}")
+    row_col = link.table_row_column or ""
+    person_col = link.table_person_column or ""
+    expr = (
+        f"EXISTS (SELECT 1 FROM {q_link} l WHERE l.{_quote_pg_ident(row_col)} = "
+        f"{q_tbl}.{_quote_pg_ident(link.row_key)} AND "
+        f"(l.{_quote_pg_ident(person_col)})::text = {_PERSON_EXPR})"
+    )
+    policy = _Policy(name, q_tbl, command, expr, q_role, enables_rls=True)
+    return policy, (q_link, [row_col, person_col], link_schema), None
+
+
+def _row_security_lines(
+    policies: dict[str, list[_Policy]],
+    rls_tables: set[str],
+    link_col_grants: dict[str, set[str]],
+    notes: dict[str, list[str]],
+    schema: str,
+    q_role: str,
+) -> list[str]:
+    out: list[str] = []
+    for q_link in sorted(link_col_grants):
+        cols = ", ".join(_quote_pg_ident(c) for c in sorted(link_col_grants[q_link]))
+        out.append(
+            f"-- Row rules read {q_link} with the rights of {q_role}: "
+            "it may read only the two link columns."
+        )
+        out.append(f"GRANT SELECT ({cols}) ON TABLE {q_link} TO {q_role};")
+    for tbl in sorted(set(policies) | set(notes)):
+        q_tbl = _quote_pg_ident(tbl if "." in tbl else f"{schema}.{tbl}")
+        out.extend(sorted(set(notes.get(tbl, []))))
+        if tbl in rls_tables:
+            out += [
+                f"-- WARNING: enabling row security on {q_tbl} blocks every other",
+                "-- non-owner role that has no policy on this table (it then sees no rows).",
+                "-- Add policies for the app's own roles first. Row security is not forced.",
+                f"-- If {PERSON_SETTING} is not set, the person is NULL: person rules match no row.",
+                f"ALTER TABLE {q_tbl} ENABLE ROW LEVEL SECURITY;",
+            ]
+        seen: set[str] = set()
+        for pol in sorted(policies.get(tbl, []), key=lambda p: p.name):
+            if pol.name in seen:
+                continue
+            seen.add(pol.name)
+            out.extend(pol.lines())
+    return out
+
+
 def compile_postgres_grants(
     graph: Any,
     agent_id: str,
@@ -175,6 +319,14 @@ def compile_postgres_grants(
     grants = _active_verified_grants(graph, agent_id, at=at)
 
     table_privs: dict[str, set[str]] = {}
+    # Row and column scope (data_scope.py): column-limited privileges per table,
+    # row rules (policies) per table, and notes for setup A.
+    col_privs: dict[str, dict[str, set[str]]] = {}
+    rls_tables: set[str] = set()
+    policies: dict[str, list[_Policy]] = {}
+    whole_table_grants: dict[str, list[tuple[str, ActionTier]]] = {}
+    link_col_grants: dict[str, set[str]] = {}
+    notes: dict[str, list[str]] = {}
     schemas_used: set[str] = {schema}
     for g in grants:
         cat = VOCABULARY.classify_resource(g.resource).name
@@ -184,22 +336,57 @@ def compile_postgres_grants(
         if "*" in res:
             continue  # Never compile wildcards into blanket GRANT ALL
         table_name = res.split("/", 1)[1] if "/" in res else res
-        if not table_name or "auditlog" in re.sub(r"[^a-z0-9]", "", table_name.lower()):
+        if not table_name or _is_audit_table(table_name):
             continue
         # C6/E2: strict parse; system schemas in ANY part and 3+ part names are denied
         parsed = _parse_pg_table_name(table_name)
         if parsed is None:
             continue
+        tier = normalize_action(g.action)
+        scope: DataScope | None = getattr(g, "data_scope", None)
+        q_tbl = _quote_pg_ident(table_name if "." in table_name else f"{schema}.{table_name}")
+        if scope is not None:
+            row = _row_scope_parts(scope, q_tbl, schema, getattr(g, "grant_id", ""), tier, q_role)
+            if row is None:
+                continue  # fail closed: a row scope that cannot be compiled grants nothing
+            policy, link, note = row
+            if link is not None:
+                link_tbl, link_cols, link_schema = link
+                link_col_grants.setdefault(link_tbl, set()).update(link_cols)
+                schemas_used.add(link_schema)
+            if note:
+                notes.setdefault(table_name, []).append(note)
+            if policy is not None:
+                policies.setdefault(table_name, []).append(policy)
+                if policy.enables_rls:
+                    rls_tables.add(table_name)
+        else:
+            whole_table_grants.setdefault(table_name, []).append((getattr(g, "grant_id", ""), tier))
         if parsed[0] is not None:
             schemas_used.add(parsed[0])
-        tier = normalize_action(g.action)
         privs = table_privs.setdefault(table_name, set())
+        wanted: set[str] = set()
         if tier.rank >= ActionTier.READ.rank:
-            privs.add("SELECT")
+            wanted.add("SELECT")
         if tier.rank >= ActionTier.WRITE.rank:
-            privs.update({"INSERT", "UPDATE"})
+            wanted.update({"INSERT", "UPDATE"})
         if tier.rank >= ActionTier.DELETE.rank:
-            privs.add("DELETE")
+            privs.add("DELETE")  # DELETE has no column form: always table-level
+            wanted.discard("DELETE")
+        if scope is not None and scope.columns is not None:
+            cols = col_privs.setdefault(table_name, {})
+            for priv in wanted:
+                cols.setdefault(priv, set()).update(scope.columns)
+        else:
+            privs.update(wanted)
+
+    # A whole-table grant on a table that gets row rules still sees every row.
+    for tbl in sorted(rls_tables):
+        for gid, tier in whole_table_grants.get(tbl, []):
+            q_tbl = _quote_pg_ident(tbl if "." in tbl else f"{schema}.{tbl}")
+            policies.setdefault(tbl, []).append(
+                _all_rows_policy(row_rule_name(gid, DataScope()), q_tbl, tier, q_role)
+            )
 
     safe_agent_comment = _sanitize_sql_comment(agent_id)
     lines = [
@@ -239,6 +426,24 @@ def compile_postgres_grants(
         "  END LOOP;",
         "END $$;",
     ]
+    current_names = sorted({p.name for ps in policies.values() for p in ps})
+    keep = (
+        " AND policyname <> ALL (ARRAY[" + ", ".join(_sql_literal(n) for n in current_names) + "]::name[])"
+        if current_names
+        else ""
+    )
+    lines += [
+        # Row rules from earlier compiles for this role whose grant is gone or changed.
+        # left(..., 4) instead of LIKE 'rac_%' because '_' is a LIKE wildcard.
+        "DO $$ DECLARE p record; BEGIN",
+        (
+            "  FOR p IN SELECT schemaname, tablename, policyname FROM pg_policies "
+            f"WHERE left(policyname, 4) = 'rac_' AND '{role}' = ANY(roles){keep} LOOP"
+        ),
+        "    EXECUTE format('DROP POLICY %I ON %I.%I', p.policyname, p.schemaname, p.tablename);",
+        "  END LOOP;",
+        "END $$;",
+    ]
     for sc in sorted(schemas_used):
         lines.append(f"GRANT USAGE ON SCHEMA {_quote_pg_ident(sc)} TO {q_role};")
     for tbl in sorted(table_privs):
@@ -246,6 +451,16 @@ def compile_postgres_grants(
         ordered = [p for p in ("SELECT", "INSERT", "UPDATE", "DELETE") if p in table_privs[tbl]]
         if ordered:
             lines.append(f"GRANT {', '.join(ordered)} ON TABLE {q_tbl} TO {q_role};")
+        # Column scope: only the listed columns; any other column (incl. ones added
+        # later) stays hidden. A whole-table grant of the same privilege wins.
+        col_parts = [
+            f"{p} ({', '.join(_quote_pg_ident(c) for c in sorted(col_privs[tbl][p]))})"
+            for p in ("SELECT", "INSERT", "UPDATE")
+            if p in col_privs.get(tbl, {}) and p not in table_privs[tbl]
+        ]
+        if col_parts:
+            lines.append(f"GRANT {', '.join(col_parts)} ON TABLE {q_tbl} TO {q_role};")
+    lines.extend(_row_security_lines(policies, rls_tables, link_col_grants, notes, schema, q_role))
     lines.append(
         f"-- Defense-in-depth: explicitly ensure {q_role} cannot mutate audit_log if present"
     )

@@ -34,8 +34,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .data_scope import DATA_SCOPE_INVALID, DataScope, coerce_data_scope, describe_permission
 from .exceptions import PermissionInvariantViolation
-from .grants import GrantNode, ProposalRefusedError, proposer_for
+from .grants import DataScopeError, GrantNode, ProposalRefusedError, proposer_for
 from .graph import PermissionGraph
 from .onboarding import (
     TOOL_CATALOG,
@@ -63,8 +64,45 @@ def _parse_iso_dt(raw: str | None) -> datetime | None:
     return datetime.fromisoformat(raw.strip())
 
 
+def _is_single_table(resource: str) -> bool:
+    return resource.startswith("table/") and "*" not in resource
+
+
 def _serialize_grant(g: GrantNode) -> dict[str, Any]:
-    return g.model_dump(mode="json")
+    out = g.model_dump(mode="json")
+    requested = g.requested_data_scope
+    final = g.data_scope
+    out["requested_data_scope"] = requested.model_dump(mode="json") if requested else None
+    out["data_scope"] = final.model_dump(mode="json") if final else None
+    approved = getattr(g.status, "value", g.status) == "approved"
+    effective = final if approved else requested
+    if _is_single_table(g.resource):
+        out["scope_summary"] = describe_permission(g.subject, g.action, g.resource, effective)
+    else:
+        out["scope_summary"] = f"{g.subject} may {g.action} {g.resource}"
+    return out
+
+
+def _scope_from_body(body: dict[str, Any]) -> DataScope | None:
+    """Read the optional ``data_scope`` object; any problem becomes DATA_SCOPE_INVALID."""
+    raw = body.get("data_scope")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise DataScopeError(DATA_SCOPE_INVALID, "data_scope must be an object")
+    try:
+        return coerce_data_scope(raw)
+    except ValueError as exc:
+        errors = getattr(exc, "errors", None)
+        msg = str(exc)
+        if callable(errors):
+            try:
+                first = errors()[0]
+                where = ".".join(str(x) for x in first.get("loc", ()))
+                msg = f"{where}: {first.get('msg', msg)}".strip(": ")
+            except (IndexError, TypeError, KeyError):
+                msg = str(exc)
+        raise DataScopeError(DATA_SCOPE_INVALID, msg) from exc
 
 
 def _validate_server_approver(approver_id: str) -> str:
@@ -299,6 +337,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 execution_mode=str(body.get("execution_mode") or "standing"),
                 effective_from=_parse_iso_dt(body.get("effective_from")),
                 effective_until=_parse_iso_dt(body.get("effective_until")),
+                data_scope=_scope_from_body(body),
             )
 
         def _effective_scan_root(self) -> Path | None:
@@ -720,6 +759,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             effective_until=_parse_iso_dt(body.get("effective_until")),
                             signer=state.approval_signer,
                             acknowledge_recommendation=acknowledged,
+                            data_scope=_scope_from_body(body),
                         )
                         self._send_json(_serialize_grant(node))
                         return
@@ -770,6 +810,12 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 )
             except PermissionError as exc:
                 self._send_json({"detail": str(exc)}, HTTPStatus.FORBIDDEN)
+            except DataScopeError as exc:
+                # "detail" is what the dashboard shows; "error" and "code" are for callers.
+                self._send_json(
+                    {"error": str(exc), "detail": str(exc), "code": exc.code},
+                    HTTPStatus.BAD_REQUEST,
+                )
             except (ValueError, TypeError, FileNotFoundError) as exc:
                 self._send_json({"detail": str(exc)}, HTTPStatus.BAD_REQUEST)
             except (OSError, RuntimeError):
