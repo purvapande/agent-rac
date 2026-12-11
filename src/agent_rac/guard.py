@@ -21,7 +21,6 @@ import inspect
 import json
 import logging
 import os
-import posixpath
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -36,6 +35,7 @@ from .netsafety import (
     is_unc_or_device_path,
     parse_http_url,
 )
+from .paths import canonical_code_path
 from .vocabulary import normalize_action
 
 logger = logging.getLogger(__name__)
@@ -176,23 +176,16 @@ def extract_file_resource(
         if is_unc_or_device_path(path_str):
             msg = f"UNC / device path not allowed for {arg_name!r} (fail-closed): {raw!r}"
             raise ValueError(msg)
-        # D6: Expand ~ home directory prefixes before normalization
-        if path_str.startswith("~"):
-            path_str = os.path.expanduser(path_str)
-        path_str = path_str.replace("\\", "/")
-        if not path_str:
+        if not path_str.replace("\\", "/").strip():
             msg = f"Empty path for {arg_name!r}"
             raise ValueError(msg)
-        # Resolve symlinks when the target exists on disk (B18)
+        # D6 / B18: one canonical name whether or not the file exists yet: ~ expanded,
+        # symlinks resolved, relative to the workspace root when inside it.
         try:
-            if os.path.islink(path_str) or os.path.exists(path_str):
-                path_str = os.path.realpath(path_str).replace("\\", "/")
-        except OSError:
-            pass
-        normalized = posixpath.normpath(path_str).lstrip("/")
-        if not normalized or normalized == ".":
+            normalized = canonical_code_path(path_str)
+        except ValueError:
             msg = f"Invalid normalized path for {arg_name!r}: {raw!r}"
-            raise ValueError(msg)
+            raise ValueError(msg) from None
         return norm_action, f"code/{normalized}"
 
     return _extractor

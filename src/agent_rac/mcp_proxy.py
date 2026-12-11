@@ -27,7 +27,6 @@ import contextvars
 import inspect
 import json
 import logging
-import posixpath
 import queue
 import re
 import subprocess
@@ -60,6 +59,7 @@ from .netsafety import (
     looks_like_network_uri,
     parse_http_url,
 )
+from .paths import canonical_code_path
 from .tokens import CapabilityTokenError, TokenReplayCache, verify_capability_token
 from .vocabulary import normalize_action
 
@@ -664,10 +664,11 @@ def map_resource_uri(uri: str) -> str:
     scheme = scheme_match.group(1).lower() if scheme_match else ""
     if scheme == "file":
         raw_path = file_uri_to_path(cleaned)
-        normalized = posixpath.normpath(raw_path.replace("\\", "/")).lstrip("/")
-        if not normalized or normalized == ".":
+        try:
+            normalized = canonical_code_path(raw_path)
+        except ValueError:
             msg = f"Invalid file URI: {uri!r}"
-            raise ValueError(msg)
+            raise ValueError(msg) from None
         return f"code/{normalized}"
 
     if scheme in ("http", "https"):
