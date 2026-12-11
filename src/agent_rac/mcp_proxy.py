@@ -23,6 +23,7 @@ authorization grants on:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -42,6 +43,8 @@ from typing import Any, Literal, Protocol, Self, TextIO, runtime_checkable
 import httpx
 from pydantic import BaseModel, Field
 
+from . import decision_log as _dl
+from .decision_log import DecisionLogUnavailableError, ProposalRecord
 from .guard import (
     extract_file_resource,
     extract_http_resource,
@@ -59,6 +62,11 @@ from .tokens import CapabilityTokenError, TokenReplayCache, verify_capability_to
 from .vocabulary import normalize_action
 
 logger = logging.getLogger(__name__)
+
+# Decision records seen while handling the current message: (decision, decision_id).
+_DECISIONS: contextvars.ContextVar[list[tuple[str, str]] | None] = contextvars.ContextVar(
+    "agent_rac_proxy_decisions", default=None
+)
 
 ACCESS_DENIED_ERROR_CODE = -32003
 APPROVAL_REQUIRED_ERROR_CODE = -32004
@@ -103,6 +111,7 @@ class McpProxyEvent(BaseModel):
     proposed_grant_id: str | None = None
     hidden_tools: list[str] = Field(default_factory=list)
     reason: str | None = None
+    decision_id: str | None = None
 
 
 # ── Input hygiene helpers (E4, B21) ────────────────────────────────────────
@@ -1002,7 +1011,18 @@ class McpPolicyProxy:
         if self._unsafe_policy_input(action, resource, on_behalf_of):
             return "deny"
         try:
-            if hasattr(self._graph, "evaluate_access"):
+            if hasattr(self._graph, "explain_access"):
+                record = self._graph.explain_access(
+                    self.agent_id,
+                    action,
+                    resource,
+                    on_behalf_of=on_behalf_of,
+                )
+                decision = str(record.decision)
+                collected = _DECISIONS.get()
+                if collected is not None and decision in ("allow", "approval_required", "deny"):
+                    collected.append((decision, str(record.decision_id)))
+            elif hasattr(self._graph, "evaluate_access"):
                 decision = str(
                     self._graph.evaluate_access(
                         self.agent_id,
@@ -1017,6 +1037,8 @@ class McpPolicyProxy:
                     if self._raw_can_act(action, resource, on_behalf_of=on_behalf_of)
                     else "deny"
                 )
+        except DecisionLogUnavailableError:
+            raise
         except Exception:
             logger.warning(
                 "RAC MCP policy evaluation failed for %r on %r; denying (fail-closed)",
@@ -1103,16 +1125,70 @@ class McpPolicyProxy:
         reasoning: str,
         execution_mode: str = "standing",
         risk_level: str = "medium",
+        decision_id: str | None = None,
     ) -> str | None:
-        """Stage a deduplicated ``status='proposed'`` Grant Node if ``auto_propose=True``."""
-        if not self.auto_propose or not hasattr(self._graph, "propose_grant"):
-            return None
+        """Stage a deduplicated ``status='proposed'`` Grant Node if ``auto_propose=True``.
+
+        Every outcome, including each reason for skipping, is written to the decision log as
+        a ``ProposalRecord`` linked by *decision_id*.
+        """
+        grant_id, status, code, detail = self._propose_grant_detail(
+            action,
+            resource,
+            evidence=evidence,
+            reasoning=reasoning,
+            execution_mode=execution_mode,
+            risk_level=risk_level,
+            decision_id=decision_id,
+        )
+        self._log_proposal(
+            ProposalRecord(
+                decision_id=decision_id,
+                agent_id=self.agent_id,
+                action=action,
+                resource=resource,
+                status=status,  # type: ignore[arg-type]
+                code=code,
+                grant_id=grant_id,
+                detail=detail,
+            )
+        )
+        return grant_id
+
+    def _log_proposal(self, record: ProposalRecord) -> None:
+        log = getattr(self._graph, "decision_log", None)
+        if log is not None and hasattr(log, "write"):
+            log.write(record)
+
+    def _propose_grant_detail(
+        self,
+        action: str,
+        resource: str,
+        *,
+        evidence: str,
+        reasoning: str,
+        execution_mode: str,
+        risk_level: str,
+        decision_id: str | None,
+    ) -> tuple[str | None, str, str, str | None]:
+        """Return ``(grant_id, status, code, detail)`` for one proposal attempt."""
+        if not self.auto_propose:
+            return None, "skipped", _dl.PROPOSAL_AUTO_PROPOSE_OFF, None
+        if not hasattr(self._graph, "propose_grant"):
+            return None, "skipped", _dl.PROPOSAL_UNSUPPORTED, None
 
         norm_resource = self._sanitize_proposal_text(resource)
-        if not norm_resource or "*" in norm_resource:
-            return None
+        if not norm_resource:
+            return None, "skipped", _dl.PROPOSAL_INVALID_RESOURCE, None
+        if "*" in norm_resource:
+            return None, "skipped", _dl.PROPOSAL_WILDCARD, None
         if self._auto_proposed_count >= self._max_auto_proposals:
-            return None
+            return (
+                None,
+                "skipped",
+                _dl.PROPOSAL_INSTANCE_CAP,
+                f"{self._max_auto_proposals} proposals already made by this proxy",
+            )
 
         norm_action = _norm_action_str(action)
         norm_subject = _normalize_subject(self.agent_id)
@@ -1120,16 +1196,18 @@ class McpPolicyProxy:
         if hasattr(self._graph, "list_grants"):
             try:
                 existing = self._graph.list_grants(status="proposed", subject=self.agent_id)
-            except ValueError:
-                return None
+            except ValueError as exc:
+                return None, "skipped", _dl.PROPOSAL_LIST_FAILED, str(exc)[:500]
             for grant in existing:
                 if (
                     grant.subject == norm_subject
                     and _norm_action_str(grant.action) == norm_action
                     and grant.resource.strip() == norm_resource
                 ):
-                    return grant.grant_id
+                    return grant.grant_id, "existing", _dl.PROPOSAL_EXISTING, None
 
+        if decision_id:
+            evidence = f"{evidence} decision:{decision_id}"
         try:
             created = self._graph.propose_grant(
                 self.agent_id,
@@ -1142,11 +1220,25 @@ class McpPolicyProxy:
                 reasoning=self._sanitize_proposal_text(reasoning),
             )
         except ValueError as exc:
-            # E11: pending-proposal limit reached (or invalid proposal): skip silently.
+            # E11: pending-proposal limit reached (or invalid proposal). Logged, never silent.
             logger.info("RAC MCP auto-propose skipped: %s", exc)
-            return None
+            return (
+                None,
+                "skipped",
+                _dl.PROPOSAL_STORE_REFUSED,
+                f"{type(exc).__name__}: {exc}"[:500],
+            )
         self._auto_proposed_count += 1
-        return getattr(created, "grant_id", None)
+        return getattr(created, "grant_id", None), "created", _dl.PROPOSAL_CREATED, None
+
+    @staticmethod
+    def _deciding_id(final_decision: str) -> str | None:
+        """The ``decision_id`` behind *final_decision* for the message being handled."""
+        collected = _DECISIONS.get() or []
+        for dec, did in collected:
+            if dec == final_decision:
+                return did
+        return collected[-1][1] if collected else None
 
     @staticmethod
     def _extract_meta(msg: dict[str, Any]) -> dict[str, Any]:
@@ -1475,12 +1567,29 @@ class McpPolicyProxy:
 
         denied_action, denied_resource = denied_pair
         is_approval_required = denied_decision == "approval_required" and parse_error_reason is None
+        decision_id = (
+            None
+            if parse_error_reason is not None
+            else self._deciding_id("approval_required" if is_approval_required else "deny")
+        )
+        if parse_error_reason is not None:
+            self._log_proposal(
+                ProposalRecord(
+                    agent_id=self.agent_id,
+                    action=denied_action,
+                    resource=denied_resource,
+                    status="skipped",
+                    code=_dl.PROPOSAL_PARSE_ERROR,
+                    detail=parse_error_reason[:500],
+                )
+            )
         proposed_id = (
             None
             if parse_error_reason is not None
             else self._maybe_propose_grant(
                 denied_action,
                 denied_resource,
+                decision_id=decision_id,
                 evidence=f"mcp:{tool_name}",
                 execution_mode=(
                     "require_human_approval" if is_approval_required else "standing"
@@ -1520,6 +1629,7 @@ class McpPolicyProxy:
             on_behalf_of=obo,
             proposed_grant_id=proposed_id,
             reason=reason,
+            decision_id=decision_id,
         )
         self._emit_event(event)
         logger.warning("RAC MCP %s: %s", event.outcome, reason)
@@ -1532,6 +1642,8 @@ class McpPolicyProxy:
             "action": denied_action,
             "resource": denied_resource,
         }
+        if decision_id is not None:
+            err_data["decision_id"] = decision_id
         if is_approval_required:
             err_data["tool_name"] = tool_name
             err_data["arguments"] = arguments
@@ -1638,9 +1750,11 @@ class McpPolicyProxy:
             )
             return None
 
+        decision_id = self._deciding_id("deny")
         proposed_id = self._maybe_propose_grant(
             "read",
             canonical_resource,
+            decision_id=decision_id,
             evidence=f"mcp:resources/read:{uri}",
             reasoning=(
                 f"Auto-proposed by MCP policy proxy for resources/read '{uri}' "
@@ -1661,6 +1775,7 @@ class McpPolicyProxy:
             on_behalf_of=obo,
             proposed_grant_id=proposed_id,
             reason=reason,
+            decision_id=decision_id,
         )
         self._emit_event(event)
         logger.warning("RAC MCP %s: %s", event.outcome, reason)
@@ -1673,6 +1788,8 @@ class McpPolicyProxy:
             "action": "read",
             "resource": canonical_resource,
         }
+        if decision_id is not None:
+            err_data["decision_id"] = decision_id
         if proposed_id is not None:
             err_data["proposed_grant_id"] = proposed_id
         return _jsonrpc_error(
@@ -1808,6 +1925,7 @@ class McpPolicyProxy:
             return None
 
         reason = f"Agent {self.agent_id!r} denied 'read' on {prompt_res!r}"
+        decision_id = None if unsafe_prompt else self._deciding_id("deny")
         self._emit_event(
             McpProxyEvent(
                 method="prompts/get",
@@ -1820,20 +1938,24 @@ class McpPolicyProxy:
                 resource=prompt_res,
                 on_behalf_of=obo,
                 reason=reason,
+                decision_id=decision_id,
             )
         )
         if self.mode == "shadow":
             return None
+        data: dict[str, Any] = {
+            "agent": self.agent_id,
+            "action": "read",
+            "resource": prompt_res,
+            "reason": reason,
+        }
+        if decision_id is not None:
+            data["decision_id"] = decision_id
         return _jsonrpc_error(
             msg.get("id"),
             code=ACCESS_DENIED_ERROR_CODE,
             message="Access denied by Agent RAC",
-            data={
-                "agent": self.agent_id,
-                "action": "read",
-                "resource": prompt_res,
-                "reason": reason,
-            },
+            data=data,
         )
 
     def _validate_method(self, msg: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
@@ -1940,10 +2062,15 @@ class McpPolicyProxy:
         pre = self._precheck_message(msg)
         if pre is not None:
             return pre
+        token = _DECISIONS.set([])
         try:
             return self._handle_message_inner(msg)
+        except DecisionLogUnavailableError:
+            raise
         except Exception as exc:  # noqa: BLE001 - fail closed on any error
             return self._internal_error(msg, exc)
+        finally:
+            _DECISIONS.reset(token)
 
     def _handle_message_inner(
         self, msg: dict[str, Any] | list[Any]
@@ -2022,10 +2149,15 @@ class McpPolicyProxy:
         pre = self._precheck_message(msg)
         if pre is not None:
             return pre
+        token = _DECISIONS.set([])
         try:
             return await self._handle_message_async_inner(msg)
+        except DecisionLogUnavailableError:
+            raise
         except Exception as exc:  # noqa: BLE001 - fail closed on any error
             return self._internal_error(msg, exc)
+        finally:
+            _DECISIONS.reset(token)
 
     async def _handle_message_async_inner(
         self, msg: dict[str, Any] | list[Any]
@@ -2152,6 +2284,8 @@ class McpPolicyProxy:
                 if response is None:
                     continue
                 payload = json.dumps(response, separators=(",", ":")) + "\n"
+            except DecisionLogUnavailableError:
+                raise
             except Exception as exc:  # noqa: BLE001 - fail closed on any error
                 fallback = self._internal_error(msg, exc)
                 if fallback is None:

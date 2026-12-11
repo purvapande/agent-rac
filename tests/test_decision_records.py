@@ -1,0 +1,687 @@
+"""Decision records: one test per refusal code, approval_required, and the always-on log.
+
+Covers the approved design:
+- every whole-request stop (rule) and every per-grant refusal (candidate) has its own code;
+- approval_required is its own outcome in the evaluator, the tool proxy and the function guard;
+- agents get a decision_id, never the reasons;
+- the log is always on, falls back to a hash-chained spool, replays it automatically,
+  and stops the system when neither can be written.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pyoxigraph
+import pytest
+
+from agent_rac import decision_log as dl
+from agent_rac import grants as G
+from agent_rac.decision_log import (
+    DecisionLog,
+    DecisionLogSpoolWarning,
+    DecisionLogUnavailableError,
+    DecisionRecord,
+    read_chain,
+)
+from agent_rac.graph import PermissionGraph
+from agent_rac.guard import AccessDeniedError, ApprovalRequiredError, RacGuard
+from agent_rac.invariants import GRAPH_IRI
+from agent_rac.mcp_proxy import (
+    ACCESS_DENIED_ERROR_CODE,
+    APPROVAL_REQUIRED_ERROR_CODE,
+    McpPolicyProxy,
+)
+from agent_rac.signing import Ed25519Signer, generate_approver_keypair
+
+_GRAPH = pyoxigraph.NamedNode(GRAPH_IRI)
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+
+def _approve(
+    pg: PermissionGraph,
+    subject: str,
+    action: str,
+    resource: str,
+    *,
+    mode: str = "standing",
+    **kwargs: Any,
+) -> G.GrantNode:
+    p = pg.propose_grant(subject, action, resource, proposed_by="scanner")
+    return pg.approve_grant(p.grant_id, "human:alice", execution_mode=mode, **kwargs)
+
+
+def _replace(pg: PermissionGraph, iri: str, pred: str, *values: str) -> None:
+    node = pyoxigraph.NamedNode(iri)
+    p = pyoxigraph.NamedNode(pred)
+    for q in list(pg.store.quads_for_pattern(node, p, None, _GRAPH)):
+        pg.store.remove(q)
+    for v in values:
+        pg.store.add(pyoxigraph.Quad(node, p, pyoxigraph.Literal(v), _GRAPH))
+
+
+def _signed_graph(tmp_path: Path, **extra: Any) -> tuple[PermissionGraph, str]:
+    priv, pub, _ = generate_approver_keypair()
+    pg = PermissionGraph(
+        trusted_approver_keys=[pub],
+        approval_signer=Ed25519Signer(priv),
+        revocation_watermark_path=tmp_path / "wm",
+        **extra,
+    )
+    return pg, pub
+
+
+def _codes(rec: DecisionRecord) -> list[str]:
+    return [c.code for c in rec.candidates]
+
+
+def _logged(pg: PermissionGraph, decision_id: str) -> dict[str, Any]:
+    for r in pg.decision_log.records():
+        if r.get("decision_id") == decision_id and r.get("record_type") == "decision":
+            return r
+    raise AssertionError(f"decision {decision_id} not in log")
+
+
+class _MockServer:
+    def __call__(self, msg: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"ok": True}}
+
+
+def _tool_call(name: str, args: dict[str, Any] | None = None, mid: int = 1) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": mid,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": args or {}},
+    }
+
+
+# ── Whole-request stops (rule codes) ──────────────────────────────────────────
+
+
+def test_rule_invalid_resource(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    rec = pg.explain_access("agent:a", "read", "table/../secrets")
+    assert rec.decision == "deny"
+    assert rec.rule == dl.RULE_INVALID_RESOURCE
+    assert rec.candidates == []
+
+
+def test_rule_invalid_subject_chars(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    rec = pg.explain_access("agent:a\u200bb", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert rec.rule == dl.RULE_INVALID_SUBJECT_CHARS
+
+
+def test_rule_invalid_subject(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    rec = pg.explain_access("   ", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert rec.rule == dl.RULE_INVALID_SUBJECT
+
+
+def test_rule_control_plane_protected(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    rec = pg.explain_access("agent:a", "write", "table/audit_log")
+    assert rec.decision == "deny"
+    assert rec.rule == dl.RULE_CONTROL_PLANE_PROTECTED
+
+
+def test_rule_no_trusted_keys(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph(require_signed_approvals=True)
+    rec = pg.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert rec.rule == dl.RULE_NO_TRUSTED_KEYS
+    assert rec.policy["require_signed"] is True
+
+
+def test_rule_revocation_list_unverified(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
+    pg, _ = _signed_graph(tmp_path)
+    _approve(pg, "agent:a", "read", "table/orders")
+    assert pg.evaluate_access("agent:a", "read", "table/orders") == "allow"
+    (tmp_path / "wm").write_text("not-a-number", encoding="utf-8")
+    fresh = PermissionGraph(
+        trusted_approver_keys=pg._trusted_approver_keys_arg,
+        revocation_watermark_path=tmp_path / "wm",
+    )
+    rec = fresh.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert rec.rule == dl.RULE_REVOCATION_LIST_UNVERIFIED
+
+
+def test_rule_grant_tampered(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    g = _approve(pg, "agent:a", "read", "table/orders")
+    _replace(pg, g.iri, G.P_EXECUTION_MODE, "bogus")
+    rec = pg.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert rec.rule == dl.RULE_GRANT_TAMPERED
+    assert g.grant_id in (rec.rule_detail or "")
+
+
+def test_rule_input_rejected(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    rec = pg.explain_access("agent:a", "not-a-real-action", "table/orders")
+    assert rec.decision == "deny"
+    assert rec.decided_by == "input_rejected"
+    assert rec.rule == dl.RULE_INPUT_REJECTED
+    # evaluate_access keeps its old contract: a plain string, no exception.
+    assert pg.evaluate_access("agent:a", "not-a-real-action", "table/orders") == "deny"
+
+
+# ── Per-grant refusals (candidate codes) ──────────────────────────────────────
+
+
+def test_candidate_no_grants(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    rec = pg.explain_access("agent:nobody", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert rec.rule is None
+    assert _codes(rec) == [dl.CAND_NO_GRANTS]
+
+
+def test_candidate_subject_mismatch(
+    oxigraph_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pg = PermissionGraph()
+    other = _approve(pg, "agent:other", "read", "table/orders")
+    # A multi-subject node is normally tampering (R7); feed one untampered foreign grant in.
+    monkeypatch.setattr(
+        G.GrantStore, "_hydrate_active_candidate_grants", lambda self, subj: [other]
+    )
+    rec = pg.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert _codes(rec) == [dl.CAND_SUBJECT_MISMATCH]
+    assert rec.candidates[0].grant_id == other.grant_id
+
+
+def test_candidate_revoked(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
+    pg, _ = _signed_graph(tmp_path)
+    g = _approve(pg, "agent:a", "read", "table/orders")
+    pg.revoke_grant(g.grant_id, "human:alice")
+    rec = pg.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert _codes(rec) == [dl.CAND_REVOKED]
+
+
+def test_candidate_outside_window(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    start = datetime.now(UTC) + timedelta(days=2)
+    _approve(
+        pg,
+        "agent:a",
+        "read",
+        "table/orders",
+        effective_from=start,
+        effective_until=start + timedelta(days=1),
+    )
+    rec = pg.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert _codes(rec) == [dl.CAND_OUTSIDE_WINDOW]
+
+
+def test_candidate_signature_invalid(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
+    unsigned = PermissionGraph()
+    _approve(unsigned, "agent:a", "read", "table/orders")
+    enf, _ = _signed_graph(tmp_path)
+    rec = enf.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert _codes(rec) == [dl.CAND_SIGNATURE_INVALID]
+
+
+def test_candidate_ttl_exceeded(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/orders")  # no end date
+    enf = PermissionGraph(max_approval_ttl_seconds=3600)
+    rec = enf.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "deny"
+    assert _codes(rec) == [dl.CAND_TTL_EXCEEDED]
+
+
+def test_candidate_resource_no_match(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    g = _approve(pg, "agent:a", "read", "table/orders")
+    rec = pg.explain_access("agent:a", "read", "table/users")
+    assert rec.decision == "deny"
+    assert _codes(rec) == [dl.CAND_RESOURCE_NO_MATCH]
+    assert rec.candidates[0].grant_id == g.grant_id
+    assert rec.candidates[0].grant_resource == "table/orders"
+
+
+def test_candidate_inherit_refused(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "code/src/*")
+    assert pg.evaluate_access("agent:a", "read", "code/src/main.py") == "allow"
+    rec = pg.explain_access("agent:a", "read", "code/src/.env")
+    assert rec.decision == "deny"
+    assert _codes(rec) == [dl.CAND_INHERIT_REFUSED]
+    assert rec.candidates[0].detail  # the human-readable reason is kept, not thrown away
+
+
+def test_candidate_action_too_low(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/orders")
+    rec = pg.explain_access("agent:a", "write", "table/orders")
+    assert rec.decision == "deny"
+    assert _codes(rec) == [dl.CAND_ACTION_TOO_LOW]
+
+
+def test_every_code_is_covered_by_a_test() -> None:
+    covered_rules = {
+        dl.RULE_INVALID_RESOURCE,
+        dl.RULE_INVALID_SUBJECT_CHARS,
+        dl.RULE_INVALID_SUBJECT,
+        dl.RULE_CONTROL_PLANE_PROTECTED,
+        dl.RULE_NO_TRUSTED_KEYS,
+        dl.RULE_REVOCATION_LIST_UNVERIFIED,
+        dl.RULE_GRANT_TAMPERED,
+        dl.RULE_INPUT_REJECTED,
+    }
+    covered_candidates = {
+        dl.CAND_SUBJECT_MISMATCH,
+        dl.CAND_REVOKED,
+        dl.CAND_OUTSIDE_WINDOW,
+        dl.CAND_SIGNATURE_INVALID,
+        dl.CAND_TTL_EXCEEDED,
+        dl.CAND_RESOURCE_NO_MATCH,
+        dl.CAND_INHERIT_REFUSED,
+        dl.CAND_ACTION_TOO_LOW,
+        dl.CAND_NO_GRANTS,
+    }
+    # Adding a new code without a test above fails here.
+    assert set(dl.RULE_CODES) == covered_rules
+    assert set(dl.CANDIDATE_CODES) == covered_candidates
+
+
+def test_all_refusals_are_kept_not_just_one(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/orders")
+    _approve(pg, "agent:a", "read", "table/users")
+    rec = pg.explain_access("agent:a", "write", "table/orders")
+    assert sorted(_codes(rec)) == sorted([dl.CAND_ACTION_TOO_LOW, dl.CAND_RESOURCE_NO_MATCH])
+
+
+# ── Allow and approval_required ───────────────────────────────────────────────
+
+
+def test_allow_record_lists_matched_grant(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    g = _approve(pg, "agent:a", "read", "table/orders")
+    rec = pg.explain_access("agent:a", "read", "table/orders")
+    assert rec.decision == "allow"
+    assert rec.decided_by == "agent"
+    assert rec.matched_grants == [g.grant_id]
+    assert rec.codes == []
+
+
+def test_approval_required_record(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    standing = _approve(pg, "agent:a", "read", "code/src/*")
+    stop = _approve(pg, "agent:a", "read", "code/src/deploy.py", mode="require_human_approval")
+    assert pg.evaluate_access("agent:a", "read", "code/src/main.py") == "allow"
+    rec = pg.explain_access("agent:a", "read", "code/src/deploy.py")
+    assert rec.decision == "approval_required"
+    assert set(rec.matched_grants) == {standing.grant_id, stop.grant_id}
+    modes = {c.grant_id: c.execution_mode for c in rec.candidates}
+    assert modes[stop.grant_id] == "require_human_approval"
+    assert pg.evaluate_access("agent:a", "read", "code/src/deploy.py") == "approval_required"
+
+
+def test_approval_required_decided_by_user(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/orders")
+    _approve(pg, "user:bob", "read", "table/orders", mode="require_human_approval")
+    rec = pg.explain_access("agent:a", "read", "table/orders", on_behalf_of="bob")
+    assert rec.decision == "approval_required"
+    assert rec.decided_by == "user"
+    assert [s.subject for s in rec.subjects] == ["agent:a", "user:bob"]
+
+
+def test_user_refusal_is_recorded(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/orders")
+    rec = pg.explain_access("agent:a", "read", "table/orders", on_behalf_of="bob")
+    assert rec.decision == "deny"
+    assert rec.decided_by == "user_fallback_can"
+    assert _codes(rec) == [dl.CAND_NO_GRANTS]
+
+
+# ── The log is always on ──────────────────────────────────────────────────────
+
+
+def test_every_evaluation_is_logged_and_chain_verifies(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/orders")
+    assert pg.can_act("agent:a", "read", "table/orders") is True
+    assert pg.evaluate_access("agent:a", "write", "table/orders") == "deny"
+    rec = pg.explain_access("agent:a", "read", "table/users")
+    decisions = [r for r in pg.decision_log.records() if r["record_type"] == "decision"]
+    assert [d["decision"] for d in decisions] == ["allow", "deny", "deny"]
+    assert decisions[-1]["decision_id"] == rec.decision_id
+    assert pg.decision_log.verify()[0] is True
+
+
+def test_log_cannot_be_switched_off(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    with pytest.raises(ValueError, match="always on"):
+        pg.decision_log = None
+
+
+def test_request_records_never_enter_the_permission_graph(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    before = len(list(pg.store.quads_for_pattern(None, None, None, None)))
+    for _ in range(5):
+        pg.evaluate_access("agent:a", "read", "table/orders")
+    after = len(list(pg.store.quads_for_pattern(None, None, None, None)))
+    assert after == before
+
+
+# ── Backup spool, alert, replay, and the double-failure stop ─────────────────
+
+
+def _broken_dir(tmp_path: Path, name: str) -> Path:
+    """A path whose parent is a regular file, so any write under it raises OSError."""
+    blocker = tmp_path / name
+    blocker.write_text("x", encoding="utf-8")
+    return blocker / "decisions.jsonl"
+
+
+def test_spool_used_when_log_fails_and_access_keeps_working(
+    oxigraph_tmp_path: Path, tmp_path: Path
+) -> None:
+    alerts: list[tuple[str, str]] = []
+    log = DecisionLog(
+        _broken_dir(tmp_path, "blocked"),
+        spool_path=tmp_path / "spool" / "s.jsonl",
+        on_alert=lambda code, detail: alerts.append((code, detail)),
+    )
+    pg = PermissionGraph(decision_log=log)
+    _approve(pg, "agent:a", "read", "table/orders")
+    with pytest.warns(DecisionLogSpoolWarning):
+        assert pg.evaluate_access("agent:a", "read", "table/orders") == "allow"
+    assert pg.evaluate_access("agent:a", "write", "table/orders") == "deny"
+    # Alert fires once, on first use, not on every record.
+    assert [a[0] for a in alerts] == ["SPOOL_IN_USE"]
+    ok, payloads, err = read_chain(log.spool_path)
+    assert ok, err
+    assert [p["decision"] for p in payloads] == ["allow", "deny"]
+
+
+def test_spool_replays_into_log_once_log_works(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
+    log_path = _broken_dir(tmp_path, "blocked")
+    log = DecisionLog(log_path, spool_path=tmp_path / "spool" / "s.jsonl", replay_interval_s=0)
+    pg = PermissionGraph(decision_log=log)
+    with pytest.warns(DecisionLogSpoolWarning):
+        first = pg.explain_access("agent:a", "read", "table/orders")
+    second = pg.explain_access("agent:a", "read", "table/users")
+    assert log.spool_pending()
+
+    # The log location comes back.
+    (tmp_path / "blocked").unlink()
+    third = pg.explain_access("agent:a", "read", "table/x")
+
+    assert not log.spool_pending()
+    ok, _count, err = log.verify()
+    assert ok, err
+    recs = log.records()
+    ids = [r.get("decision_id") for r in recs if r["record_type"] == "decision"]
+    # Order is kept: spooled records first, then the new one.
+    assert ids == [first.decision_id, second.decision_id, third.decision_id]
+    notices = [r for r in recs if r["record_type"] == "log_alert"]
+    assert [n["code"] for n in notices] == ["SPOOL_REPLAYED"]
+    assert notices[0]["count"] == 2
+
+
+def test_tampered_spool_is_kept_aside_and_reported(tmp_path: Path) -> None:
+    log_path = _broken_dir(tmp_path, "blocked")
+    spool = tmp_path / "spool" / "s.jsonl"
+    log = DecisionLog(log_path, spool_path=spool, replay_interval_s=0)
+    with pytest.warns(DecisionLogSpoolWarning):
+        log.write({"record_type": "decision", "decision": "deny", "decision_id": "dec_1"})
+    log.write({"record_type": "decision", "decision": "allow", "decision_id": "dec_2"})
+    lines = spool.read_text(encoding="utf-8").splitlines()
+    rec = json.loads(lines[0])
+    rec["decision"] = "allow"  # someone edits a refusal into an allow
+    lines[0] = json.dumps(rec)
+    spool.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    (tmp_path / "blocked").unlink()
+    log.write({"record_type": "decision", "decision": "deny", "decision_id": "dec_3"})
+    recs = log.records()
+    assert recs[0]["record_type"] == "log_alert"
+    assert recs[0]["code"] == "SPOOL_VERIFY_FAILED"
+    kept = list(spool.parent.glob("s.jsonl.unverified-*"))
+    assert len(kept) == 1  # nothing silently dropped
+
+
+def test_double_failure_raises_and_stops(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
+    log = DecisionLog(
+        _broken_dir(tmp_path, "blocked-log"),
+        spool_path=_broken_dir(tmp_path, "blocked-spool"),
+    )
+    pg = PermissionGraph(decision_log=log)
+    _approve(pg, "agent:a", "read", "table/orders")
+    with pytest.raises(DecisionLogUnavailableError):
+        pg.evaluate_access("agent:a", "read", "table/orders")
+    assert log.halted is True
+    # Even after the disk recovers, the system stays stopped until an operator resumes it.
+    (tmp_path / "blocked-log").unlink()
+    (tmp_path / "blocked-spool").unlink()
+    with pytest.raises(DecisionLogUnavailableError, match="halted"):
+        pg.can_act("agent:a", "read", "table/orders")
+    log.resume()
+    assert pg.can_act("agent:a", "read", "table/orders") is True
+
+
+def test_double_failure_is_not_swallowed_by_proxy(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
+    log = DecisionLog(
+        _broken_dir(tmp_path, "blocked-log"),
+        spool_path=_broken_dir(tmp_path, "blocked-spool"),
+    )
+    pg = PermissionGraph(decision_log=log)
+    proxy = McpPolicyProxy(pg, _MockServer(), agent_id="agent:a", server_name="github")
+    with pytest.raises(DecisionLogUnavailableError):
+        proxy.handle_message(_tool_call("create_pr"))
+
+
+def test_double_failure_is_not_swallowed_by_guard(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
+    log = DecisionLog(
+        _broken_dir(tmp_path, "blocked-log"),
+        spool_path=_broken_dir(tmp_path, "blocked-spool"),
+    )
+    pg = PermissionGraph(decision_log=log)
+    rac = RacGuard(pg, "agent:a")
+
+    @rac.guard("read", "table/orders")
+    def f() -> str:
+        return "ran"
+
+    with pytest.raises(DecisionLogUnavailableError):
+        f()
+
+
+def test_restart_replays_leftover_spool(tmp_path: Path) -> None:
+    spool = tmp_path / "spool" / "s.jsonl"
+    down = DecisionLog(_broken_dir(tmp_path, "blocked"), spool_path=spool)
+    with pytest.warns(DecisionLogSpoolWarning):
+        down.write({"record_type": "decision", "decision": "deny", "decision_id": "dec_old"})
+    # A new process with a working log picks the spool up on its first write.
+    up = DecisionLog(tmp_path / "ok" / "decisions.jsonl", spool_path=spool)
+    up.write({"record_type": "decision", "decision": "allow", "decision_id": "dec_new"})
+    ids = [r.get("decision_id") for r in up.records() if r["record_type"] == "decision"]
+    assert ids == ["dec_old", "dec_new"]
+    assert not spool.exists()
+
+
+def test_replay_retry_is_throttled_while_log_is_down(tmp_path: Path) -> None:
+    log = DecisionLog(
+        _broken_dir(tmp_path, "blocked"),
+        spool_path=tmp_path / "spool" / "s.jsonl",
+        replay_interval_s=3600,
+    )
+    with pytest.warns(DecisionLogSpoolWarning):
+        log.write({"record_type": "decision", "decision": "deny"})
+    (tmp_path / "blocked").unlink()
+    log.write({"record_type": "decision", "decision": "deny"})
+    assert log.spool_pending()  # not retried yet
+    assert log.replay() == 2  # an operator (or the next interval) moves them over
+    assert not log.spool_pending()
+
+
+def test_default_spool_lives_in_temp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(dl.ENV_DECISION_SPOOL_PATH, raising=False)
+    sp = dl.default_spool_path(tmp_path / "decisions.jsonl")
+    import tempfile
+
+    assert str(sp).startswith(tempfile.gettempdir())
+
+
+# ── What the agent sees: decision_id only ─────────────────────────────────────
+
+
+def test_proxy_deny_returns_decision_id_without_reasons(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    proxy = McpPolicyProxy(pg, _MockServer(), agent_id="agent:a", server_name="github")
+    resp = proxy.handle_message(_tool_call("merge_pull_request"))
+    assert resp is not None
+    err = resp["error"]
+    assert err["code"] == ACCESS_DENIED_ERROR_CODE
+    data = err["data"]
+    did = data["decision_id"]
+    assert did.startswith("dec_")
+    # No reason codes, grant ids or candidate details leak to the agent.
+    text = json.dumps(data)
+    for code in (*dl.RULE_CODES, *dl.CANDIDATE_CODES):
+        assert code not in text
+    assert "candidates" not in data
+    logged = _logged(pg, did)
+    assert logged["decision"] == "deny"
+    assert proxy.observed_calls[-1].decision_id == did
+
+
+def test_proxy_approval_required_returns_decision_id(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(
+        pg, "agent:a", "execute", "mcp/github/merge_pull_request", mode="require_human_approval"
+    )
+    proxy = McpPolicyProxy(pg, _MockServer(), agent_id="agent:a", server_name="github")
+    resp = proxy.handle_message(_tool_call("merge_pull_request", {"pr": 42}))
+    assert resp is not None
+    err = resp["error"]
+    assert err["code"] == APPROVAL_REQUIRED_ERROR_CODE
+    did = err["data"]["decision_id"]
+    assert _logged(pg, did)["decision"] == "approval_required"
+    assert err["data"]["execution_mode"] == "require_human_approval"
+
+
+def test_proxy_proposal_outcome_logged_and_linked(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    proxy = McpPolicyProxy(
+        pg, _MockServer(), agent_id="agent:a", server_name="github", auto_propose=True
+    )
+    r1 = proxy.handle_message(_tool_call("create_pr", mid=1))
+    r2 = proxy.handle_message(_tool_call("create_pr", mid=2))
+    assert r1 is not None and r2 is not None
+    d1 = r1["error"]["data"]["decision_id"]
+    props = [r for r in pg.decision_log.records() if r["record_type"] == "proposal"]
+    assert [(p["status"], p["code"]) for p in props] == [
+        ("created", dl.PROPOSAL_CREATED),
+        ("existing", dl.PROPOSAL_EXISTING),
+    ]
+    assert props[0]["decision_id"] == d1
+    grant = pg.get_grant(props[0]["grant_id"])
+    assert grant is not None and d1 in (grant.evidence or "")
+
+
+def test_proxy_proposal_skip_reason_logged(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    proxy = McpPolicyProxy(
+        pg, _MockServer(), agent_id="agent:a", server_name="github", auto_propose=True
+    )
+    proxy._max_auto_proposals = 0
+    proxy.handle_message(_tool_call("create_pr"))
+    props = [r for r in pg.decision_log.records() if r["record_type"] == "proposal"]
+    assert props[-1]["status"] == "skipped"
+    assert props[-1]["code"] == dl.PROPOSAL_INSTANCE_CAP
+
+    off = McpPolicyProxy(pg, _MockServer(), agent_id="agent:b", server_name="github")
+    off.handle_message(_tool_call("create_pr"))
+    props = [r for r in pg.decision_log.records() if r["record_type"] == "proposal"]
+    assert props[-1]["code"] == dl.PROPOSAL_AUTO_PROPOSE_OFF
+
+
+def test_guard_deny_carries_decision_id(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    rac = RacGuard(pg, "agent:a")
+
+    @rac.guard("write", "table/orders")
+    def f() -> str:
+        return "ran"
+
+    with pytest.raises(AccessDeniedError) as exc_info:
+        f()
+    assert not isinstance(exc_info.value, ApprovalRequiredError)
+    did = exc_info.value.decision_id
+    assert did and _logged(pg, did)["decision"] == "deny"
+    assert rac.events[-1].decision_id == did
+    assert rac.events[-1].outcome == "deny"
+
+
+def test_guard_approval_required_is_not_a_plain_deny(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "write", "table/orders", mode="require_human_approval")
+    rac = RacGuard(pg, "agent:a")
+
+    @rac.guard("write", "table/orders")
+    def f() -> str:
+        return "ran"
+
+    with pytest.raises(ApprovalRequiredError) as exc_info:
+        f()
+    # Still an AccessDeniedError, so existing handlers keep blocking the call.
+    assert isinstance(exc_info.value, AccessDeniedError)
+    did = exc_info.value.decision_id
+    assert did and _logged(pg, did)["decision"] == "approval_required"
+    assert rac.events[-1].outcome == "approval_required"
+
+
+def test_guard_shadow_mode_records_approval_required(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "write", "table/orders", mode="require_human_approval")
+    rac = RacGuard(pg, "agent:a", mode="shadow")
+
+    @rac.guard("write", "table/orders")
+    def f() -> str:
+        return "ran"
+
+    assert f() == "ran"
+    assert rac.events[-1].outcome == "shadow_deny"
+    assert rac.events[-1].decision_id is not None
+
+
+def test_guard_allow_is_logged(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/orders")
+    rac = RacGuard(pg, "agent:a")
+
+    @rac.guard("read", "table/orders")
+    def f() -> str:
+        return "ran"
+
+    assert f() == "ran"
+    decisions = [r for r in pg.decision_log.records() if r["record_type"] == "decision"]
+    assert decisions[-1]["decision"] == "allow"
+
+
+def test_log_path_env_is_respected(oxigraph_tmp_path: Path, _isolated_decision_log: Path) -> None:
+    pg = PermissionGraph()
+    pg.evaluate_access("agent:a", "read", "table/orders")
+    assert Path(os.environ[dl.ENV_DECISION_LOG_PATH]).is_file()
+    assert pg.decision_log.path == _isolated_decision_log / "decisions.jsonl"

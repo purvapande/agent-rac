@@ -487,7 +487,9 @@ def test_auto_propose_stages_and_deduplicates_grants_in_oxigraph(
     assert proposed[0].action == "execute"
     assert proposed[0].resource == "mcp/github/create_pr"
     assert proposed[0].proposed_by == "mcp-proxy"
-    assert proposed[0].evidence == "mcp:create_pr"
+    # The proposal names the refusal that caused it, so the log can be joined to the graph.
+    assert proposed[0].evidence.startswith("mcp:create_pr decision:dec_")
+    assert proposed[0].evidence.endswith(r1["error"]["data"]["decision_id"])
     assert pg.can_act("new-agent", "execute", "mcp/github/create_pr") is False
 
     # Also test auto_propose in shadow mode for resources/read

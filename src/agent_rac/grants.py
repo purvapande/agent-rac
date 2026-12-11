@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import pyoxigraph
 from pydantic import BaseModel, Field
 
+from .decision_log import CandidateOutcome, DecisionRecord, SubjectDecision
 from .invariants import _BASE, GRAPH_IRI, run_all_invariants
 from .vocabulary import ActionTier, SensitivityLevel, action_satisfies, normalize_action
 
@@ -258,6 +259,10 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 def _iso(dt: datetime) -> str:
     return _ensure_utc(dt).isoformat()
+
+
+def _iso_opt(dt: datetime | None) -> str | None:
+    return _iso(dt) if dt is not None else None
 
 
 def _parse_dt(raw: str | None) -> datetime | None:
@@ -1850,6 +1855,17 @@ class GrantStore:
         t: datetime,
     ) -> str:
         """Return ``'allow'``, ``'approval_required'``, or ``'deny'`` for *subject* at *t*."""
+        return self._subject_decision_detail(subject, action, resource, t).decision
+
+    def _subject_decision_detail(
+        self,
+        subject: str,
+        action: ActionTier,
+        resource: str,
+        t: datetime,
+    ) -> SubjectDecision:
+        """Evaluate *subject* at *t* and keep every reason (see ``decision_log`` codes)."""
+        from . import decision_log as dl
         from .hierarchy import (
             ancestors_for_resource,
             can_inherit_from_parent,
@@ -1860,23 +1876,34 @@ class GrantStore:
         )
         from .invariants import _is_human_subject
 
+        subj_label = subject if isinstance(subject, str) else repr(subject)
+
+        def stop(code: str, detail: str) -> SubjectDecision:
+            return SubjectDecision(
+                subject=subj_label, decision="deny", rule=code, rule_detail=detail
+            )
+
         # C9/E4/E12: strict validation. Traversal (also percent-encoded, double-encoded or
         # fullwidth), empty segments, control/surrogate/format characters, and categories
         # that are not an exact lowercase known prefix are denied, never normalised.
         clean_res = validate_request_resource(resource)
         if clean_res is None or ".." in clean_res.split("/"):
-            return "deny"
+            return stop(dl.RULE_INVALID_RESOURCE, "Resource key failed strict validation")
 
         # E4: subjects carrying control/surrogate/format characters are denied outright
         # (never silently stripped into a different, valid subject).
         if not isinstance(subject, str) or any(
             unicodedata.category(ch) in ("Cc", "Cs", "Cf", "Co", "Cn", "Zl", "Zp") for ch in subject
         ):
-            return "deny"
+            return stop(
+                dl.RULE_INVALID_SUBJECT_CHARS,
+                "Subject contains control, surrogate or format characters",
+            )
         try:
             norm_subject = _normalize_subject(subject)
-        except (ValueError, TypeError, UnicodeError):
-            return "deny"
+        except (ValueError, TypeError, UnicodeError) as exc:
+            return stop(dl.RULE_INVALID_SUBJECT, f"Subject could not be normalised: {exc}")
+        subj_label = norm_subject
         # E8: agents can never write/delete/admin protected control-plane resources
         # (audit tables, rac_grants, approvals, revocations, signing_keys, permissions/*).
         if (
@@ -1884,48 +1911,94 @@ class GrantStore:
             and not _is_human_subject(norm_subject)
             and is_protected_control_plane(clean_res)
         ):
-            return "deny"
+            return stop(
+                dl.RULE_CONTROL_PLANE_PROTECTED,
+                f"Agents cannot {action.value} protected control-plane resource {clean_res}",
+            )
         require_signed, trusted_keys, max_ttl = self._graph._resolve_signature_policy()
         revoked_map: dict[str, datetime | None] = {}
         store_id: str | None = None
         if require_signed:
             if not trusted_keys:
-                return "deny"
+                return stop(
+                    dl.RULE_NO_TRUSTED_KEYS, "Signed approvals required but no trusted keys"
+                )
             store_id = self._graph.store_id
             srl_ok, revoked_map = self._verified_revoked_grant_map(trusted_keys)
             if not srl_ok:
-                return "deny"
+                return stop(
+                    dl.RULE_REVOCATION_LIST_UNVERIFIED,
+                    "Signed revocation list or its watermark could not be verified",
+                )
 
         ancestors = set(ancestors_for_resource(self._store, clean_res))
         declared_tool_mode = get_declared_tool_mode(self._store, clean_res)
         child_tool_mode = declared_tool_mode or get_tool_mode(self._store, clean_res)
         saw_allow = False
         saw_approval_required = False
+        candidates: list[CandidateOutcome] = []
+        matched: list[str] = []
+
+        def refuse(g: GrantNode, code: str, detail: str) -> None:
+            candidates.append(
+                CandidateOutcome(
+                    grant_id=g.grant_id, grant_resource=g.resource, code=code, detail=detail
+                )
+            )
 
         for g in self._hydrate_active_candidate_grants(norm_subject):
             if g.tampered and norm_subject in (g.all_subjects or [g.subject]):
                 # C13: an integrity failure on any of the subject's grants fails closed.
-                return "deny"
+                return SubjectDecision(
+                    subject=norm_subject,
+                    decision="deny",
+                    rule=dl.RULE_GRANT_TAMPERED,
+                    rule_detail=f"Grant {g.grant_id} failed integrity checks",
+                )
             if g.subject != norm_subject:
+                refuse(g, dl.CAND_SUBJECT_MISMATCH, f"Grant subject is {g.subject}")
                 continue
             if g.grant_id in revoked_map:
                 signed_revoked_at = revoked_map[g.grant_id]
                 if signed_revoked_at is None or t >= _ensure_utc(signed_revoked_at):
+                    refuse(
+                        g,
+                        dl.CAND_REVOKED,
+                        "In signed revocation list"
+                        + (f" since {signed_revoked_at.isoformat()}" if signed_revoked_at else ""),
+                    )
                     continue
             if not g.is_active_at(t):
+                refuse(
+                    g,
+                    dl.CAND_OUTSIDE_WINDOW,
+                    f"status={g.status.value} from={_iso_opt(g.effective_from)} "
+                    f"until={_iso_opt(g.effective_until)} revoked_at={_iso_opt(g.revoked_at)}",
+                )
                 continue
             if require_signed and (
                 g.approval_signed is False
                 or not g.verify_signature(trusted_keys, store_id=store_id)
             ):
+                refuse(
+                    g,
+                    dl.CAND_SIGNATURE_INVALID,
+                    "Approval unsigned" if g.approval_signed is False else "Signature did not verify",
+                )
                 continue
             if max_ttl is not None:
                 if g.approved_effective_until is None or g.effective_from is None:
+                    refuse(g, dl.CAND_TTL_EXCEEDED, "Grant has no signed start or end date")
                     continue
                 signed_duration = (
                     _ensure_utc(g.approved_effective_until) - _ensure_utc(g.effective_from)
                 ).total_seconds()
                 if signed_duration > max_ttl:
+                    refuse(
+                        g,
+                        dl.CAND_TTL_EXCEEDED,
+                        f"Signed duration {int(signed_duration)}s exceeds max {max_ttl}s",
+                    )
                     continue
 
             g_res = g.resource.strip()
@@ -1933,11 +2006,12 @@ class GrantStore:
             inherited_parent = g_res in ancestors and g_res != clean_res
 
             if not direct_or_wild and not inherited_parent:
+                refuse(g, dl.CAND_RESOURCE_NO_MATCH, f"{g_res} does not cover {clean_res}")
                 continue
 
             # Apply sensitivity-guarded inheritance & fail-closed MCP toolMode check
             if g_res != clean_res:
-                ok_inherit, _ = can_inherit_from_parent(
+                ok_inherit, why = can_inherit_from_parent(
                     g_res,
                     clean_res,
                     granted_action=g.action,
@@ -1945,6 +2019,7 @@ class GrantStore:
                     tool_mode_declared=(declared_tool_mode is not None),
                 )
                 if not ok_inherit:
+                    refuse(g, dl.CAND_INHERIT_REFUSED, why or "Inheritance refused")
                     continue
 
             # C2: For MCP server -> read-tool inheritance, ONLY an explicit `read` grant on the
@@ -1959,20 +2034,40 @@ class GrantStore:
             ):
                 pass
             elif not action_satisfies(g.action, action):
+                refuse(
+                    g,
+                    dl.CAND_ACTION_TOO_LOW,
+                    f"Grant allows {g_tier.value}, request needs {action.value}",
+                )
                 continue
 
             # C4: Never short-circuit on standing allow — scan all grants so a narrower
             # `require_human_approval` (Stop List) grant ALWAYS overrides a broader standing grant.
+            candidates.append(
+                CandidateOutcome(
+                    grant_id=g.grant_id,
+                    grant_resource=g.resource,
+                    code=dl.CAND_MATCHED,
+                    execution_mode=g.execution_mode.value,
+                )
+            )
+            matched.append(g.grant_id)
             if g.execution_mode == ExecutionMode.REQUIRE_HUMAN_APPROVAL:
                 saw_approval_required = True
             else:
                 saw_allow = True
 
-        if saw_approval_required:
-            return "approval_required"
-        if saw_allow:
-            return "allow"
-        return "deny"
+        if not candidates:
+            candidates.append(
+                CandidateOutcome(code=dl.CAND_NO_GRANTS, detail="Subject holds no candidate grant")
+            )
+        decision = "approval_required" if saw_approval_required else ("allow" if saw_allow else "deny")
+        return SubjectDecision(
+            subject=norm_subject,
+            decision=decision,
+            candidates=candidates,
+            matched_grants=matched,
+        )
 
     def _subject_has_grant_at(
         self,
@@ -1995,14 +2090,52 @@ class GrantStore:
         """Evaluate access returning ``'allow'``, ``'approval_required'``, or ``'deny'``.
 
         Malformed input (control characters, lone surrogates, invalid resource keys or
-        subjects) yields ``'deny'`` rather than an exception (E4).
+        subjects) yields ``'deny'`` rather than an exception (E4). Every call writes one
+        ``DecisionRecord`` to the decision log; use ``explain_access()`` to get it.
+        """
+        return self.explain_access(
+            agent, action, resource, on_behalf_of=on_behalf_of, at=at
+        ).decision
+
+    def explain_access(
+        self,
+        agent: str,
+        action: str | ActionTier,
+        resource: str,
+        *,
+        on_behalf_of: str | None = None,
+        at: datetime | None = None,
+    ) -> DecisionRecord:
+        """Evaluate access and return the full ``DecisionRecord`` (also written to the log).
+
+        The record is for operators and the audit log. Do not hand its reasons to agents;
+        give them ``record.decision_id`` only.
+
+        Raises ``DecisionLogUnavailableError`` when neither the log nor its backup spool
+        can be written: no decision is made without a record.
         """
         try:
-            return self._evaluate_access_unchecked(
+            record = self._explain_access_unchecked(
                 agent, action, resource, on_behalf_of=on_behalf_of, at=at
             )
-        except (ValueError, TypeError, UnicodeError):
-            return "deny"
+        except (ValueError, TypeError, UnicodeError) as exc:
+            record = DecisionRecord(
+                agent_id=agent if isinstance(agent, str) else repr(agent),
+                on_behalf_of=on_behalf_of if isinstance(on_behalf_of, str) else None,
+                action=action.value if isinstance(action, ActionTier) else str(action),
+                resource=resource if isinstance(resource, str) else repr(resource),
+                decision="deny",
+                decided_by="input_rejected",
+                rule="INPUT_REJECTED",
+                rule_detail=f"{type(exc).__name__}: {exc}"[:500],
+            )
+        log = getattr(self._graph, "decision_log", None)
+        if log is None:
+            from .decision_log import shared_decision_log
+
+            log = shared_decision_log()
+        log.write(record)
+        return record
 
     def _evaluate_access_unchecked(
         self,
@@ -2013,24 +2146,59 @@ class GrantStore:
         on_behalf_of: str | None,
         at: datetime | None,
     ) -> str:
+        return self._explain_access_unchecked(
+            agent, action, resource, on_behalf_of=on_behalf_of, at=at
+        ).decision
+
+    def _explain_access_unchecked(
+        self,
+        agent: str,
+        action: str | ActionTier,
+        resource: str,
+        *,
+        on_behalf_of: str | None,
+        at: datetime | None,
+    ) -> DecisionRecord:
         t = _ensure_utc(at or _utcnow())
         req_action = normalize_action(action)
-        agent_decision = self._subject_decision_at(agent, req_action, resource, t)
-        if agent_decision != "allow":
-            return agent_decision
-        if on_behalf_of is None:
-            return "allow"
+        require_signed, _keys, max_ttl = self._graph._resolve_signature_policy()
+        base: dict[str, Any] = {
+            "evaluated_at": t,
+            "agent_id": agent,
+            "on_behalf_of": on_behalf_of,
+            "action": req_action.value,
+            "resource": resource,
+            "policy": {"require_signed": bool(require_signed), "max_ttl_s": max_ttl},
+        }
+
+        def from_subject(
+            sd: SubjectDecision, decided_by: str, subjects: list[SubjectDecision], decision: str
+        ) -> DecisionRecord:
+            return DecisionRecord(
+                **base,
+                decision=decision,
+                decided_by=decided_by,
+                rule=sd.rule,
+                rule_detail=sd.rule_detail,
+                candidates=sd.candidates,
+                matched_grants=sd.matched_grants,
+                subjects=subjects,
+            )
+
+        agent_sd = self._subject_decision_detail(agent, req_action, resource, t)
+        if agent_sd.decision != "allow" or on_behalf_of is None:
+            return from_subject(agent_sd, "agent", [agent_sd], agent_sd.decision)
 
         user_subj = on_behalf_of if on_behalf_of.startswith("user:") else f"user:{on_behalf_of}"
-        user_decision = self._subject_decision_at(user_subj, req_action, resource, t)
-        if user_decision == "allow":
-            return "allow"
-        if user_decision == "approval_required":
-            return "approval_required"
+        user_sd = self._subject_decision_detail(user_subj, req_action, resource, t)
+        both = [agent_sd, user_sd]
+        if user_sd.decision in ("allow", "approval_required"):
+            return from_subject(user_sd, "user", both, user_sd.decision)
         try:
-            return "allow" if bool(self._graph.can(user_subj, req_action.value, resource)) else "deny"
+            fallback = "allow" if bool(self._graph.can(user_subj, req_action.value, resource)) else "deny"
         except ValueError:
-            return "deny"
+            fallback = "deny"
+        return from_subject(user_sd, "user_fallback_can", both, fallback)
 
     def can_act(
         self,

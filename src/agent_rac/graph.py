@@ -223,7 +223,13 @@ class PermissionGraph:
         max_approval_ttl_seconds: int | None = None,
         revocation_watermark_path: str | Path | None = None,
         store_id: str | None = None,
+        decision_log_path: str | Path | None = None,
+        decision_spool_path: str | Path | None = None,
+        decision_log: Any = None,
     ) -> None:
+        self._decision_log_path_arg = decision_log_path
+        self._decision_spool_path_arg = decision_spool_path
+        self._decision_log = decision_log
         self._store_path = store_path
         self._store_url = store_url
         self._audit_model = audit_model
@@ -1523,8 +1529,32 @@ class PermissionGraph:
     def evaluate_access(self, *args: Any, **kwargs: Any) -> str:
         return self.grant_store.evaluate_access(*args, **kwargs)
 
+    def explain_access(self, *args: Any, **kwargs: Any) -> Any:
+        """Evaluate access and return the full ``DecisionRecord`` (also written to the log)."""
+        return self.grant_store.explain_access(*args, **kwargs)
+
     def can_act(self, *args: Any, **kwargs: Any) -> bool:
         return self.grant_store.can_act(*args, **kwargs)
+
+    @property
+    def decision_log(self) -> Any:
+        """The always-on decision log (``decision_log.DecisionLog``) for this graph."""
+        log = self._decision_log
+        if log is None:
+            from .decision_log import shared_decision_log
+
+            log = shared_decision_log(
+                self._decision_log_path_arg, spool_path=self._decision_spool_path_arg
+            )
+            self._decision_log = log
+        return log
+
+    @decision_log.setter
+    def decision_log(self, log: Any) -> None:
+        if log is None:
+            msg = "The decision log is always on and cannot be set to None"
+            raise ValueError(msg)
+        self._decision_log = log
 
     def get_grant(self, grant_id: str) -> Any:
         return self.grant_store.get_grant(grant_id)

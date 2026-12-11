@@ -54,6 +54,8 @@ class TelemetryEvent(BaseModel):
             attrs["declared_action"] = event.declared_action
         if event.declared_resource is not None:
             attrs["declared_resource"] = event.declared_resource
+        if event.decision_id is not None:
+            attrs["decision_id"] = event.decision_id
 
         return cls(
             event_type="guard",
@@ -82,6 +84,8 @@ class TelemetryEvent(BaseModel):
             attrs["uri"] = event.uri
         if event.hidden_tools:
             attrs["hidden_tools"] = list(event.hidden_tools)
+        if event.decision_id is not None:
+            attrs["decision_id"] = event.decision_id
 
         return cls(
             event_type="mcp_proxy",

@@ -5,6 +5,16 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Decision records (`explain_access()`)**: every access evaluation builds a `DecisionRecord` with a whole-request stop code in `rule` (`INVALID_RESOURCE`, `INVALID_SUBJECT_CHARS`, `INVALID_SUBJECT`, `CONTROL_PLANE_PROTECTED`, `NO_TRUSTED_KEYS`, `REVOCATION_LIST_UNVERIFIED`, `GRANT_TAMPERED`, `INPUT_REJECTED`) or one entry per candidate grant in `candidates` (`SUBJECT_MISMATCH`, `REVOKED`, `OUTSIDE_WINDOW`, `SIGNATURE_INVALID`, `TTL_EXCEEDED`, `RESOURCE_NO_MATCH`, `INHERIT_REFUSED`, `ACTION_TOO_LOW`, `NO_GRANTS`), plus which subject decided. `evaluate_access()` and `can_act()` return the same values as before.
+- **Always-on decision log (`agent_rac.decision_log`)**: every evaluation and every auto-proposal outcome is written to a hash-chained JSONL log (default `~/.agent_rac/decisions.jsonl`, or `AGENT_RAC_DECISION_LOG_PATH`). It cannot be switched off and is never written into the permission graph. If the log cannot be written, records go to a hash-chained backup spool in the temp directory (`AGENT_RAC_DECISION_SPOOL_PATH`), an alert fires on first use, and the spool is verified and replayed automatically once the log works again. If the spool also fails, `DecisionLogUnavailableError` is raised and the log halts until `DecisionLog.resume()`.
+- **`decision_id` in responses**: `McpPolicyProxy` deny and approval-required errors carry `data.decision_id`; `AccessDeniedError.decision_id`, `GuardEvent.decision_id` and `McpProxyEvent.decision_id` are set. Reasons stay in the log and are never sent to the agent. Auto-proposed grants list the causing `decision_id` in `evidence`.
+
+### Changed
+- **`RacGuard` returns approval-required distinctly**: it raises `ApprovalRequiredError` (a subclass of `AccessDeniedError`) with event outcome `approval_required`, instead of a plain denial.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

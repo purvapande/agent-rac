@@ -10,6 +10,15 @@ import pytest
 from agent_rac.graph import PermissionGraph
 
 
+@pytest.fixture(autouse=True)
+def _isolated_decision_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Keep the always-on decision log and its spool inside each test's temp dir."""
+    log_dir = tmp_path / "decision_log"
+    monkeypatch.setenv("AGENT_RAC_DECISION_LOG_PATH", str(log_dir / "decisions.jsonl"))
+    monkeypatch.setenv("AGENT_RAC_DECISION_SPOOL_PATH", str(log_dir / "spool" / "decisions.spool.jsonl"))
+    yield log_dir
+
+
 @pytest.fixture
 def oxigraph_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """Point PermissionGraph at an isolated temporary embedded Oxigraph store."""

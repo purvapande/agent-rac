@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
 GuardMode = Literal["enforce", "shadow"]
-GuardOutcome = Literal["allow", "deny", "shadow_deny", "intent_mismatch"]
+GuardOutcome = Literal["allow", "deny", "approval_required", "shadow_deny", "intent_mismatch"]
 ResourceExtractor = Callable[[tuple[Any, ...], dict[str, Any]], tuple[str, str]]
 OnBehalfOfResolver = str | Callable[..., str | None] | None
 
@@ -58,12 +58,22 @@ class AccessDeniedError(PermissionError):
         action: str | None = None,
         resource: str | None = None,
         on_behalf_of: str | None = None,
+        decision_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.agent_id = agent_id
         self.action = action
         self.resource = resource
         self.on_behalf_of = on_behalf_of
+        self.decision_id = decision_id
+
+
+class ApprovalRequiredError(AccessDeniedError):
+    """Raised when the action needs a human sign-off rather than being forbidden.
+
+    Subclasses ``AccessDeniedError`` so existing ``except AccessDeniedError`` handlers keep
+    blocking the call.
+    """
 
 
 class IntentMismatchError(AccessDeniedError):
@@ -106,6 +116,7 @@ class GuardEvent(BaseModel):
     declared_resource: str | None = None
     function_name: str | None = None
     reason: str | None = None
+    decision_id: str | None = None
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -870,19 +881,50 @@ class RacGuard:
         *,
         on_behalf_of: str | None = None,
     ) -> bool:
-        if hasattr(self._graph, "can_act"):
-            return bool(
-                self._graph.can_act(
+        return self._decide(action, resource, on_behalf_of=on_behalf_of)[0] == "allow"
+
+    def _decide(
+        self,
+        action: str,
+        resource: str,
+        *,
+        on_behalf_of: str | None = None,
+    ) -> tuple[str, str | None]:
+        """Return ``(decision, decision_id)``; decision is allow, approval_required or deny."""
+        if hasattr(self._graph, "explain_access"):
+            record = self._graph.explain_access(
+                self.agent_id, action, resource, on_behalf_of=on_behalf_of
+            )
+            decision = str(record.decision)
+            did = getattr(record, "decision_id", None)
+        elif hasattr(self._graph, "evaluate_access"):
+            decision = str(
+                self._graph.evaluate_access(
+                    self.agent_id, action, resource, on_behalf_of=on_behalf_of
+                )
+            )
+            did = None
+        elif hasattr(self._graph, "can_act"):
+            decision = (
+                "allow"
+                if self._graph.can_act(
                     self.agent_id,
                     action,
                     resource,
                     on_behalf_of=on_behalf_of,
                 )
+                else "deny"
             )
-        if hasattr(self._graph, "can"):
-            return bool(self._graph.can(self.agent_id, action, resource))
-        msg = "graph must implement can_act() or can()"
-        raise TypeError(msg)
+            did = None
+        elif hasattr(self._graph, "can"):
+            decision = "allow" if self._graph.can(self.agent_id, action, resource) else "deny"
+            did = None
+        else:
+            msg = "graph must implement can_act() or can()"
+            raise TypeError(msg)
+        if decision not in ("allow", "approval_required", "deny"):
+            decision = "deny"
+        return decision, did
 
     def guard(
         self,
@@ -1008,11 +1050,21 @@ class RacGuard:
                     return call_kwargs
 
                 # 2. Graph authorization evaluation (ALL derived pairs must be permitted)
+                # Most restrictive wins: any deny beats approval_required, which beats allow.
                 denied_pair: tuple[str, str] | None = None
+                denied_id: str | None = None
+                approval_pair: tuple[str, str] | None = None
+                approval_id: str | None = None
                 for req_act, req_res in derived_pairs:
-                    if not self._check_graph(req_act, req_res, on_behalf_of=resolved_obo):
-                        denied_pair = (req_act, req_res)
+                    dec, did = self._decide(req_act, req_res, on_behalf_of=resolved_obo)
+                    if dec == "deny":
+                        denied_pair, denied_id = (req_act, req_res), did
                         break
+                    if dec == "approval_required" and approval_pair is None:
+                        approval_pair, approval_id = (req_act, req_res), did
+                needs_approval = denied_pair is None and approval_pair is not None
+                if needs_approval:
+                    denied_pair, denied_id = approval_pair, approval_id
 
                 if denied_pair is None:
                     event = GuardEvent(
@@ -1033,9 +1085,13 @@ class RacGuard:
                 derived_action, derived_resource = denied_pair
 
                 reason = (
-                    f"Agent {self.agent_id!r} denied {derived_action!r} on {derived_resource!r}"
-                    + (f" (on_behalf_of={resolved_obo!r})" if resolved_obo else "")
-                )
+                    (
+                        f"Agent {self.agent_id!r} denied {derived_action!r} on "
+                        f"{derived_resource!r}: human approval required"
+                    )
+                    if needs_approval
+                    else f"Agent {self.agent_id!r} denied {derived_action!r} on {derived_resource!r}"
+                ) + (f" (on_behalf_of={resolved_obo!r})" if resolved_obo else "")
                 if effective_mode == "shadow":
                     event = GuardEvent(
                         agent_id=self.agent_id,
@@ -1049,6 +1105,7 @@ class RacGuard:
                         declared_resource=norm_decl_resource,
                         function_name=fn.__name__,
                         reason=reason,
+                        decision_id=denied_id,
                     )
                     self._emit_event(event, hook_override=audit_hook)
                     logger.warning("RAC shadow denial: %s", reason)
@@ -1060,21 +1117,24 @@ class RacGuard:
                     resource=derived_resource,
                     on_behalf_of=resolved_obo,
                     mode="enforce",
-                    outcome="deny",
+                    outcome="approval_required" if needs_approval else "deny",
                     allowed=False,
                     declared_action=norm_decl_action,
                     declared_resource=norm_decl_resource,
                     function_name=fn.__name__,
                     reason=reason,
+                    decision_id=denied_id,
                 )
                 self._emit_event(event, hook_override=audit_hook)
-                logger.warning("RAC access denied: %s", reason)
-                raise AccessDeniedError(
+                logger.warning("RAC access %s: %s", event.outcome, reason)
+                err_cls = ApprovalRequiredError if needs_approval else AccessDeniedError
+                raise err_cls(
                     reason,
                     agent_id=self.agent_id,
                     action=derived_action,
                     resource=derived_resource,
                     on_behalf_of=resolved_obo,
+                    decision_id=denied_id,
                 )
 
             if inspect.iscoroutinefunction(fn):
@@ -1133,6 +1193,7 @@ def guard(
 
 __all__ = [
     "AccessDeniedError",
+    "ApprovalRequiredError",
     "GuardEvent",
     "GuardMode",
     "GuardOutcome",

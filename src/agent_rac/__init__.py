@@ -19,6 +19,13 @@ from .access_tuples import (
     set_parent,
 )
 from .audit import AuditEventType, write_audit_event
+from .decision_log import (
+    DecisionLog,
+    DecisionLogSpoolWarning,
+    DecisionLogUnavailableError,
+    DecisionRecord,
+    ProposalRecord,
+)
 from .exceptions import PermissionInvariantViolation
 from .grants import (
     ExecutionMode,
@@ -30,6 +37,7 @@ from .grants import (
 from .graph import PermissionGraph
 from .guard import (
     AccessDeniedError,
+    ApprovalRequiredError,
     GuardEvent,
     IntentMismatchError,
     RacGuard,
@@ -125,6 +133,7 @@ __all__ = [
     "VOCABULARY",
     "AccessDeniedError",
     "ActionTier",
+    "ApprovalRequiredError",
     "ApprovalSigner",
     "AuditEventType",
     "BoundaryScanResult",
@@ -133,6 +142,10 @@ __all__ = [
     "CapabilityTokenError",
     "CapabilityTokenPayload",
     "CategorySpec",
+    "DecisionLog",
+    "DecisionLogSpoolWarning",
+    "DecisionLogUnavailableError",
+    "DecisionRecord",
     "DiscoveredResource",
     "DiscoveryReport",
     "Ed25519Signer",
@@ -158,6 +171,7 @@ __all__ = [
     "PolicyDiff",
     "PolicySpec",
     "PolicyValidationError",
+    "ProposalRecord",
     "RacGuard",
     "Relation",
     "ResourceCategory",
