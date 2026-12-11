@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from .decision_log import CandidateOutcome, DecisionRecord, SubjectDecision
 from .invariants import _BASE, GRAPH_IRI, run_all_invariants
+from .row_scope import EffectiveScope, RowScope, RowScopeError, combine_scopes, parse_row_scope
 from .vocabulary import ActionTier, SensitivityLevel, action_satisfies, normalize_action
 
 if TYPE_CHECKING:
@@ -86,6 +87,11 @@ P_APPROVAL_SIGNED = f"{_GP}/approvalSigned"
 # Never read by evaluation; only shown to the human admin.
 P_RECOMMENDATION = f"{_GP}/recommendation"
 P_RECOMMENDATION_REASONS = f"{_GP}/recommendationReasons"
+# Row and column scope (JSON of ``RowScope.canonical()``). The proposer's value is kept as
+# requested; approval writes the effective (approved) value, which is the one enforced
+# and signed.
+P_ROW_SCOPE = f"{_GP}/rowScope"
+P_APPROVED_ROW_SCOPE = f"{_GP}/approvedRowScope"
 _REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
 P_REVOCATION_LIST_JSON = f"{_GP}/revocationListJson"
 
@@ -234,6 +240,8 @@ class GrantNode(BaseModel):
     requested_execution_mode: ExecutionMode | None = None
     recommendation: str | None = None
     recommendation_reasons: list[str] = Field(default_factory=list)
+    row_scope: RowScope | None = None
+    requested_row_scope: RowScope | None = None
     tampered: bool = False
     tamper_reasons: list[str] = Field(default_factory=list)
     all_subjects: list[str] = Field(default_factory=list)
@@ -269,6 +277,7 @@ class GrantNode(BaseModel):
             status=GrantStatus.APPROVED.value,
             store_id=store_id,
             execution_mode=self.execution_mode.value,
+            row_scope=self.row_scope.to_json() if self.row_scope is not None else None,
         )
         if verify_approval_signature(
             payload,
@@ -278,7 +287,7 @@ class GrantNode(BaseModel):
         ):
             return True
         # C14: Backwards compatibility for pre-execution_mode signed standing grants
-        if self.execution_mode == ExecutionMode.STANDING:
+        if self.execution_mode == ExecutionMode.STANDING and self.row_scope is None:
             legacy_payload = canonical_approval_payload(
                 grant_id=self.grant_id,
                 subject=self.subject,
@@ -301,6 +310,17 @@ class GrantNode(BaseModel):
                 key_id=self.approval_key_id,
             )
         return False
+
+    def scope_in_words(self) -> str | None:
+        """The permission in plain words, for example for the approval screen."""
+        if self.row_scope is None:
+            if self.resource.startswith("table/"):
+                return (
+                    f"may {self.action} {self.resource[6:]}, all rows, all columns "
+                    "(no row or column scope set)"
+                )
+            return None
+        return self.row_scope.describe(self.action, self.resource)
 
     def status_as_of(self, at: datetime) -> GrantStatus | None:
         """Return this grant's status at timestamp *at*, or None if not yet proposed."""
@@ -554,6 +574,35 @@ def _derive_sensitivity(
     return req_level.value if req_level.rank >= floor.rank else floor.value
 
 
+def _scope_refusal(
+    scope: EffectiveScope, on_behalf_of: str | None, columns: list[str] | None
+) -> tuple[str, str] | None:
+    """Return ``(code, detail)`` when a scoped table request must be refused, else None."""
+    from .row_scope import COLUMN_NOT_ALLOWED, ON_BEHALF_OF_REQUIRED
+
+    if scope.requires_person and not (on_behalf_of or "").strip():
+        return (
+            ON_BEHALF_OF_REQUIRED,
+            ("This permission covers only the rows of the person the agent works for, and "
+            "no verified person was given."),
+        )
+    if columns is not None and scope.columns is not None:
+        wanted = [str(c).strip().lower() for c in columns if str(c).strip()]
+        if "*" in wanted:
+            return (
+                COLUMN_NOT_ALLOWED,
+                "The request asks for every column; this permission lists only: "
+                + ", ".join(scope.columns),
+            )
+        hidden = sorted({c for c in wanted if not scope.allows_column(c)})
+        if hidden:
+            return (
+                COLUMN_NOT_ALLOWED,
+                "Columns not listed in the permission: " + ", ".join(hidden),
+            )
+    return None
+
+
 def _grant_iri(grant_id: str) -> str:
     cleaned = (grant_id or "").strip()
     if not cleaned or any(ch.isspace() or ch in '<>"{}|^`\\' for ch in cleaned):
@@ -627,6 +676,8 @@ _SINGLE_VALUED_PREDICATES = (
     P_REQUESTED_EXECUTION_MODE,
     P_SUPERSEDES,
     P_SUPERSEDED_BY,
+    P_ROW_SCOPE,
+    P_APPROVED_ROW_SCOPE,
 )
 _STATUS_VALUES = frozenset(s.value for s in GrantStatus)
 
@@ -648,6 +699,7 @@ def _hydrate_recommendation(
     action: str | None,
     resource: str | None,
     sensitivity: str | None,
+    row_scope: RowScope | None = None,
 ) -> tuple[str | None, list[str]]:
     """Advisory screening for a grant. For pending proposals the live rules are re-applied,
     so an edited store can make a recommendation stricter but never looser."""
@@ -670,7 +722,9 @@ def _hydrate_recommendation(
     if not pending or not subject or not action or not resource:
         return rec, reasons
     try:
-        live, live_reasons = assess_proposal(subject, action, resource, sensitivity=sensitivity)
+        live, live_reasons = assess_proposal(
+            subject, action, resource, sensitivity=sensitivity, row_scope=row_scope
+        )
     except Exception:  # noqa: BLE001 - advisory only
         return rec, reasons
     merged = stricter(rec or "review", live)
@@ -837,6 +891,33 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
     else:
         approval_signed = bool(first(P_APPROVAL_SIGNATURE))
 
+    def parse_scope(pred: str) -> RowScope | None:
+        raw = first(pred)
+        if raw is None:
+            return None
+        try:
+            return RowScope.from_json(raw)
+        except ValueError:
+            reasons.append(f"invalid value for {pred.rsplit('/', 1)[-1]}")
+            return None
+
+    req_scope = parse_scope(P_ROW_SCOPE)
+    app_scope = parse_scope(P_APPROVED_ROW_SCOPE)
+    if approved_at is not None:
+        if P_ROW_SCOPE in props and P_APPROVED_ROW_SCOPE not in props:
+            # Approval always writes the approved scope; a missing one means deletion.
+            reasons.append("approved grant missing approvedRowScope")
+        eff_scope = app_scope
+        if app_scope is not None and not app_scope.complete:
+            reasons.append("approved row scope has no link to a person")
+    else:
+        if P_APPROVED_ROW_SCOPE in props:
+            reasons.append("unapproved grant carries an approvedRowScope")
+        eff_scope = req_scope
+    if (req_scope is not None or app_scope is not None) and not resource.startswith("table/"):
+        reasons.append("row scope on a non-table resource")
+    tampered = bool(reasons)
+
     rec_val, rec_reasons = _hydrate_recommendation(
         first(P_RECOMMENDATION),
         first(P_RECOMMENDATION_REASONS),
@@ -845,6 +926,7 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
         action=action,
         resource=resource,
         sensitivity=sens,
+        row_scope=req_scope,
     )
 
     return GrantNode(
@@ -880,6 +962,8 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
         requested_execution_mode=mode_req,
         recommendation=rec_val,
         recommendation_reasons=rec_reasons,
+        row_scope=eff_scope,
+        requested_row_scope=req_scope,
         tampered=tampered,
         tamper_reasons=reasons,
         all_subjects=subjects,
@@ -1072,8 +1156,15 @@ class GrantStore:
         execution_mode: ExecutionMode | str = ExecutionMode.STANDING,
         recommendation: str | None = None,
         recommendation_reasons: list[str] | None = None,
+        row_scope: RowScope | dict[str, Any] | str | None = None,
+        table_security: dict[str, Any] | None = None,
     ) -> GrantNode:
         """Stage a new Grant Node with ``status='proposed'`` (never active until approved).
+
+        *row_scope* (table resources only) limits the rows and columns the agent may see;
+        see :mod:`agent_rac.row_scope`. *table_security* is what onboarding read from the
+        database catalog about the table (``{"row_security": bool}``); it only feeds the
+        advisory screening.
 
         The system screens every proposal and stores an advisory recommendation
         (``review``, ``reject`` or ``blocked``) with reasons for the human admin. A proposer
@@ -1158,6 +1249,10 @@ class GrantStore:
                 proposer=proposer,
             )
         self._enforce_proposal_limits(norm_subject, evidence=evidence, reasoning=reasoning)
+        scope = parse_row_scope(row_scope)
+        if scope is not None and not norm_resource.startswith("table/"):
+            msg = "row_scope applies only to table resources (table/<name>)"
+            raise RowScopeError(msg)
 
         # E14: these are only the proposer's *requested* values; approval never inherits them.
         risk = _coerce_risk_level(risk_level)
@@ -1231,6 +1326,12 @@ class GrantStore:
                     graph_node,
                 )
             )
+        if scope is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node, pyoxigraph.NamedNode(P_ROW_SCOPE), _lit(scope.to_json()), graph_node
+                )
+            )
 
         import json as _json
 
@@ -1248,6 +1349,8 @@ class GrantStore:
             existing_grants=existing_for_subject,
             proposer_recommendation=recommendation,
             proposer_reasons=[str(r)[:500] for r in (recommendation_reasons or [])][:6],
+            row_scope=scope,
+            table_security=table_security,
         )
         quads.append(
             pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_RECOMMENDATION), _lit(rec), graph_node)
@@ -1487,8 +1590,12 @@ class GrantStore:
         signer: Any = None,
         inherit_proposed_expiry: bool = False,
         acknowledge_recommendation: bool = False,
+        row_scope: RowScope | dict[str, Any] | str | None = None,
     ) -> GrantNode:
         """Approve a proposed grant (append-only, never deletes committed triples).
+
+        *row_scope* lets the approver set or change the row and column scope (for example
+        pick the link column); without it the requested scope is approved as shown.
 
         If screening recommended ``reject``, the approval still goes ahead (the human
         decides), and an ``approval_override`` record naming the approver and the reasons
@@ -1521,6 +1628,16 @@ class GrantStore:
         if existing.status != GrantStatus.PROPOSED:
             msg = f"Only proposed grants can be approved (current status: {existing.status.value})"
             raise ValueError(msg)
+        final_scope = parse_row_scope(row_scope) or existing.requested_row_scope
+        if final_scope is not None and not existing.resource.startswith("table/"):
+            msg = "row_scope applies only to table resources (table/<name>)"
+            raise RowScopeError(msg)
+        if final_scope is not None and not final_scope.complete:
+            msg = (
+                "Blocked: choose how a row links to a person before approving "
+                "(the database's own users, a column, or a link table)."
+            )
+            raise RowScopeError(msg)
 
         now = _ensure_utc(approved_at or _utcnow())
         if effective_from is not None:
@@ -1628,6 +1745,15 @@ class GrantStore:
                     g_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(eff_sens), graph_node
                 )
             )
+        if final_scope is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    g_node,
+                    pyoxigraph.NamedNode(P_APPROVED_ROW_SCOPE),
+                    _lit(final_scope.to_json()),
+                    graph_node,
+                )
+            )
         if eff_until is not None:
             quads.append(
                 pyoxigraph.Quad(
@@ -1661,6 +1787,7 @@ class GrantStore:
                 status=GrantStatus.APPROVED.value,
                 store_id=self._graph.store_id,
                 execution_mode=eff_exec_mode.value,
+                row_scope=final_scope.to_json() if final_scope is not None else None,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -1840,8 +1967,11 @@ class GrantStore:
         execution_mode: ExecutionMode | str | None = None,
         at: datetime | None = None,
         signer: Any = None,
+        row_scope: RowScope | dict[str, Any] | str | None = None,
     ) -> GrantNode:
         """Close *grant_id* and append a new approved Grant Node with ``supersedes`` link.
+
+        The row and column scope carries over unless *row_scope* replaces it.
 
         Never deletes any triples from the original grant node. If invariants fail
         on the replacement grant, both the close quads and the new node are rolled back.
@@ -1884,6 +2014,13 @@ class GrantStore:
         if not new_resource:
             msg = "resource must not be empty"
             raise ValueError(msg)
+        new_scope = parse_row_scope(row_scope) or existing.row_scope
+        if new_scope is not None and not new_resource.startswith("table/"):
+            msg = "row_scope applies only to table resources (table/<name>)"
+            raise RowScopeError(msg)
+        if new_scope is not None and not new_scope.complete:
+            msg = "Blocked: choose how a row links to a person before approving."
+            raise RowScopeError(msg)
         new_sens = _derive_sensitivity(
             new_resource,
             sensitivity if sensitivity is not None else existing.sensitivity,
@@ -2058,6 +2195,15 @@ class GrantStore:
                     new_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(new_sens), graph_node
                 )
             )
+        if new_scope is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    new_node,
+                    pyoxigraph.NamedNode(P_APPROVED_ROW_SCOPE),
+                    _lit(new_scope.to_json()),
+                    graph_node,
+                )
+            )
         quads.append(
             pyoxigraph.Quad(
                 new_node,
@@ -2091,6 +2237,7 @@ class GrantStore:
                 status=GrantStatus.APPROVED.value,
                 store_id=self._graph.store_id,
                 execution_mode=new_exec_mode.value,
+                row_scope=new_scope.to_json() if new_scope is not None else None,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -2599,6 +2746,7 @@ class GrantStore:
         *,
         on_behalf_of: str | None = None,
         at: datetime | None = None,
+        columns: list[str] | None = None,
     ) -> str:
         """Evaluate access returning ``'allow'``, ``'approval_required'``, or ``'deny'``.
 
@@ -2607,7 +2755,7 @@ class GrantStore:
         ``DecisionRecord`` to the decision log; use ``explain_access()`` to get it.
         """
         return self.explain_access(
-            agent, action, resource, on_behalf_of=on_behalf_of, at=at
+            agent, action, resource, on_behalf_of=on_behalf_of, at=at, columns=columns
         ).decision
 
     def explain_access(
@@ -2618,6 +2766,7 @@ class GrantStore:
         *,
         on_behalf_of: str | None = None,
         at: datetime | None = None,
+        columns: list[str] | None = None,
     ) -> DecisionRecord:
         """Evaluate access and return the full ``DecisionRecord`` (also written to the log).
 
@@ -2626,10 +2775,15 @@ class GrantStore:
 
         Raises ``DecisionLogUnavailableError`` when neither the log nor its backup spool
         can be written: no decision is made without a record.
+
+        For ``table/<name>`` resources, *columns* lists the columns the request touches
+        (``"*"`` for every column). When the matching grants carry a row and column scope,
+        the request is refused with ``ON_BEHALF_OF_REQUIRED`` if no person is given for a
+        person-scoped permission, and with ``COLUMN_NOT_ALLOWED`` if a column is not listed.
         """
         try:
             record = self._explain_access_unchecked(
-                agent, action, resource, on_behalf_of=on_behalf_of, at=at
+                agent, action, resource, on_behalf_of=on_behalf_of, at=at, columns=columns
             )
         except (ValueError, TypeError, UnicodeError) as exc:
             record = DecisionRecord(
@@ -2663,6 +2817,32 @@ class GrantStore:
             agent, action, resource, on_behalf_of=on_behalf_of, at=at
         ).decision
 
+    def effective_scope(self, grant_ids: list[str]) -> EffectiveScope:
+        """Combined row and column scope of the given (matching) grants."""
+        scopes: list[RowScope | None] = []
+        for gid in grant_ids:
+            g = self.get_grant(gid)
+            scopes.append(g.row_scope if g is not None else None)
+        return combine_scopes(scopes)
+
+    def scope_for(
+        self,
+        agent: str,
+        action: str | ActionTier,
+        resource: str,
+        *,
+        at: datetime | None = None,
+    ) -> EffectiveScope:
+        """Row and column scope that applies to *agent* doing *action* on *resource* now.
+
+        Used by the request check and the database session helper. Writes no decision.
+        """
+        t = _ensure_utc(at or _utcnow())
+        sd = self._subject_decision_detail(agent, normalize_action(action), resource, t)
+        if sd.decision == "deny":
+            return EffectiveScope()
+        return self.effective_scope(sd.matched_grants)
+
     def _explain_access_unchecked(
         self,
         agent: str,
@@ -2671,6 +2851,7 @@ class GrantStore:
         *,
         on_behalf_of: str | None,
         at: datetime | None,
+        columns: list[str] | None = None,
     ) -> DecisionRecord:
         t = _ensure_utc(at or _utcnow())
         req_action = normalize_action(action)
@@ -2699,12 +2880,48 @@ class GrantStore:
             )
 
         agent_sd = self._subject_decision_detail(agent, req_action, resource, t)
+        scope = EffectiveScope()
+        if agent_sd.decision in ("allow", "approval_required") and str(resource).startswith(
+            "table/"
+        ):
+            scope = self.effective_scope(agent_sd.matched_grants)
+            if scope.restricted:
+                base["scope"] = scope.model_dump(mode="json")
+                refusal = _scope_refusal(scope, on_behalf_of, columns)
+                if refusal is not None:
+                    code, detail = refusal
+                    return DecisionRecord(
+                        **base,
+                        decision="deny",
+                        decided_by="agent",
+                        rule=code,
+                        rule_detail=detail,
+                        candidates=agent_sd.candidates,
+                        matched_grants=agent_sd.matched_grants,
+                        subjects=[agent_sd],
+                    )
         if agent_sd.decision != "allow" or on_behalf_of is None:
             return from_subject(agent_sd, "agent", [agent_sd], agent_sd.decision)
 
         user_subj = on_behalf_of if on_behalf_of.startswith("user:") else f"user:{on_behalf_of}"
         user_sd = self._subject_decision_detail(user_subj, req_action, resource, t)
         both = [agent_sd, user_sd]
+        if scope.restricted and scope.requires_person:
+            # "Same rows as the person": the person's own row access lives in the customer's
+            # database (its users or the row rules Agent RAC writes), not in this store. The
+            # database returns only that person's rows, so the agent's grant decides here.
+            return DecisionRecord(
+                **base,
+                decision=agent_sd.decision,
+                decided_by="agent",
+                rule=agent_sd.rule,
+                rule_detail=(
+                    "Rows limited to the person the agent works for; enforced by the database."
+                ),
+                candidates=agent_sd.candidates,
+                matched_grants=agent_sd.matched_grants,
+                subjects=both,
+            )
         if user_sd.decision in ("allow", "approval_required"):
             return from_subject(user_sd, "user", both, user_sd.decision)
         try:

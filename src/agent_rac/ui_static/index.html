@@ -876,6 +876,8 @@
             <div class="grant-sub">
               ${g.reasoning ? `<div>${esc(g.reasoning)}</div>` : ''}
               <div>Requested: <code>${fmtTime(g.proposed_at)}</code> (waiting ${esc(ageSince(g.proposed_at))}) · Proposed by <code>${esc(g.proposed_by)}</code> · Start: <code>${g.effective_from ? fmtTime(g.effective_from) : 'Immediate'}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
+              ${g.scope_in_words ? `<div class="grant-scope" style="margin-top:4px;"><strong>What it can see:</strong> ${esc(g.scope_in_words)}</div>` : ''}
+              ${g.scope_complete === false ? linkPicker(g) : ''}
               ${recBanner}
             </div>
           </div>
@@ -1105,6 +1107,42 @@
       renderTree();
     }
 
+    // Shown when a "rows of the person" permission does not yet say how a row links to a
+    // person. Approval is blocked until the approver picks one.
+    function linkPicker(g) {
+      const id = esc(g.grant_id);
+      return `<div class="link-picker" data-grant-id="${id}" style="margin-top:6px;padding:6px 8px;border-radius:6px;border:1px solid rgba(245,158,11,0.45);font-size:12px;">
+        <strong>Choose how a row belongs to a person</strong> (required before approving)
+        <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+          <select class="sm lp-source">
+            <option value="column">A column on this table names the person</option>
+            <option value="link_table">A separate table links rows to people</option>
+            <option value="database_users">The database already knows its users</option>
+          </select>
+          <input class="sm lp-person-column" placeholder="person column, e.g. account_owner" style="font-size:12px;">
+          <input class="sm lp-link-table" placeholder="link table" style="font-size:12px;">
+          <input class="sm lp-link-row" placeholder="link: row column" style="font-size:12px;">
+          <input class="sm lp-link-person" placeholder="link: person column" style="font-size:12px;">
+          <input class="sm lp-row-key" placeholder="this table's key (default id)" style="font-size:12px;">
+        </div></div>`;
+    }
+
+    function chosenRowScope(g) {
+      if (!g || g.scope_complete !== false || !g.row_scope) return null;
+      const box = Array.from(document.querySelectorAll('.link-picker')).find(el => el.dataset.grantId === g.grant_id);
+      if (!box) return null;
+      const val = cls => (box.querySelector(cls)?.value || '').trim();
+      const scope = Object.assign({}, g.row_scope, { person_source: val('.lp-source') });
+      if (scope.person_source === 'column') scope.person_column = val('.lp-person-column');
+      if (scope.person_source === 'link_table') {
+        scope.link_table = val('.lp-link-table');
+        scope.link_row_column = val('.lp-link-row');
+        scope.link_person_column = val('.lp-link-person');
+        scope.row_key_column = val('.lp-row-key') || 'id';
+      }
+      return scope;
+    }
+
     async function approveGrant(id) {
       const ttlEl = Array.from(document.querySelectorAll('.grant-ttl-select')).find(el => el.dataset.grantId === id);
       const execEl = Array.from(document.querySelectorAll('.grant-exec-select')).find(el => el.dataset.grantId === id);
@@ -1118,6 +1156,8 @@
         showBanner('A permanent rule refuses this grant for an agent.', 'error');
         return;
       }
+      const scope = chosenRowScope(g);
+      if (scope) body.row_scope = scope;
       if (g && g.recommendation === 'reject') {
         const why = (g.recommendation_reasons || []).map(r => '- ' + r).join('\n');
         if (!window.confirm(`This proposal is flagged as not recommended:\n\n${why}\n\nApprove it anyway? This is recorded in the decision log under your name.`)) return;

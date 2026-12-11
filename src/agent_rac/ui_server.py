@@ -64,7 +64,11 @@ def _parse_iso_dt(raw: str | None) -> datetime | None:
 
 
 def _serialize_grant(g: GrantNode) -> dict[str, Any]:
-    return g.model_dump(mode="json")
+    out = g.model_dump(mode="json")
+    # Plain-words row and column scope for the dashboard (table permissions only).
+    out["scope_in_words"] = g.scope_in_words() if g.resource.startswith("table/") else None
+    out["scope_complete"] = g.row_scope.complete if g.row_scope is not None else None
+    return out
 
 
 def _validate_server_approver(approver_id: str) -> str:
@@ -299,6 +303,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 execution_mode=str(body.get("execution_mode") or "standing"),
                 effective_from=_parse_iso_dt(body.get("effective_from")),
                 effective_until=_parse_iso_dt(body.get("effective_until")),
+                row_scope=body.get("row_scope"),
+                table_security=body.get("table_security"),
             )
 
         def _effective_scan_root(self) -> Path | None:
@@ -617,6 +623,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                                     sensitivity=item.get("sensitivity"),
                                     evidence=item.get("evidence") or "onboarding-wizard",
                                     reasoning=item.get("reasoning"),
+                                    row_scope=item.get("row_scope"),
+                                    table_security=item.get("table_security"),
                                 )
                             except ProposalRefusedError as exc:
                                 refused.append(
@@ -720,6 +728,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             effective_until=_parse_iso_dt(body.get("effective_until")),
                             signer=state.approval_signer,
                             acknowledge_recommendation=acknowledged,
+                            row_scope=body.get("row_scope"),
                         )
                         self._send_json(_serialize_grant(node))
                         return
@@ -753,6 +762,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             reasoning=body.get("reasoning"),
                             execution_mode=_require_execution_mode(body),
                             signer=state.approval_signer,
+                            row_scope=body.get("row_scope"),
                         )
                         self._send_json(_serialize_grant(node))
                         return

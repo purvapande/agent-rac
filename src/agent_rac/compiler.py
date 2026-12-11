@@ -23,6 +23,7 @@ from typing import Any
 from .grants import ExecutionMode, GrantNode, _ensure_utc, _normalize_subject
 from .hierarchy import resource_sensitivity
 from .netsafety import is_public_egress_host
+from .row_scope import POLICY_PREFIX, RowScope, policy_name, quote_literal, row_predicate_sql
 from .vocabulary import VOCABULARY, ActionTier, SensitivityLevel, normalize_action
 
 _SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_$]*$")
@@ -175,6 +176,10 @@ def compile_postgres_grants(
     grants = _active_verified_grants(graph, agent_id, at=at)
 
     table_privs: dict[str, set[str]] = {}
+    # Column scope per table and privilege: None = every column (an unscoped or '*' grant).
+    table_cols: dict[str, dict[str, set[str] | None]] = {}
+    # Row rules per table: (grant, scope or None, tier) for every grant on a scoped table.
+    table_rules: dict[str, list[tuple[GrantNode, RowScope | None, ActionTier]]] = {}
     schemas_used: set[str] = {schema}
     for g in grants:
         cat = VOCABULARY.classify_resource(g.resource).name
@@ -194,12 +199,24 @@ def compile_postgres_grants(
             schemas_used.add(parsed[0])
         tier = normalize_action(g.action)
         privs = table_privs.setdefault(table_name, set())
+        added: set[str] = set()
         if tier.rank >= ActionTier.READ.rank:
-            privs.add("SELECT")
+            added.add("SELECT")
         if tier.rank >= ActionTier.WRITE.rank:
-            privs.update({"INSERT", "UPDATE"})
+            added.update({"INSERT", "UPDATE"})
         if tier.rank >= ActionTier.DELETE.rank:
-            privs.add("DELETE")
+            added.add("DELETE")
+        privs.update(added)
+        cols = table_cols.setdefault(table_name, {})
+        scope = getattr(g, "row_scope", None)
+        for priv in added:
+            if scope is None or scope.all_columns or priv == "DELETE":
+                cols[priv] = None
+            elif priv not in cols:
+                cols[priv] = set(scope.columns)
+            elif cols[priv] is not None:
+                cols[priv].update(scope.columns)  # type: ignore[union-attr]
+        table_rules.setdefault(table_name, []).append((g, scope, tier))
 
     safe_agent_comment = _sanitize_sql_comment(agent_id)
     lines = [
@@ -244,8 +261,23 @@ def compile_postgres_grants(
     for tbl in sorted(table_privs):
         q_tbl = _quote_pg_ident(tbl if "." in tbl else f"{schema}.{tbl}")
         ordered = [p for p in ("SELECT", "INSERT", "UPDATE", "DELETE") if p in table_privs[tbl]]
-        if ordered:
-            lines.append(f"GRANT {', '.join(ordered)} ON TABLE {q_tbl} TO {q_role};")
+        cols = table_cols.get(tbl, {})
+        whole = [p for p in ordered if cols.get(p) is None]
+        if whole:
+            lines.append(f"GRANT {', '.join(whole)} ON TABLE {q_tbl} TO {q_role};")
+        listed = [p for p in ordered if cols.get(p) is not None]
+        if listed:
+            # Only the listed columns; every other column (also ones added later) stays hidden.
+            parts = [
+                f"{p} ({', '.join(_quote_pg_ident(c) for c in sorted(cols[p] or ()))})"
+                for p in listed
+            ]
+            lines.append(f"GRANT {', '.join(parts)} ON TABLE {q_tbl} TO {q_role};")
+    for tbl in sorted(table_rules):
+        rules = table_rules[tbl]
+        if all(sc is None for _, sc, _ in rules):
+            continue  # no row scope on this table: table-level privileges only
+        lines.extend(_row_rule_lines(tbl if "." in tbl else f"{schema}.{tbl}", role, rules))
     lines.append(
         f"-- Defense-in-depth: explicitly ensure {q_role} cannot mutate audit_log if present"
     )
@@ -255,6 +287,91 @@ def compile_postgres_grants(
         "END IF; END $$;"
     )
     return "\n".join(lines) + "\n"
+
+
+def _row_rule_lines(
+    table: str,
+    role: str,
+    rules: list[tuple[GrantNode, RowScope | None, ActionTier]],
+) -> list[str]:
+    """Postgres row security for one table: one ``rac_*`` rule per grant of *role*.
+
+    Rules for the same role are OR-ed (permissive), matching how grants add up. A grant
+    made without a row scope gets an all-rows rule so it keeps working once row security
+    is on. Setup A (the database knows its users) gets no rule for this role: the agent
+    connects with the person's own key and the database's own rules decide.
+    """
+    q_tbl = _quote_pg_ident(table)
+    q_role = _quote_pg_ident(role)
+    nsp, _, rel = table.rpartition(".")
+    out = [
+        (f"-- Row rules for {_sanitize_sql_comment(table)}. Review before applying: switching on "
+        "row security hides every row from other non-owner roles that have no rule of their own."),
+        f"ALTER TABLE {q_tbl} ENABLE ROW LEVEL SECURITY;",
+        "DO $$ DECLARE p record; BEGIN",
+        (
+            "  FOR p IN SELECT policyname FROM pg_policies "
+            f"WHERE schemaname = {quote_literal(nsp)} AND tablename = {quote_literal(rel)} "
+            f"AND left(policyname, {len(POLICY_PREFIX)}) = {quote_literal(POLICY_PREFIX)} "
+            f"AND {quote_literal(role)} = ANY(roles) LOOP"
+        ),
+        f"    EXECUTE format('DROP POLICY %I ON {q_tbl}', p.policyname);",
+        "  END LOOP;",
+        "END $$;",
+    ]
+    for g, scope, tier in sorted(rules, key=lambda r: r[0].grant_id):
+        if scope is not None and scope.rows == "person" and scope.person_source == "database_users":
+            out.append(
+                f"-- Grant {_sanitize_sql_comment(g.grant_id)}: rows decided by the database's "
+                "own per-user rules; the agent connects with the person's own short-lived key."
+            )
+            continue
+        eff = scope or RowScope.model_validate({"rows": "all", "columns": ["*"]})
+        name = policy_name(g.grant_id, eff)
+        pred = row_predicate_sql(eff, table_ref=q_tbl)
+        if tier.rank >= ActionTier.WRITE.rank:
+            out.append(
+                f"CREATE POLICY {_quote_pg_ident(name)} ON {q_tbl} AS PERMISSIVE FOR ALL "
+                f"TO {q_role} USING ({pred}) WITH CHECK ({pred});"
+            )
+        else:
+            out.append(
+                f"CREATE POLICY {_quote_pg_ident(name)} ON {q_tbl} AS PERMISSIVE FOR SELECT "
+                f"TO {q_role} USING ({pred});"
+            )
+    return out
+
+
+def expected_row_rules(
+    graph: Any, agent_id: str, *, schema: str = "public", at: datetime | None = None
+) -> dict[str, list[str]]:
+    """``{"schema.table": [policy names]}`` that ``compile_postgres_grants`` writes for *agent_id*.
+
+    The database session helper checks these exist before running a query, so rules that
+    were never applied, or are older than the current permission, are refused.
+    """
+    out: dict[str, list[str]] = {}
+    by_table: dict[str, list[GrantNode]] = {}
+    for g in _active_verified_grants(graph, agent_id, at=at):
+        res = g.resource.strip()
+        if not res.startswith("table/") or "*" in res:
+            continue
+        name = res.split("/", 1)[1]
+        if _parse_pg_table_name(name) is None:
+            continue
+        by_table.setdefault(name if "." in name else f"{schema}.{name}", []).append(g)
+    for tbl, gs in by_table.items():
+        if all(getattr(g, "row_scope", None) is None for g in gs):
+            continue
+        names: list[str] = []
+        for g in gs:
+            sc = getattr(g, "row_scope", None)
+            if sc is not None and sc.rows == "person" and sc.person_source == "database_users":
+                continue
+            eff = sc or RowScope.model_validate({"rows": "all", "columns": ["*"]})
+            names.append(policy_name(g.grant_id, eff))
+        out[tbl.lower()] = sorted(names)
+    return out
 
 
 def compile_egress_allowlist(
@@ -441,4 +558,5 @@ __all__ = [
     "compile_egress_allowlist",
     "compile_policy",
     "compile_postgres_grants",
+    "expected_row_rules",
 ]

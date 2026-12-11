@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from .grants import GrantNode, GrantStatus, ProposalRefusedError, RiskLevel, proposer_for
 from .graph import PermissionGraph
 from .models import BoundaryScanResult
+from .screening import ADMIN_KEY_REASON, is_admin_key_name, is_admin_key_value
 from .vocabulary import (
     VOCABULARY,
     ActionTier,
@@ -1019,13 +1020,19 @@ class MultiSurfaceScanner:
             m = _ENV_LINE_RE.match(line)
             if m:
                 key = m.group(1)
+                value = line[m.end() :]
+                admin = is_admin_key_name(key) or is_admin_key_value(value)
+                reasoning = f"Secret/environment key '{key}' declared in {rel_path}"
+                if admin:
+                    reasoning += f" [ADMIN KEY: {ADMIN_KEY_REASON}]"
                 findings.append(
                     self._make_finding(
                         category=ResourceCategory.SECRET.value,
                         resource=f"secret/{key}",
                         action="read",
                         evidence=f"{rel_path}:{idx}",
-                        reasoning=f"Secret/environment key '{key}' declared in {rel_path}",
+                        flags=["admin_key"] if admin else None,
+                        reasoning=reasoning,
                     )
                 )
 
@@ -1182,6 +1189,10 @@ class MultiSurfaceScanner:
                             evidence=f.evidence,
                             reasoning=f.reasoning,
                             sensitivity=f.sensitivity,
+                            recommendation="reject" if "admin_key" in f.flags else None,
+                            recommendation_reasons=(
+                                [ADMIN_KEY_REASON] if "admin_key" in f.flags else None
+                            ),
                         )
                     except ProposalRefusedError as exc:
                         # Never permitted (permission system or protected table): not

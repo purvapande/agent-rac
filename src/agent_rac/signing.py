@@ -234,6 +234,7 @@ def canonical_approval_payload(
     store_id: str | None = None,
     execution_mode: str = "standing",
     include_execution_mode: bool = True,
+    row_scope: str | None = None,
 ) -> bytes:
     """Build the canonical, domain-separated byte payload signed for a grant approval."""
     obj: dict[str, str | None] = {
@@ -252,6 +253,9 @@ def canonical_approval_payload(
     }
     if include_execution_mode:
         obj["execution_mode"] = execution_mode
+    if row_scope is not None:
+        # Only scoped grants carry the key, so signatures made before row scope still verify.
+        obj["row_scope"] = row_scope
     encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return _DOMAIN_PREFIX + encoded
 

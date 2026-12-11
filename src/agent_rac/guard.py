@@ -36,6 +36,7 @@ from .netsafety import (
     is_unc_or_device_path,
     parse_http_url,
 )
+from .row_scope import LOGIN_NOT_VERIFIED, ON_BEHALF_OF_MISMATCH
 from .vocabulary import normalize_action
 
 logger = logging.getLogger(__name__)
@@ -760,6 +761,101 @@ def parse_sql_resources(raw: str) -> list[tuple[str, str]]:
     return results
 
 
+def _column_ref_parts(body: dict[str, Any]) -> list[str]:
+    parts: list[str] = []
+    for f in body.get("fields", []):
+        if not isinstance(f, dict):
+            continue
+        if "A_Star" in f:
+            parts.append("*")
+        elif isinstance(f.get("String"), dict):
+            parts.append(str(f["String"].get("sval", "")).lower())
+    return parts
+
+
+def parse_sql_columns(raw: str) -> dict[str, list[str]]:
+    """Columns a SQL statement touches, per ``table/<name>`` (``"*"`` = every column).
+
+    Fail-closed attribution for column scope checks: a column whose table is not named
+    (``SELECT amount FROM a JOIN b``) counts against every table in the statement, a bare
+    table or alias name (a whole-row reference such as ``row_to_json(t)``) and ``*`` count
+    as every column, and ``INSERT`` without a column list counts as every column. The
+    statement is validated by :func:`parse_sql_resources` first.
+    """
+    parse_sql_resources(raw)
+    sql, _tokens = _prepare_sql(raw)
+    tree = json.loads(_pg_parser.parse_sql_json(sql))
+    tables: dict[str, str] = {}  # alias or name -> resource
+    refs: list[list[str]] = []
+    targets: list[tuple[str, list[str] | None]] = []  # (resource, columns or None=all)
+
+    def resource_of(rv: dict[str, Any]) -> str | None:
+        try:
+            return f"table/{_sql_table_name(rv, raw)}"
+        except ValueError:
+            return None
+
+    def visit(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                visit(item)
+            return
+        if not isinstance(node, dict):
+            return
+        for kind, body in node.items():
+            if kind == "RangeVar" and isinstance(body, dict):
+                res = resource_of(body)
+                if res is not None:
+                    tables.setdefault(str(body.get("relname", "")).lower(), res)
+                    if body.get("schemaname"):
+                        tables.setdefault(
+                            f"{str(body['schemaname']).lower()}.{str(body['relname']).lower()}", res
+                        )
+                    alias = (body.get("alias") or {}).get("aliasname")
+                    if isinstance(alias, str):
+                        tables[alias.lower()] = res
+            elif kind == "ColumnRef" and isinstance(body, dict):
+                refs.append(_column_ref_parts(body))
+            elif kind in ("InsertStmt", "UpdateStmt") and isinstance(body, dict):
+                rel = body.get("relation")
+                res = resource_of(rel) if isinstance(rel, dict) else None
+                if res is not None:
+                    key = "cols" if kind == "InsertStmt" else "targetList"
+                    names = [
+                        str(t["ResTarget"].get("name", "")).lower()
+                        for t in body.get(key) or []
+                        if isinstance(t, dict) and isinstance(t.get("ResTarget"), dict)
+                        and t["ResTarget"].get("name")
+                    ]
+                    targets.append((res, names or None))
+            if isinstance(body, dict | list):
+                visit(body)
+            elif "relname" in node:
+                pass
+        if "relname" in node and "RangeVar" not in node:
+            res = resource_of(node)
+            if res is not None:
+                tables.setdefault(str(node.get("relname", "")).lower(), res)
+
+    visit(tree.get("stmts") or [])
+    all_tables = sorted(set(tables.values()))
+    out: dict[str, set[str]] = {t: set() for t in all_tables}
+    for parts in refs:
+        if not parts:
+            continue
+        col = parts[-1]
+        qual = ".".join(parts[:-1])
+        if len(parts) == 1 and col in tables:
+            out[tables[col]].add("*")  # whole-row reference to a table or alias
+            continue
+        owners = [tables[qual]] if qual and qual in tables else all_tables
+        for t in owners:
+            out.setdefault(t, set()).add(col)
+    for res, names in targets:
+        out.setdefault(res, set()).update(names if names is not None else ["*"])
+    return {t: sorted(c for c in cols if c) for t, cols in out.items()}
+
+
 def extract_sql_resource(
     arg_name: str = "query",
     *,
@@ -781,11 +877,16 @@ def extract_sql_resource(
             raise ValueError(msg)
         return parse_sql_resources(raw)
 
+    def _extract_columns(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, list[str]]:
+        raw = _extract_arg(args, kwargs, arg_name, arg_index)
+        return parse_sql_columns(raw)
+
     def _extractor(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[str, str]:
         pairs = _extract_all(args, kwargs)
         return pairs[0]
 
     _extractor._extract_all = _extract_all  # type: ignore[attr-defined]
+    _extractor._extract_columns = _extract_columns  # type: ignore[attr-defined]
     return _extractor
 
 
@@ -827,6 +928,34 @@ def _resolve_on_behalf_of(
     if len(sig.parameters) == 0:
         return resolver()
     return resolver(args, merged_kwargs)
+
+
+def _log_refusal(
+    graph: Any,
+    code: str,
+    detail: str,
+    *,
+    agent_id: str,
+    action: str,
+    resource: str,
+    on_behalf_of: str | None,
+) -> str:
+    """Write a deny ``DecisionRecord`` with rule *code*; return its decision ID."""
+    from .decision_log import DecisionRecord, shared_decision_log
+
+    record = DecisionRecord(
+        agent_id=agent_id,
+        on_behalf_of=on_behalf_of,
+        action=action,
+        resource=resource,
+        decision="deny",
+        decided_by="agent",
+        rule=code,
+        rule_detail=detail[:500],
+    )
+    log = getattr(graph, "decision_log", None) or shared_decision_log()
+    log.write(record)
+    return record.decision_id
 
 
 def _accepts_kwarg(sig: inspect.Signature, name: str) -> bool:
@@ -889,11 +1018,13 @@ class RacGuard:
         resource: str,
         *,
         on_behalf_of: str | None = None,
+        columns: list[str] | None = None,
     ) -> tuple[str, str | None]:
         """Return ``(decision, decision_id)``; decision is allow, approval_required or deny."""
         if hasattr(self._graph, "explain_access"):
+            extra: dict[str, Any] = {"columns": columns} if columns is not None else {}
             record = self._graph.explain_access(
-                self.agent_id, action, resource, on_behalf_of=on_behalf_of
+                self.agent_id, action, resource, on_behalf_of=on_behalf_of, **extra
             )
             decision = str(record.decision)
             did = getattr(record, "decision_id", None)
@@ -925,6 +1056,46 @@ class RacGuard:
         if decision not in ("allow", "approval_required", "deny"):
             decision = "deny"
         return decision, did
+
+    def _refuse_scope(
+        self,
+        code: str,
+        detail: str,
+        *,
+        action: str,
+        resource: str,
+        on_behalf_of: str | None,
+        function_name: str | None,
+        mode: GuardMode,
+        hook: Callable[[GuardEvent], Any] | None,
+    ) -> None:
+        """Write a refusal with *code* to the decision log, emit the event, raise in enforce."""
+        did = _log_refusal(
+            self._graph, code, detail, agent_id=self.agent_id, action=action,
+            resource=resource, on_behalf_of=on_behalf_of,
+        )
+        event = GuardEvent(
+            agent_id=self.agent_id,
+            action=action,
+            resource=resource,
+            on_behalf_of=on_behalf_of,
+            mode=mode,
+            outcome="deny" if mode == "enforce" else "shadow_deny",
+            allowed=mode != "enforce",
+            function_name=function_name,
+            reason=f"{code}: {detail}",
+            decision_id=did,
+        )
+        self._emit_event(event, hook_override=hook)
+        if mode == "enforce":
+            raise AccessDeniedError(
+                f"{code}: {detail}",
+                agent_id=self.agent_id,
+                action=action,
+                resource=resource,
+                on_behalf_of=on_behalf_of,
+                decision_id=did,
+            )
 
     def guard(
         self,
@@ -1001,7 +1172,46 @@ class RacGuard:
                     derived_pairs = [(static_action, static_resource)]
 
                 derived_action, derived_resource = derived_pairs[0]
-                resolved_obo = _resolve_on_behalf_of(obo_resolver, args, merged_kwargs)
+                try:
+                    resolved_obo = _resolve_on_behalf_of(obo_resolver, args, merged_kwargs)
+                except ValueError as exc:
+                    if getattr(exc, "code", None) != LOGIN_NOT_VERIFIED:
+                        raise
+                    self._refuse_scope(
+                        LOGIN_NOT_VERIFIED,
+                        f"The login could not be verified: {exc}",
+                        action=derived_action,
+                        resource=derived_resource,
+                        on_behalf_of=None,
+                        function_name=fn.__name__,
+                        mode=effective_mode,
+                        hook=audit_hook,
+                    )
+                    resolved_obo = None
+                columns_by_table: dict[str, list[str]] = {}
+                extract_columns = getattr(extractor, "_extract_columns", None)
+                if callable(extract_columns):
+                    columns_by_table = extract_columns(args, merged_kwargs)
+                claimed = merged_kwargs.get("on_behalf_of")
+                if (
+                    isinstance(claimed, str)
+                    and claimed.strip()
+                    and claimed.strip() != (resolved_obo or "")
+                ):
+                    # The person comes from the verified login, never from the agent's claim.
+                    self._refuse_scope(
+                        ON_BEHALF_OF_MISMATCH,
+                        f"The agent named {claimed.strip()!r} as the person it works for, which "
+                        f"differs from the verified login ({resolved_obo or 'none'}).",
+                        action=derived_action,
+                        resource=derived_resource,
+                        on_behalf_of=resolved_obo,
+                        function_name=fn.__name__,
+                        mode=effective_mode,
+                        hook=audit_hook,
+                    )
+                    if effective_mode == "enforce":
+                        return call_kwargs  # unreachable: _refuse_scope raised
 
                 # 1. Declared-intent cross-check (always runs before allow check)
                 norm_decl_action = (
@@ -1056,7 +1266,12 @@ class RacGuard:
                 approval_pair: tuple[str, str] | None = None
                 approval_id: str | None = None
                 for req_act, req_res in derived_pairs:
-                    dec, did = self._decide(req_act, req_res, on_behalf_of=resolved_obo)
+                    dec, did = self._decide(
+                        req_act,
+                        req_res,
+                        on_behalf_of=resolved_obo,
+                        columns=columns_by_table.get(req_res),
+                    )
                     if dec == "deny":
                         denied_pair, denied_id = (req_act, req_res), did
                         break

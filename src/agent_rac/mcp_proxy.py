@@ -48,11 +48,14 @@ from .decision_log import DecisionLogUnavailableError, ProposalRecord
 from .grants import PROPOSAL_ONBOARDING_RUN_REQUIRED as ONBOARDING_RUN_REQUIRED
 from .grants import ProposalRefusedError
 from .guard import (
+    _log_refusal,
     extract_file_resource,
     extract_http_resource,
     looks_like_sql,
+    parse_sql_columns,
     parse_sql_resources,
 )
+from .identity import LoginNotVerifiedError
 from .netsafety import (
     NETWORK_SCHEMES,
     file_uri_to_path,
@@ -60,6 +63,7 @@ from .netsafety import (
     looks_like_network_uri,
     parse_http_url,
 )
+from .row_scope import LOGIN_NOT_VERIFIED, ON_BEHALF_OF_MISMATCH
 from .tokens import CapabilityTokenError, TokenReplayCache, verify_capability_token
 from .vocabulary import normalize_action
 
@@ -866,6 +870,25 @@ def derive_argument_resources(
     return derived
 
 
+def derive_argument_columns(
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> dict[str, list[str]]:
+    """Columns per ``table/<name>`` touched by the SQL arguments (see ``parse_sql_columns``)."""
+    out: dict[str, set[str]] = {}
+    if not isinstance(arguments, dict):
+        return {}
+    sql_tool = _is_sql_tool(tool_name)
+    for key, val in _iter_arg_key_values(arguments):
+        if not isinstance(val, str) or key not in _ALL_SQL_ARG_KEYS:
+            continue
+        cleaned = val.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
+        if cleaned and (key in ("sql", "statement") or sql_tool or looks_like_sql(cleaned)):
+            for table, cols in parse_sql_columns(cleaned).items():
+                out.setdefault(table, set()).update(cols)
+    return {t: sorted(c) for t, c in out.items()}
+
+
 def _norm_action_str(action: str) -> str:
     try:
         return normalize_action(action).value
@@ -915,7 +938,11 @@ class McpPolicyProxy:
         audit_hook: Callable[[McpProxyEvent], Any] | None = None,
         allowed_passthrough_methods: Sequence[str] | None = None,
         token_replay_cache: TokenReplayCache | None = None,
+        login_verifier: Any = None,
     ) -> None:
+        """``login_verifier`` (an ``identity.OidcLoginVerifier``) proves who the agent works
+        for from ``_meta.rac_login``; with it, ``_meta.on_behalf_of`` is only a claim that must
+        match the verified person (``ON_BEHALF_OF_MISMATCH`` otherwise)."""
         if mode not in ("enforce", "shadow"):
             msg = f"Invalid proxy mode: {mode!r} (expected 'enforce' or 'shadow')"
             raise ValueError(msg)
@@ -935,6 +962,7 @@ class McpPolicyProxy:
         self.mode: ProxyMode = mode
         self.auto_propose = auto_propose
         self.on_behalf_of = on_behalf_of
+        self._login_verifier = login_verifier
         self._secret = secret
         self._require_token = require_token
         self._check_derived_resources = check_derived_resources
@@ -999,12 +1027,55 @@ class McpPolicyProxy:
         msg = "graph must implement can_act() or can()"
         raise TypeError(msg)
 
+    def _refuse_person(
+        self, msg: dict[str, Any], tool_name: str, obo: str | None, code: str, detail: str
+    ) -> dict[str, Any] | None:
+        did = _log_refusal(
+            self._graph,
+            code,
+            detail,
+            agent_id=self.agent_id,
+            action="execute",
+            resource=f"mcp/{self.server_name}/{tool_name}",
+            on_behalf_of=obo,
+        )
+        self._emit_event(
+            McpProxyEvent(
+                method="tools/call",
+                agent_id=self.agent_id,
+                server_name=self.server_name,
+                mode=self.mode,
+                outcome="shadow_deny" if self.mode == "shadow" else "deny",
+                allowed=False,
+                action="execute",
+                resource=f"mcp/{self.server_name}/{tool_name}",
+                tool_name=tool_name,
+                on_behalf_of=obo,
+                reason=f"{code}: {detail}",
+            )
+        )
+        if self.mode == "shadow":
+            return None
+        return _jsonrpc_error(
+            msg.get("id"),
+            code=ACCESS_DENIED_ERROR_CODE,
+            message="Access denied by Agent RAC",
+            data={
+                "agent": self.agent_id,
+                "action": "execute",
+                "resource": f"mcp/{self.server_name}/{tool_name}",
+                "reason": code,
+                "decision_id": did,
+            },
+        )
+
     def _evaluate_access(
         self,
         action: str,
         resource: str,
         *,
         on_behalf_of: str | None = None,
+        columns: list[str] | None = None,
     ) -> str:
         """Return ``'allow'``, ``'approval_required'`` or ``'deny'`` (fail closed on any error)."""
         if not any(hasattr(self._graph, m) for m in ("evaluate_access", "can_act", "can")):
@@ -1013,12 +1084,35 @@ class McpPolicyProxy:
         if self._unsafe_policy_input(action, resource, on_behalf_of):
             return "deny"
         try:
+            if (
+                on_behalf_of
+                and not getattr(self, "_obo_verified", True)
+                and resource.startswith("table/")
+                and hasattr(self._graph, "scope_for")
+                and self._graph.scope_for(self.agent_id, action, resource).requires_person
+            ):
+                # An unverified claim must not pick whose rows the agent sees.
+                did = _log_refusal(
+                    self._graph,
+                    LOGIN_NOT_VERIFIED,
+                    "The person the agent works for was claimed, not verified by a login.",
+                    agent_id=self.agent_id,
+                    action=action,
+                    resource=resource,
+                    on_behalf_of=on_behalf_of,
+                )
+                collected = _DECISIONS.get()
+                if collected is not None:
+                    collected.append(("deny", did))
+                return "deny"
             if hasattr(self._graph, "explain_access"):
+                extra: dict[str, Any] = {"columns": columns} if columns is not None else {}
                 record = self._graph.explain_access(
                     self.agent_id,
                     action,
                     resource,
                     on_behalf_of=on_behalf_of,
+                    **extra,
                 )
                 decision = str(record.decision)
                 collected = _DECISIONS.get()
@@ -1265,6 +1359,45 @@ class McpPolicyProxy:
             return msg["_meta"]
         return {}
 
+    def _resolve_person(
+        self, meta: dict[str, Any]
+    ) -> tuple[str | None, bool, tuple[str, str] | None]:
+        """Return ``(person, verified, refusal)`` for one call.
+
+        The person comes from the configured ``on_behalf_of`` or a verified login; a claim in
+        ``_meta.on_behalf_of`` that differs is refused. Without either, the claim is used as
+        before but is not verified, so person-scoped tables refuse it.
+        """
+        raw_claim = meta.get("on_behalf_of")
+        claim = raw_claim.strip() if isinstance(raw_claim, str) and raw_claim.strip() else None
+        if self._login_verifier is not None:
+            token = meta.get("rac_login")
+            if token is None:
+                if claim is not None:
+                    return None, False, (
+                        LOGIN_NOT_VERIFIED,
+                        "The agent named a person without a verified login (_meta.rac_login).",
+                    )
+                return None, False, None
+            try:
+                person = self._login_verifier.person(token)
+            except LoginNotVerifiedError as exc:
+                return None, False, (LOGIN_NOT_VERIFIED, str(exc))
+            if claim is not None and claim != person:
+                return person, True, (
+                    ON_BEHALF_OF_MISMATCH,
+                    f"The agent named {claim!r}, which differs from the verified login.",
+                )
+            return person, True, None
+        if self.on_behalf_of is not None:
+            if claim is not None and claim != self.on_behalf_of:
+                return self.on_behalf_of, True, (
+                    ON_BEHALF_OF_MISMATCH,
+                    f"The agent named {claim!r}, which differs from the configured person.",
+                )
+            return self.on_behalf_of, True, None
+        return claim, False, None
+
     def _resolve_on_behalf_of(self, meta: dict[str, Any]) -> str | None:
         # Never allow untrusted _meta.on_behalf_of to override a configured proxy on_behalf_of (B10)
         if self.on_behalf_of is not None:
@@ -1419,7 +1552,12 @@ class McpPolicyProxy:
         tool_name = raw_name.strip() if isinstance(raw_name, str) else ""
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         meta = self._extract_meta(msg)
-        obo = self._resolve_on_behalf_of(meta)
+        obo, obo_verified, person_refusal = self._resolve_person(meta)
+        self._obo_verified = obo_verified
+        if person_refusal is not None and not (
+            isinstance(raw_name, str) and _has_unsafe_chars(raw_name)
+        ):
+            return self._refuse_person(msg, tool_name, obo, *person_refusal)
 
         # Check the RAW name: str.strip() removes some controls (e.g. U+0085, U+001C) that the
         # upstream would still receive.
@@ -1556,8 +1694,23 @@ class McpPolicyProxy:
                     denied_pair = ("execute", primary_resource)
                     denied_decision = "deny"
                 else:
+                    cols_by_table: dict[str, list[str]] | None
+                    try:
+                        cols_by_table = derive_argument_columns(tool_name, arguments)
+                    except (ValueError, TypeError, RecursionError):
+                        cols_by_table = None  # fail closed: treat as every column
                     for req_action, req_resource in derived_pairs:
-                        dec = self._evaluate_access(req_action, req_resource, on_behalf_of=obo)
+                        req_cols = (
+                            cols_by_table.get(req_resource)
+                            if cols_by_table is not None
+                            else (["*"] if req_resource.startswith("table/") else None)
+                        )
+                        dec = self._evaluate_access(
+                            req_action,
+                            req_resource,
+                            on_behalf_of=obo,
+                            columns=req_cols,
+                        )
                         if _consider((_norm_action_str(req_action), req_resource), dec):
                             break
         if denied_pair is None and approval_pair is not None:
