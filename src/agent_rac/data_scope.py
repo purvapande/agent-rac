@@ -163,6 +163,8 @@ class DataScope(BaseModel):
     link: RowLink | None = None
     filter: RowFilter | None = None
     columns: list[str] | None = None
+    # "All columns" must be chosen on purpose; an empty list is never read as "all".
+    all_columns: bool = False
 
     @field_validator("columns")
     @classmethod
@@ -180,6 +182,12 @@ class DataScope(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> DataScope:
+        if self.columns is None and not self.all_columns:
+            msg = "List the columns this permission may use, or choose all columns on purpose"
+            raise ValueError(msg)
+        if self.columns is not None and self.all_columns:
+            msg = "Choose either listed columns or all columns, not both"
+            raise ValueError(msg)
         if self.rows == RowScope.FILTER and self.filter is None:
             msg = "A fixed-filter row scope needs a filter"
             raise ValueError(msg)
@@ -232,7 +240,7 @@ class DataScope(BaseModel):
         else:
             rows = f"only rows of the person it works for ({self.link.describe()})"
         if self.columns is None:
-            cols = "all columns"
+            cols = "all columns (chosen on purpose)"
         else:
             cols = f"columns: {', '.join(self.columns)} (every other column stays hidden)"
         return f"{rows}, {cols}"
@@ -255,7 +263,7 @@ def describe_permission(subject: str, action: str, resource: str, scope: DataSco
     verb = {"read": "read", "write": "read and write", "delete": "delete in"}.get(action, action)
     base = f"{subject} may {verb} {resource}"
     if scope is None:
-        return f"{base}, whole table (all rows, all columns)"
+        return f"{base}, whole table (all rows, all columns; made before row and column scope, needs review)"
     return f"{base}, {scope.describe()}"
 
 

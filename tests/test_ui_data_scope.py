@@ -130,7 +130,7 @@ def test_dashboard_has_scope_controls() -> None:
         "A link table lists who works on each row",
         "is one of",
         "Only these columns. Every other column stays hidden, including columns added later.",
-        "Whole table: every column, including sensitive ones",
+        "All columns, on purpose",
         "ROW_LINK_REQUIRED",
         "scope_summary",
         "data_scope",

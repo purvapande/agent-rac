@@ -156,6 +156,12 @@ def assess_proposal(
             )
         if rows in (None, "all") and sensitivity in ("confidential", "restricted", "secret"):
             flag("review", "This agent will see every customer's records.")
+        if data_scope is None:
+            flag(
+                "review",
+                "Whole table: every row and every column. Narrow it with a row and column "
+                "scope, or choose all columns on purpose.",
+            )
         if data_scope is not None and data_scope.missing_link():
             flag("review", "Choose how a row links to a person before approving.")
 

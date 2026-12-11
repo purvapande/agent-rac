@@ -385,7 +385,7 @@ def compile_postgres_grants(
         for gid, tier in whole_table_grants.get(tbl, []):
             q_tbl = _quote_pg_ident(tbl if "." in tbl else f"{schema}.{tbl}")
             policies.setdefault(tbl, []).append(
-                _all_rows_policy(row_rule_name(gid, DataScope()), q_tbl, tier, q_role)
+                _all_rows_policy(row_rule_name(gid, DataScope(all_columns=True)), q_tbl, tier, q_role)
             )
 
     safe_agent_comment = _sanitize_sql_comment(agent_id)

@@ -226,31 +226,31 @@ def test_scope_structure_rules() -> None:
     link = {"column": "account_owner"}
     flt = {"column": "region", "value": "EU"}
     with pytest.raises(ValidationError):
-        DataScope(rows="filter")  # filter rows without a filter
+        DataScope(all_columns=True, rows="filter")  # filter rows without a filter
     with pytest.raises(ValidationError):
-        DataScope(rows="all", filter=flt)
+        DataScope(all_columns=True, rows="all", filter=flt)
     with pytest.raises(ValidationError):
-        DataScope(rows="all", link=link)  # link only with person
+        DataScope(all_columns=True, rows="all", link=link)  # link only with person
     with pytest.raises(ValidationError):
-        DataScope(rows="filter", filter=flt, link=link)
+        DataScope(all_columns=True, rows="filter", filter=flt, link=link)
     with pytest.raises(ValidationError):
-        DataScope(rows="person", setup="A", link=link)  # setup A with link refused
+        DataScope(all_columns=True, rows="person", setup="A", link=link)  # setup A with link refused
     with pytest.raises(ValidationError):
         DataScope(columns=[])
     with pytest.raises(ValidationError):
         DataScope(rows="bogus")
     with pytest.raises(ValidationError):
         DataScope(rows="all", extra_field=1)
-    assert DataScope(rows="person", setup="B", link=link).missing_link() is False
-    assert DataScope(rows="person", setup="B").missing_link() is True
-    assert DataScope(rows="person", setup="A").missing_link() is False
+    assert DataScope(all_columns=True, rows="person", setup="B", link=link).missing_link() is False
+    assert DataScope(all_columns=True, rows="person", setup="B").missing_link() is True
+    assert DataScope(all_columns=True, rows="person", setup="A").missing_link() is False
 
 
 def test_columns_sorted_deduped_and_trimmed() -> None:
     s = DataScope(columns=["b", " a", "b", "c", "a"])
     assert s.columns == ["a", "b", "c"]
     assert s.allows_column("A") and not s.allows_column("d")
-    assert DataScope().allows_column("anything")
+    assert DataScope(all_columns=True).allows_column("anything")
 
 
 def test_to_json_and_digest_are_stable() -> None:
@@ -273,16 +273,18 @@ def test_to_json_and_digest_are_stable() -> None:
 
 
 def test_describe_each_rows_kind() -> None:
-    assert DataScope().describe() == "all rows, all columns"
+    assert DataScope(all_columns=True).describe() == "all rows, all columns (chosen on purpose)"
     flt = DataScope(rows="filter", filter={"column": "region", "value": "EU"}, columns=["id"])
     assert flt.describe() == (
         "only rows where region = EU, columns: id (every other column stays hidden)"
     )
-    assert DataScope(rows="person", setup="A").describe() == (
-        "only rows of the person it works for (the database's own user rules), all columns"
+    assert DataScope(all_columns=True, rows="person", setup="A").describe() == (
+        "only rows of the person it works for (the database's own user rules), "
+        "all columns (chosen on purpose)"
     )
-    assert DataScope(rows="person").describe() == (
-        "only rows of the person it works for (link not chosen yet), all columns"
+    assert DataScope(all_columns=True, rows="person").describe() == (
+        "only rows of the person it works for (link not chosen yet), "
+        "all columns (chosen on purpose)"
     )
     assert DataScope.model_validate(UPSELL).describe() == (
         "only rows of the person it works for (account_owner holds the person), "
@@ -487,7 +489,7 @@ def test_admin_key_fact_on_proposal_is_stored(oxigraph_tmp_path: Path) -> None:
     "scope",
     [
         DataScope.model_validate(UPSELL),
-        DataScope(rows="filter", filter={"column": "region", "value": "EU"}),
+        DataScope(all_columns=True, rows="filter", filter={"column": "region", "value": "EU"}),
     ],
 )
 def test_row_protection_off_with_person_or_filter_rejects(scope: DataScope) -> None:
@@ -509,7 +511,7 @@ def test_row_protection_off_with_all_rows_not_rejected() -> None:
         "read",
         "table/revenue",
         sensitivity="internal",
-        data_scope=DataScope(),
+        data_scope=DataScope(all_columns=True),
         onboarding_facts={"row_protection_off"},
     )
     assert rec == "review"
@@ -517,7 +519,7 @@ def test_row_protection_off_with_all_rows_not_rejected() -> None:
 
 
 @pytest.mark.parametrize("sens", ["confidential", "restricted"])
-@pytest.mark.parametrize("scope", [None, DataScope()])
+@pytest.mark.parametrize("scope", [None, DataScope(all_columns=True)])
 def test_all_rows_on_sensitive_table_is_flagged(sens: str, scope: DataScope | None) -> None:
     _rec, reasons = assess_proposal(AGENT, "read", "table/revenue", sensitivity=sens, data_scope=scope)
     assert "This agent will see every customer's records." in reasons
@@ -939,6 +941,7 @@ grants:
     data_scope:
       rows: filter
       filter: {column: region, op: in, value: [EU, UK]}
+      all_columns: true
 """,
         encoding="utf-8",
     )
@@ -977,3 +980,23 @@ grants:
     rev = next(g for g in exported2["grants"] if g["resource"] == "table/revenue")
     assert rev["status"] == "approved"
     assert rev["data_scope"]["link"] == {"column": "account_owner", "row_key": "id"}
+
+
+def test_all_columns_must_be_chosen_on_purpose() -> None:
+    with pytest.raises(ValueError, match="choose all columns on purpose"):
+        DataScope(rows="all")
+    with pytest.raises(ValueError, match="not both"):
+        DataScope(rows="all", columns=["id"], all_columns=True)
+    assert DataScope(rows="all", all_columns=True).allows_column("anything")
+
+
+def test_whole_table_proposal_is_flagged_for_review() -> None:
+    from agent_rac.screening import assess_proposal
+
+    rec, why = assess_proposal("agent:x", "read", "table/orders")
+    assert rec == "review"
+    assert any("Whole table: every row and every column" in r for r in why)
+    _rec2, why2 = assess_proposal(
+        "agent:x", "read", "table/orders", data_scope=DataScope(columns=["id"])
+    )
+    assert not any("Whole table" in r for r in why2)

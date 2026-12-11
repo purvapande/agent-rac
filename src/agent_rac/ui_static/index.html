@@ -1384,7 +1384,8 @@
         <div class="field"><label>Columns</label>
           <input id="${pfx}-columns" placeholder="id, status, total" data-input-action="scopeChanged" data-arg="${esc(pfx)}" style="${inp}" />
           <div style="font-size:11px;color:var(--muted);">Only these columns. Every other column stays hidden, including columns added later.</div>
-          <div id="${pfx}-columns-warn" class="banner warn hidden">Whole table: every column, including sensitive ones</div>
+          <label style="font-size:12px;"><input type="checkbox" id="${pfx}-all-columns" data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> All columns, on purpose</label>
+          <div id="${pfx}-columns-warn" class="banner warn hidden">All columns: every column, including sensitive ones and columns added later</div>
         </div>
       </div>`;
     }
@@ -1399,7 +1400,8 @@
       $('link-box').classList.toggle('hidden', !setupB);
       $('link-table-box').classList.toggle('hidden', !$('link-tbl').checked);
       $('link-column').classList.toggle('hidden', $('link-tbl').checked);
-      $('columns-warn').classList.toggle('hidden', $('columns').value.trim() !== '');
+      $('columns-warn').classList.toggle('hidden', !$('all-columns').checked);
+      $('columns').disabled = $('all-columns').checked;
     }
 
     function readScope(pfx, requireColumns) {
@@ -1407,13 +1409,13 @@
       if (!$('rows')) return null;
       const rows = $('rows').value;
       const cols = $('columns').value.split(',').map(c => c.trim()).filter(Boolean);
-      if (requireColumns && !cols.length && rows !== 'all') {
-        throw new Error('List the columns this permission may use (every other column stays hidden).');
+      const allCols = $('all-columns').checked;
+      if (!allCols && !cols.length) {
+        throw new Error('List the columns this permission may use, or tick "All columns, on purpose".');
       }
-      // All rows and every column is the old whole-table permission: send no scope.
-      if (rows === 'all' && !cols.length) return null;
       const scope = { rows };
-      if (cols.length) scope.columns = cols;
+      if (allCols) scope.all_columns = true;
+      else scope.columns = cols;
       if (rows === 'person') {
         scope.setup = $('setup-a').checked ? 'A' : 'B';
         if (scope.setup === 'B') {
@@ -1465,6 +1467,7 @@
         $('filter-value').value = Array.isArray(scope.filter.value) ? scope.filter.value.join(', ') : (scope.filter.value || '');
       }
       $('columns').value = (scope.columns || []).join(', ');
+      $('all-columns').checked = !!scope.all_columns;
       scopeChanged(pfx);
     }
 

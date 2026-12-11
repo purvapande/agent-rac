@@ -659,7 +659,10 @@ def export_graph_to_yaml(
                 entry["recommendation_reasons"] = list(g.recommendation_reasons)
         scope = g.data_scope or g.requested_data_scope
         if scope is not None:
-            entry["data_scope"] = scope.model_dump(mode="json", exclude_none=True)
+            dumped = scope.model_dump(mode="json", exclude_none=True)
+            if not dumped.get("all_columns"):
+                dumped.pop("all_columns", None)
+            entry["data_scope"] = dumped
         grants_out.append(entry)
 
     payload["grants"] = grants_out

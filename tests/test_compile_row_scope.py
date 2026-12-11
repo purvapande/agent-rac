@@ -35,6 +35,7 @@ LINK_TABLE = {
         "table_person_column": "member",
         "row_key": "id",
     },
+    "all_columns": True,
 }
 
 
@@ -166,7 +167,7 @@ def test_person_link_table_exists_and_column_limited_link_grant(
 )
 def test_filter_policies(oxigraph_tmp_path: Path, flt: dict[str, Any], expr: str) -> None:
     pg = PermissionGraph()
-    g = _approve(pg, "read", "table/revenue", {"rows": "filter", "filter": flt})
+    g = _approve(pg, "read", "table/revenue", {"rows": "filter", "all_columns": True, "filter": flt})
     ddl = _ddl(pg)
     assert 'ALTER TABLE "public"."revenue" ENABLE ROW LEVEL SECURITY;' in ddl
     assert (
@@ -178,7 +179,7 @@ def test_filter_policies(oxigraph_tmp_path: Path, flt: dict[str, Any], expr: str
 
 def test_filter_compiled_for_setup_a_too(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    scope = {"rows": "filter", "setup": "A", "filter": {"column": "region", "value": "EU"}}
+    scope = {"rows": "filter", "all_columns": True, "setup": "A", "filter": {"column": "region", "value": "EU"}}
     g = _approve(pg, "read", "table/revenue", scope)
     assert f'CREATE POLICY "{_rule(g)}"' in _ddl(pg)
 
@@ -199,7 +200,7 @@ def test_unscoped_grant_on_rls_table_keeps_all_rows(oxigraph_tmp_path: Path) -> 
     whole = _approve(pg, "read", "table/revenue")
     _approve(pg, "write", "table/revenue", UPSELL)
     ddl = _ddl(pg)
-    name = row_rule_name(whole.grant_id, DataScope())
+    name = row_rule_name(whole.grant_id, DataScope(all_columns=True))
     assert f'CREATE POLICY "{name}" ON "public"."revenue" AS PERMISSIVE FOR SELECT' in ddl
     assert f'"{name}" ON "public"."revenue" AS PERMISSIVE FOR SELECT TO "rac_upsell" USING (true);' in ddl
 
@@ -241,7 +242,7 @@ def test_stale_policy_drop_block_precedes_policies(oxigraph_tmp_path: Path) -> N
 def test_policies_sorted_and_deterministic(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     _approve(pg, "read", "table/revenue", UPSELL)
-    _approve(pg, "read", "table/revenue", {"rows": "filter", "filter": {"column": "r", "value": "x"}})
+    _approve(pg, "read", "table/revenue", {"rows": "filter", "all_columns": True, "filter": {"column": "r", "value": "x"}})
     _approve(pg, "read", "table/deals", LINK_TABLE)
     ddl = _ddl(pg)
     assert ddl == _ddl(pg)
