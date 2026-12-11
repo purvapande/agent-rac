@@ -57,6 +57,7 @@ RULE_INVALID_RESOURCE = "INVALID_RESOURCE"  # R1
 RULE_INVALID_SUBJECT_CHARS = "INVALID_SUBJECT_CHARS"  # R2
 RULE_INVALID_SUBJECT = "INVALID_SUBJECT"  # R3
 RULE_CONTROL_PLANE_PROTECTED = "CONTROL_PLANE_PROTECTED"  # R4
+RULE_PERMISSION_SYSTEM_PROTECTED = "PERMISSION_SYSTEM_PROTECTED"  # agents: no action at all
 RULE_NO_TRUSTED_KEYS = "NO_TRUSTED_KEYS"  # R5
 RULE_REVOCATION_LIST_UNVERIFIED = "REVOCATION_LIST_UNVERIFIED"  # R6
 RULE_GRANT_TAMPERED = "GRANT_TAMPERED"  # R7
@@ -67,6 +68,7 @@ RULE_CODES = (
     RULE_INVALID_SUBJECT_CHARS,
     RULE_INVALID_SUBJECT,
     RULE_CONTROL_PLANE_PROTECTED,
+    RULE_PERMISSION_SYSTEM_PROTECTED,
     RULE_NO_TRUSTED_KEYS,
     RULE_REVOCATION_LIST_UNVERIFIED,
     RULE_GRANT_TAMPERED,
@@ -490,6 +492,94 @@ class DecisionLog:
         return len(payloads)
 
 
+# Plain-language meaning of every code, for people reading a decision.
+CODE_DESCRIPTIONS: dict[str, str] = {
+    RULE_INVALID_RESOURCE: "The resource name was malformed or tried to escape its folder.",
+    RULE_INVALID_SUBJECT_CHARS: "The agent name contained hidden or control characters.",
+    RULE_INVALID_SUBJECT: "The agent name was empty or could not be read.",
+    RULE_CONTROL_PLANE_PROTECTED: "Agents may never change protected system tables.",
+    RULE_PERMISSION_SYSTEM_PROTECTED: "Agents may never touch the permission system itself.",
+    RULE_NO_TRUSTED_KEYS: "Signed approvals are required, but no trusted keys are set up.",
+    RULE_REVOCATION_LIST_UNVERIFIED: "The list of revoked grants could not be verified.",
+    RULE_GRANT_TAMPERED: "One of this agent's grants failed its integrity check.",
+    RULE_INPUT_REJECTED: "The request itself was malformed.",
+    CAND_SUBJECT_MISMATCH: "This grant belongs to someone else.",
+    CAND_REVOKED: "This grant was revoked.",
+    CAND_OUTSIDE_WINDOW: "This grant is not active now (expired, not started, or not approved).",
+    CAND_SIGNATURE_INVALID: "This grant's approval is unsigned or its signature is wrong.",
+    CAND_TTL_EXCEEDED: "This grant runs longer than the allowed maximum.",
+    CAND_RESOURCE_NO_MATCH: "This grant is for a different resource.",
+    CAND_INHERIT_REFUSED: "This grant is on a parent, and it does not pass down to this item.",
+    CAND_ACTION_TOO_LOW: "This grant allows less than the request needs.",
+    CAND_NO_GRANTS: "The agent holds no grants that could apply.",
+    CAND_MATCHED: "This grant matched.",
+}
+
+
+def search_records(
+    log: DecisionLog,
+    *,
+    decision_id: str | None = None,
+    agent_id: str | None = None,
+    decision: str | None = None,
+    record_type: str | None = None,
+) -> list[dict[str, Any]]:
+    """Records from the log and any spool not yet replayed, oldest first, filtered."""
+    _, main, _ = read_chain(log.path, hmac_key=log._key)
+    _, spooled, _ = read_chain(log.spool_path, hmac_key=log._key)
+    out: list[dict[str, Any]] = []
+    for rec in [*main, *({**r, "_in_spool": True} for r in spooled)]:
+        if decision_id is not None and rec.get("decision_id") != decision_id:
+            continue
+        if agent_id is not None and rec.get("agent_id") != agent_id:
+            continue
+        if decision is not None and rec.get("decision") != decision:
+            continue
+        if record_type is not None and rec.get("record_type") != record_type:
+            continue
+        out.append(rec)
+    return out
+
+
+def explain_text(records: list[dict[str, Any]]) -> str:
+    """Render one decision (and its linked proposal records) as plain text for a person."""
+    decisions = [r for r in records if r.get("record_type") == "decision"]
+    if not decisions:
+        return "No decision with that ID was found."
+    d = decisions[0]
+    lines = [
+        f"Decision {d.get('decision_id')}: {str(d.get('decision', '')).upper()}",
+        f"  When:     {d.get('timestamp')}",
+        f"  Agent:    {d.get('agent_id')}"
+        + (f" (acting for {d['on_behalf_of']})" if d.get("on_behalf_of") else ""),
+        f"  Request:  {d.get('action')} on {d.get('resource')}",
+        f"  Decided by: {d.get('decided_by')}",
+    ]
+    if d.get("_in_spool"):
+        lines.append("  Note: this record is still in the backup file, not yet in the main log.")
+    if d.get("rule"):
+        code = d["rule"]
+        lines.append(f"  Stopped by rule {code}: {CODE_DESCRIPTIONS.get(code, '')}")
+        if d.get("rule_detail"):
+            lines.append(f"    {d['rule_detail']}")
+    cands = d.get("candidates") or []
+    if cands:
+        lines.append("  Grants checked:")
+        for c in cands:
+            gid = c.get("grant_id") or "-"
+            code = c.get("code", "")
+            mode = f" [{c['execution_mode']}]" if c.get("execution_mode") else ""
+            lines.append(f"    {code:<20} grant {gid} on {c.get('grant_resource') or '-'}{mode}")
+            lines.append(f"      {CODE_DESCRIPTIONS.get(code, '')}")
+            if c.get("detail"):
+                lines.append(f"      {c['detail']}")
+    for p in records:
+        if p.get("record_type") == "proposal":
+            gid = f" grant {p['grant_id']}" if p.get("grant_id") else ""
+            lines.append(f"  Proposal: {p.get('status')} ({p.get('code')}){gid}")
+    return "\n".join(lines)
+
+
 _LOGS: dict[tuple[str, str], DecisionLog] = {}
 _LOGS_LOCK = threading.Lock()
 
@@ -511,6 +601,7 @@ def shared_decision_log(
 
 __all__ = [
     "CANDIDATE_CODES",
+    "CODE_DESCRIPTIONS",
     "RULE_CODES",
     "CandidateOutcome",
     "DecisionLog",
@@ -522,6 +613,8 @@ __all__ = [
     "SubjectDecision",
     "default_log_path",
     "default_spool_path",
+    "explain_text",
     "read_chain",
+    "search_records",
     "shared_decision_log",
 ]

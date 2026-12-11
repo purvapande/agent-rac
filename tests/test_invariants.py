@@ -72,18 +72,19 @@ def test_no_self_escalation_blocks_agent_writing_permissions_with_rollback(
     assert pg.can_act("rogue-bot", "write", "permissions/policy") is False
 
 
-def test_no_self_escalation_blocks_delete_and_admin_allows_read(
+def test_no_self_escalation_blocks_every_action_on_permissions(
     oxigraph_tmp_path: Path,
 ) -> None:
     pg = PermissionGraph()
 
-    # Read on permissions/* is allowed
-    g_read = pg.propose_grant("audit-bot", "read", "permissions/policy", proposed_by="scanner")
-    approved = pg.approve_grant(g_read.grant_id, "human:alice", execution_mode="standing")
+    # Agents may not even read the permission system (permanent rule, 2026-12-11).
+    # A human may.
+    g_human = pg.propose_grant("human:carol", "read", "permissions/policy", proposed_by="scanner")
+    approved = pg.approve_grant(g_human.grant_id, "human:alice", execution_mode="standing")
     assert approved.status == GrantStatus.APPROVED
 
-    # Delete and admin on permissions/* or resource/permissions are blocked
     for act, res in [
+        ("read", "permissions/policy"),
         ("delete", "permissions/policy"),
         ("admin", "permissions/*"),
         ("write", "resource/permissions/graph"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from datetime import datetime
@@ -591,6 +592,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_kg.set_defaults(func=_cmd_keygen)
 
     # rac compile
+    p_dec = subparsers.add_parser(
+        "decision",
+        help="Show why one access decision was made, by its decision ID (for people, not agents)",
+    )
+    p_dec.add_argument("decision_id", help="The decision ID an agent received, e.g. dec_...")
+    p_dec.add_argument("--log", default=None, help="Decision log path (default: standard path)")
+    p_dec.add_argument("--spool", default=None, help="Backup spool path (default: standard path)")
+    p_dec.add_argument("--json", action="store_true", help="Print the raw records as JSON")
+    p_dec.set_defaults(func=_cmd_decision)
+
+    p_decs = subparsers.add_parser(
+        "decisions", help="List recent access decisions from the decision log"
+    )
+    p_decs.add_argument("--agent", default=None, help="Only this agent (e.g. agent:analyst)")
+    p_decs.add_argument(
+        "--decision", choices=["allow", "approval_required", "deny"], default=None
+    )
+    p_decs.add_argument("--limit", type=int, default=50)
+    p_decs.add_argument("--log", default=None)
+    p_decs.add_argument("--spool", default=None)
+    p_decs.add_argument("--json", action="store_true")
+    p_decs.set_defaults(func=_cmd_decisions)
+
     p_comp = subparsers.add_parser(
         "compile",
         help="Compile active approved grants into native executor policies (postgres DDL, egress allowlist, docker mounts).",
@@ -622,6 +646,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.set_defaults(func=_cmd_compile)
 
     return parser
+
+
+def _open_decision_log(args: argparse.Namespace) -> Any:
+    from .decision_log import DecisionLog
+
+    return DecisionLog(args.log, spool_path=args.spool)
+
+
+def _cmd_decision(args: argparse.Namespace) -> int:
+    from .decision_log import explain_text, search_records
+
+    log = _open_decision_log(args)
+    records = search_records(log, decision_id=args.decision_id.strip())
+    ok, _, err = log.verify()
+    if args.json:
+        print(json.dumps({"log_verified": ok, "log_error": err, "records": records}, indent=2))
+    else:
+        print(explain_text(records))
+        if not ok:
+            print(f"WARNING: the decision log failed its integrity check: {err}")
+    if not any(r.get("record_type") == "decision" for r in records):
+        return 1
+    return 0 if ok else 3
+
+
+def _cmd_decisions(args: argparse.Namespace) -> int:
+    from .decision_log import search_records
+
+    log = _open_decision_log(args)
+    records = search_records(
+        log, agent_id=args.agent, decision=args.decision, record_type="decision"
+    )[-args.limit :]
+    if args.json:
+        print(json.dumps(records, indent=2))
+        return 0
+    for r in records:
+        codes = [r["rule"]] if r.get("rule") else [
+            c.get("code") for c in r.get("candidates") or [] if c.get("code") != "MATCHED"
+        ]
+        print(
+            f"{r.get('timestamp')}  {r.get('decision_id')}  {r.get('decision')!s:<17} "
+            f"{r.get('agent_id')}  {r.get('action')} {r.get('resource')}  {','.join(codes)}"
+        )
+    return 0
 
 
 def _cmd_compile(args: argparse.Namespace) -> int:

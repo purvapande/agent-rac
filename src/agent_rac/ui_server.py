@@ -50,6 +50,7 @@ from .onboarding import (
 _STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 _INDEX_HTML = _STATIC_DIR / "index.html"
 
+_DECISION_RE = re.compile(r"^/api/decisions/(dec_[A-Za-z0-9]{1,64})$")
 _GRANT_ACTION_RE = re.compile(r"^/api/grants/([^/]+)/(approve|reject|revoke|supersede|lineage)$")
 _SESSION_COOKIE = "rac_session"
 _DEFAULT_SESSION_TTL_SECONDS = 8 * 3600
@@ -355,6 +356,53 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"tree": tree, "roots": tree})
                     return
 
+                if path == "/api/decisions" or _DECISION_RE.match(path):
+                    from .decision_log import (
+                        CODE_DESCRIPTIONS,
+                        explain_text,
+                        search_records,
+                    )
+
+                    log = state.graph.decision_log
+                    ok_chain, _, chain_err = log.verify()
+                    dm = _DECISION_RE.match(path)
+                    if dm:
+                        recs = search_records(log, decision_id=dm.group(1))
+                        if not any(r.get("record_type") == "decision" for r in recs):
+                            self._send_json({"detail": "Decision not found"}, HTTPStatus.NOT_FOUND)
+                            return
+                        self._send_json(
+                            {
+                                "records": recs,
+                                "text": explain_text(recs),
+                                "descriptions": CODE_DESCRIPTIONS,
+                                "log_verified": ok_chain,
+                                "log_error": chain_err,
+                            }
+                        )
+                        return
+                    try:
+                        limit = max(1, min(int((qs.get("limit") or ["200"])[0]), 2000))
+                    except ValueError:
+                        limit = 200
+                    decision_filter = (qs.get("decision") or [None])[0] or None
+                    agent_filter = (qs.get("agent") or [None])[0] or None
+                    recs = search_records(
+                        log, agent_id=agent_filter, decision=decision_filter, record_type="decision"
+                    )[-limit:]
+                    recs.reverse()
+                    self._send_json(
+                        {
+                            "decisions": recs,
+                            "descriptions": CODE_DESCRIPTIONS,
+                            "log_verified": ok_chain,
+                            "log_error": chain_err,
+                            "spool_pending": log.spool_pending(),
+                            "halted": log.halted,
+                        }
+                    )
+                    return
+
                 if path == "/api/grants":
                     status_filter = (qs.get("status") or [None])[0]
                     subject_filter = (qs.get("subject") or [None])[0]
@@ -490,17 +538,21 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     resource = str(body["resource"])
                     on_behalf_of = body.get("on_behalf_of") or None
                     at_dt = _parse_iso_dt(body.get("at"))
-                    decision = state.graph.evaluate_access(
+                    record = state.graph.explain_access(
                         agent_id,
                         action,
                         resource,
                         on_behalf_of=on_behalf_of,
                         at=at_dt,
                     )
+                    decision = record.decision
                     self._send_json(
                         {
                             "allowed": decision == "allow",
                             "decision": decision,
+                            # The UI is for authenticated people, so the full reasons are shown.
+                            "decision_id": record.decision_id,
+                            "record": record.model_dump(mode="json"),
                             "agent_id": agent_id,
                             "action": action,
                             "resource": resource,
@@ -694,6 +746,10 @@ def create_ui_server(
         max_sessions=max_sessions,
     )
     handler_cls = create_ui_handler(state)
+    from .hierarchy import register_permission_system_host
+
+    # Agents may never browse or call the dashboard (browser automation included).
+    register_permission_system_host(host)
     server = LocalUiServer((host, port), handler_cls)
     server.auth_token = state.auth_token
     return server

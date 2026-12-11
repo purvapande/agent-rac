@@ -13,6 +13,11 @@ from agent_rac.graph import PermissionGraph
 @pytest.fixture(autouse=True)
 def _isolated_decision_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """Keep the always-on decision log and its spool inside each test's temp dir."""
+    from agent_rac import hierarchy
+
+    # Dashboard hosts are registered process-wide when a dashboard starts; isolate per test.
+    monkeypatch.setattr(hierarchy, "_PERMISSION_SYSTEM_HOSTS", set())
+    monkeypatch.delenv("AGENT_RAC_UI_HOSTS", raising=False)
     log_dir = tmp_path / "decision_log"
     monkeypatch.setenv("AGENT_RAC_DECISION_LOG_PATH", str(log_dir / "decisions.jsonl"))
     monkeypatch.setenv("AGENT_RAC_DECISION_SPOOL_PATH", str(log_dir / "spool" / "decisions.spool.jsonl"))

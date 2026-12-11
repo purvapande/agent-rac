@@ -633,7 +633,6 @@ def test_b14_benign_grants_still_allowed(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     for act, res in [
         ("read", "table/audit_log"),
-        ("read", "table/rac_grants"),
         ("write", "table/orders"),
         ("write", "table/public.invoices"),
         ("write", "table/orders_archive"),

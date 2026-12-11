@@ -644,7 +644,17 @@ def _self_escalation_grant_check(store: pyoxigraph.Store, g: dict[str, str]) -> 
             f"{approver!r} on grant for {subj!r}"
         )
         raise PermissionInvariantViolation(msg)
-    if _is_human_subject(subj) or not _is_write_or_above(act):
+    if _is_human_subject(subj):
+        return
+    from .hierarchy import is_permission_system_resource
+
+    if is_permission_system_resource(res):
+        msg = (
+            f"Invariant 'no-self-escalation' failed: subject {subj!r} cannot hold any "
+            f"access ({act!r}) to the permission system resource {res!r}"
+        )
+        raise PermissionInvariantViolation(msg)
+    if not _is_write_or_above(act):
         return
     for target in _expand_grant_resources(store, res):
         res_low = _norm_resource(target)
@@ -800,7 +810,9 @@ def _builtin_presets() -> tuple[InvariantSpec, ...]:
             check=_check_no_self_escalation,
             description=(
                 "No non-human subject may hold active write/delete/admin on permissions/* "
-                "(including wildcards) or be approved by a non-human approver."
+                "(including wildcards), any access to the permission system itself (rac_* "
+                "tables, key stores, decision log, Agent RAC files), or be approved by a "
+                "non-human approver."
             ),
             enabled=True,
             severity="block",

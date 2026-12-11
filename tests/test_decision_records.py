@@ -134,6 +134,20 @@ def test_rule_control_plane_protected(oxigraph_tmp_path: Path) -> None:
     assert rec.rule == dl.RULE_CONTROL_PLANE_PROTECTED
 
 
+@pytest.mark.parametrize(
+    "resource",
+    ["table/rac_grants", "table/signing_keys", "table/revocation_list", "table/decision_log"],
+)
+@pytest.mark.parametrize("action", ["read", "write", "execute"])
+def test_rule_permission_system_protected(
+    oxigraph_tmp_path: Path, resource: str, action: str
+) -> None:
+    pg = PermissionGraph()
+    rec = pg.explain_access("agent:a", action, resource)
+    assert rec.decision == "deny"
+    assert rec.rule == dl.RULE_PERMISSION_SYSTEM_PROTECTED
+
+
 def test_rule_no_trusted_keys(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph(require_signed_approvals=True)
     rec = pg.explain_access("agent:a", "read", "table/orders")
@@ -279,6 +293,7 @@ def test_every_code_is_covered_by_a_test() -> None:
         dl.RULE_INVALID_SUBJECT_CHARS,
         dl.RULE_INVALID_SUBJECT,
         dl.RULE_CONTROL_PLANE_PROTECTED,
+        dl.RULE_PERMISSION_SYSTEM_PROTECTED,
         dl.RULE_NO_TRUSTED_KEYS,
         dl.RULE_REVOCATION_LIST_UNVERIFIED,
         dl.RULE_GRANT_TAMPERED,
@@ -685,3 +700,274 @@ def test_log_path_env_is_respected(oxigraph_tmp_path: Path, _isolated_decision_l
     pg.evaluate_access("agent:a", "read", "table/orders")
     assert Path(os.environ[dl.ENV_DECISION_LOG_PATH]).is_file()
     assert pg.decision_log.path == _isolated_decision_log / "decisions.jsonl"
+
+
+# ── Permanent rule: agents cannot touch the permission system ────────────────
+
+
+def test_agents_cannot_read_permission_system_but_people_can(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    g = _approve(pg, "human:carol", "read", "table/rac_grants")
+    assert g.status.value == "approved"
+    assert pg.evaluate_access("human:carol", "read", "table/rac_grants") == "allow"
+    assert pg.explain_access("agent:a", "read", "table/rac_grants").rule == (
+        dl.RULE_PERMISSION_SYSTEM_PROTECTED
+    )
+
+
+def test_no_grant_can_open_the_permission_system_to_an_agent(oxigraph_tmp_path: Path) -> None:
+    from agent_rac.exceptions import PermissionInvariantViolation
+
+    pg = PermissionGraph()
+    for res in ("permissions/graph", "table/rac_grants", "code/home/u/.agent_rac/decisions.jsonl"):
+        p = pg.propose_grant("agent:a", "read", res, proposed_by="scanner")
+        with pytest.raises(PermissionInvariantViolation, match="permission system"):
+            pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
+
+
+def test_business_audit_table_keeps_old_rule(oxigraph_tmp_path: Path) -> None:
+    # A business audit table is not the permission system: agents may read, never write.
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/audit_log")
+    assert pg.evaluate_access("agent:a", "read", "table/audit_log") == "allow"
+    assert pg.explain_access("agent:a", "write", "table/audit_log").rule == (
+        dl.RULE_CONTROL_PLANE_PROTECTED
+    )
+
+
+def _file_tool(rac: RacGuard) -> Any:
+    from agent_rac.guard import extract_file_resource
+
+    @rac.guard(extractor=extract_file_resource("path", "read"))
+    def read_file(path: str) -> str:
+        return Path(path).read_text(encoding="utf-8")
+
+    return read_file
+
+
+def test_agent_cannot_read_decision_log_or_spool_even_with_broad_grant(
+    oxigraph_tmp_path: Path, tmp_path: Path
+) -> None:
+    log = DecisionLog(tmp_path / "logs" / "decisions.jsonl", spool_path=tmp_path / "sp" / "s.jsonl")
+    pg = PermissionGraph(decision_log=log)
+    _approve(pg, "agent:a", "read", "code/*")
+    read_file = _file_tool(RacGuard(pg, "agent:a"))
+
+    ordinary = tmp_path / "notes.txt"
+    ordinary.write_text("hello", encoding="utf-8")
+    assert read_file(str(ordinary)) == "hello"  # the broad grant works for normal files
+
+    assert log.path.is_file()
+    with pytest.raises(AccessDeniedError) as exc_info:
+        read_file(str(log.path))
+    rec = _logged(pg, exc_info.value.decision_id)
+    assert rec["rule"] == dl.RULE_PERMISSION_SYSTEM_PROTECTED
+
+    log.spool_path.parent.mkdir(parents=True)
+    log.spool_path.write_text("", encoding="utf-8")
+    with pytest.raises(AccessDeniedError):
+        read_file(str(log.spool_path))
+
+
+def test_agent_cannot_read_store_or_watermark_files(
+    oxigraph_tmp_path: Path, tmp_path: Path
+) -> None:
+    pg = PermissionGraph(revocation_watermark_path=tmp_path / "wm")
+    _approve(pg, "agent:a", "read", "code/*")
+    read_file = _file_tool(RacGuard(pg, "agent:a"))
+    (tmp_path / "wm").write_text("0", encoding="utf-8")
+    with pytest.raises(AccessDeniedError):
+        read_file(str(tmp_path / "wm"))
+    store_file = next(p for p in oxigraph_tmp_path.rglob("*") if p.is_file())
+    with pytest.raises(AccessDeniedError):
+        read_file(str(store_file))
+
+
+def test_agent_rac_folder_is_protected_by_name(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "code/*")
+    rec = pg.explain_access("agent:a", "read", "code/home/someone/.agent_rac/keys.json")
+    assert rec.rule == dl.RULE_PERMISSION_SYSTEM_PROTECTED
+    assert pg.evaluate_access("agent:a", "read", "code/src/rac-utils.py") == "allow"
+
+
+# ── People can look a decision up: command line ──────────────────────────────
+
+
+def test_cli_decision_lookup(
+    oxigraph_tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agent_rac.cli import main as cli_main
+
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "read", "table/orders")
+    rec = pg.explain_access("agent:a", "write", "table/orders")
+    capsys.readouterr()
+
+    assert cli_main(["decision", rec.decision_id]) == 0
+    out = capsys.readouterr().out
+    assert rec.decision_id in out
+    assert "DENY" in out
+    assert dl.CAND_ACTION_TOO_LOW in out
+    assert dl.CODE_DESCRIPTIONS[dl.CAND_ACTION_TOO_LOW] in out
+
+    assert cli_main(["decision", rec.decision_id, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["log_verified"] is True
+    assert payload["records"][0]["decision_id"] == rec.decision_id
+
+    assert cli_main(["decision", "dec_doesnotexist"]) == 1
+    assert "No decision" in capsys.readouterr().out
+
+
+def test_cli_decision_finds_records_still_in_spool(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agent_rac.cli import main as cli_main
+
+    blocked = _broken_dir(tmp_path, "blocked")
+    spool = tmp_path / "sp" / "s.jsonl"
+    log = DecisionLog(blocked, spool_path=spool)
+    with pytest.warns(DecisionLogSpoolWarning):
+        log.write({"record_type": "decision", "decision": "deny", "decision_id": "dec_abc"})
+    assert cli_main(["decision", "dec_abc", "--log", str(blocked), "--spool", str(spool)]) == 0
+    assert "backup file" in capsys.readouterr().out
+
+
+def test_cli_decisions_list(oxigraph_tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from agent_rac.cli import main as cli_main
+
+    pg = PermissionGraph()
+    pg.evaluate_access("agent:a", "read", "table/orders")
+    pg.evaluate_access("agent:b", "read", "table/orders")
+    capsys.readouterr()
+    assert cli_main(["decisions", "--agent", "agent:a"]) == 0
+    out = capsys.readouterr().out
+    assert "agent:a" in out and "agent:b" not in out
+    assert dl.CAND_NO_GRANTS in out
+
+
+# ── People can look a decision up: dashboard ─────────────────────────────────
+
+
+@pytest.fixture
+def ui(oxigraph_tmp_path: Path) -> Any:
+    import threading
+
+    import httpx
+
+    from agent_rac.ui_server import create_ui_server
+
+    graph = PermissionGraph(store_path=oxigraph_tmp_path)
+    server = create_ui_server(graph, host="127.0.0.1", port=0, approver_id="human:alice")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with httpx.Client(
+            base_url=base, headers={"X-RAC-Token": server.auth_token}, timeout=5.0
+        ) as client:
+            yield client, graph, base
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_ui_lists_and_explains_decisions(ui: Any) -> None:
+    client, graph, _ = ui
+    _approve(graph, "agent:a", "read", "table/orders")
+    rec = graph.explain_access("agent:a", "write", "table/orders")
+
+    data = client.get("/api/decisions", params={"agent": "agent:a"}).json()
+    assert data["log_verified"] is True
+    assert data["decisions"][0]["decision_id"] == rec.decision_id
+    assert dl.CAND_ACTION_TOO_LOW in data["descriptions"]
+
+    one = client.get(f"/api/decisions/{rec.decision_id}").json()
+    assert one["records"][0]["candidates"][0]["code"] == dl.CAND_ACTION_TOO_LOW
+    assert "DENY" in one["text"]
+    assert client.get("/api/decisions/dec_missing").status_code == 404
+    assert client.get("/api/decisions/not-an-id").status_code == 404
+
+
+def test_ui_decisions_require_login(ui: Any) -> None:
+    import httpx
+
+    _, _, base = ui
+    with httpx.Client(base_url=base, timeout=5.0) as anon:
+        assert anon.get("/api/decisions").status_code in (401, 403)
+
+
+def test_ui_simulator_shows_reasons(ui: Any) -> None:
+    client, graph, _ = ui
+    _approve(graph, "agent:a", "read", "table/orders")
+    res = client.post(
+        "/api/simulate",
+        json={"agent_id": "agent:a", "action": "write", "resource": "table/orders"},
+    ).json()
+    assert res["decision"] == "deny"
+    assert res["decision_id"].startswith("dec_")
+    assert res["record"]["candidates"][0]["code"] == dl.CAND_ACTION_TOO_LOW
+
+
+def test_ui_page_has_decisions_tab(ui: Any) -> None:
+    client, _, _ = ui
+    html = client.get("/").text
+    assert 'data-tab="decisions"' in html
+    assert "showDecision" in html
+
+
+# ── Browser automation cannot reach the permission system ────────────────────
+
+
+def test_dashboard_host_is_blocked_for_agents(
+    oxigraph_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_rac import hierarchy
+
+    monkeypatch.setattr(hierarchy, "_PERMISSION_SYSTEM_HOSTS", set())
+    monkeypatch.setenv("AGENT_RAC_UI_HOSTS", "rac.example.com")
+    pg = PermissionGraph()
+    _approve(pg, "agent:a", "execute", "api/*")
+    assert pg.evaluate_access("agent:a", "execute", "api/shop.example.com") == "allow"
+    rec = pg.explain_access("agent:a", "execute", "api/rac.example.com")
+    assert rec.rule == dl.RULE_PERMISSION_SYSTEM_PROTECTED
+    # People can still use the dashboard.
+    _approve(pg, "human:carol", "execute", "api/rac.example.com")
+    assert pg.evaluate_access("human:carol", "execute", "api/rac.example.com") == "allow"
+
+
+def test_starting_dashboard_registers_its_host(ui: Any) -> None:
+    from agent_rac.hierarchy import is_permission_system_resource
+
+    assert is_permission_system_resource("api/127.0.0.1")
+    assert is_permission_system_resource("api/localhost")
+
+
+def test_browser_tool_cannot_open_dashboard_even_if_internal_hosts_allowed(
+    ui: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A browser tool call through the proxy that targets the dashboard is refused."""
+    _client, graph, base = ui
+    _approve(graph, "agent:a", "execute", "mcp/browser/*")
+    _approve(graph, "agent:a", "execute", "api/*")
+    proxy = McpPolicyProxy(graph, _MockServer(), agent_id="agent:a", server_name="browser")
+    for url in (base, f"{base}/api/grants", "http://localhost:8787/"):
+        resp = proxy.handle_message(_tool_call("browser_navigate", {"url": url}))
+        assert resp is not None and "error" in resp, url
+        assert resp["error"]["code"] == ACCESS_DENIED_ERROR_CODE
+    # Even when this agent's tools may reach internal hosts, the dashboard stays blocked.
+    from agent_rac.guard import extract_http_resource
+
+    rac = RacGuard(graph, "agent:a")
+
+    @rac.guard(extractor=extract_http_resource("url", allow_internal_hosts=True))
+    def fetch(url: str) -> str:
+        return "fetched"
+
+    with pytest.raises(AccessDeniedError) as exc_info:
+        fetch(base + "/api/grants")
+    assert _logged(graph, exc_info.value.decision_id)["rule"] == (
+        dl.RULE_PERMISSION_SYSTEM_PROTECTED
+    )

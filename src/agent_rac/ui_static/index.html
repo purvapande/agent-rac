@@ -381,6 +381,7 @@
       <button class="tab-btn" data-tab="active" data-action="switchTab" data-arg="active">Active Grants</button>
       <button class="tab-btn" data-tab="tree" data-action="switchTab" data-arg="tree">Resource Tree</button>
       <button class="tab-btn" data-tab="history" data-action="switchTab" data-arg="history">History &amp; Time-Travel</button>
+      <button class="tab-btn" data-tab="decisions" data-action="switchTab" data-arg="decisions">Decisions</button>
     </div>
 
     <!-- Approval Queue -->
@@ -459,6 +460,34 @@
           <input id="history-filter" placeholder="Filter by agent or resource..." data-input-action="renderHistory" />
         </div>
         <div id="history-list"></div>
+      </div>
+    </section>
+    <!-- Decision log: every access decision and why -->
+    <section id="tab-decisions" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <strong>Access Decisions</strong>
+            <div style="font-size:12px;color:var(--muted);">Every access check and the reasons behind it. Agents only ever see the decision ID; the reasons are shown here, to people.</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <input id="dec-id" placeholder="Look up a decision ID (dec_...)" style="min-width:240px;" />
+            <button class="sm primary" data-action="lookupDecision">Look up</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+          <input id="dec-agent" placeholder="Filter by agent (exact, e.g. agent:analyst)" style="min-width:260px;" />
+          <select id="dec-decision">
+            <option value="">All outcomes</option>
+            <option value="deny">deny</option>
+            <option value="approval_required">approval_required</option>
+            <option value="allow">allow</option>
+          </select>
+          <button class="sm" data-action="loadDecisions">Refresh</button>
+          <span id="dec-log-status" style="font-size:12px;"></span>
+        </div>
+        <div id="dec-detail"></div>
+        <div id="dec-list"></div>
       </div>
     </section>
   </main>
@@ -742,11 +771,14 @@
 
     function switchTab(tab) {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-      ['queue', 'active', 'tree', 'history'].forEach(t => {
+      ['queue', 'active', 'tree', 'history', 'decisions'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
       });
       if (tab === 'tree') {
         loadTree();
+      }
+      if (tab === 'decisions') {
+        loadDecisions();
       }
     }
 
@@ -1111,6 +1143,8 @@
           body: JSON.stringify({ agent_id, action, resource, at }),
         });
         const out = document.getElementById('sim-result');
+        const why = res.record ? decisionCodes(res.record).join(', ') : '';
+        const whyHtml = why ? ` <span style="color:var(--muted);font-weight:400;">(${esc(why)}; <code>${esc(res.decision_id)}</code>)</span>` : '';
         if (res.decision === 'approval_required') {
           out.innerHTML = `<span style="color:var(--amber)">APPROVAL REQUIRED</span> — ${esc(res.agent_id)} requires human click to ${esc(res.action)} ${esc(res.resource)}`;
         } else if (res.allowed) {
@@ -1118,9 +1152,98 @@
         } else {
           out.innerHTML = `<span style="color:var(--red)">DENY</span> — ${esc(res.agent_id)} cannot ${esc(res.action)} ${esc(res.resource)}`;
         }
+        out.innerHTML += whyHtml;
       } catch (err) {
         showBanner(err.message, 'error');
       }
+    }
+
+    let decisionDescriptions = {};
+
+    function decisionColor(d) {
+      if (d === 'allow') return 'var(--green)';
+      if (d === 'approval_required') return 'var(--amber)';
+      return 'var(--red)';
+    }
+
+    function decisionCodes(r) {
+      if (r.rule) return [r.rule];
+      return (r.candidates || []).map(c => c.code).filter(c => c !== 'MATCHED');
+    }
+
+    function renderDecisionRecord(r) {
+      const parts = [];
+      parts.push(`<div><span style="color:${decisionColor(r.decision)};font-weight:700;">${esc(String(r.decision).toUpperCase())}</span>
+        &nbsp;<code>${esc(r.decision_id)}</code>${r._in_spool ? ' <span style="color:var(--amber)">(still in backup file)</span>' : ''}</div>`);
+      parts.push(`<div style="font-size:13px;margin:4px 0;">${esc(r.agent_id)}${r.on_behalf_of ? ' acting for ' + esc(r.on_behalf_of) : ''} asked to <b>${esc(r.action)}</b> <code>${esc(r.resource)}</code> at ${esc(r.timestamp)}. Decided by: ${esc(r.decided_by)}.</div>`);
+      if (r.rule) {
+        parts.push(`<div style="font-size:13px;"><b>Stopped by rule ${esc(r.rule)}</b>: ${esc(decisionDescriptions[r.rule] || '')}<br><span style="color:var(--muted)">${esc(r.rule_detail || '')}</span></div>`);
+      }
+      const cands = r.candidates || [];
+      if (cands.length) {
+        const rows = cands.map(c => `<tr>
+          <td><code>${esc(c.code)}</code></td>
+          <td>${esc(c.grant_id || '-')}</td>
+          <td><code>${esc(c.grant_resource || '-')}</code>${c.execution_mode ? ' [' + esc(c.execution_mode) + ']' : ''}</td>
+          <td>${esc(decisionDescriptions[c.code] || '')}${c.detail ? '<br><span style="color:var(--muted)">' + esc(c.detail) + '</span>' : ''}</td></tr>`).join('');
+        parts.push(`<table style="width:100%;font-size:12px;margin-top:6px;"><thead><tr><th align="left">Result</th><th align="left">Grant</th><th align="left">Grant covers</th><th align="left">Meaning</th></tr></thead><tbody>${rows}</tbody></table>`);
+      }
+      return `<div class="card" style="margin-bottom:10px;">${parts.join('')}</div>`;
+    }
+
+    async function loadDecisions() {
+      const agent = document.getElementById('dec-agent').value.trim();
+      const decision = document.getElementById('dec-decision').value;
+      const qs = new URLSearchParams();
+      if (agent) qs.set('agent', agent);
+      if (decision) qs.set('decision', decision);
+      try {
+        const data = await api(`/api/decisions?${qs.toString()}`);
+        decisionDescriptions = data.descriptions || {};
+        const status = document.getElementById('dec-log-status');
+        const notes = [];
+        notes.push(data.log_verified ? '<span style="color:var(--green)">Log integrity verified</span>' : `<span style="color:var(--red)">Log integrity FAILED: ${esc(data.log_error || '')}</span>`);
+        if (data.spool_pending) notes.push('<span style="color:var(--amber)">Backup file in use: the main log is not writable</span>');
+        if (data.halted) notes.push('<span style="color:var(--red)">Log halted: the system is stopped</span>');
+        status.innerHTML = notes.join(' &middot; ');
+        const list = document.getElementById('dec-list');
+        const recs = data.decisions || [];
+        if (!recs.length) {
+          list.innerHTML = '<div class="empty-state"><p>No decisions recorded yet.</p></div>';
+          return;
+        }
+        list.innerHTML = `<table style="width:100%;font-size:12px;"><thead><tr>
+            <th align="left">Time</th><th align="left">Outcome</th><th align="left">Agent</th><th align="left">Request</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
+          recs.map(r => `<tr>
+            <td>${esc(r.timestamp)}</td>
+            <td style="color:${decisionColor(r.decision)};font-weight:600;">${esc(r.decision)}</td>
+            <td>${esc(r.agent_id)}</td>
+            <td>${esc(r.action)} <code>${esc(r.resource)}</code></td>
+            <td><code>${esc(decisionCodes(r).join(', '))}</code></td>
+            <td><button class="sm" data-action="showDecision" data-arg="${esc(r.decision_id)}">Why?</button></td></tr>`).join('')
+        }</tbody></table>`;
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function showDecision(id) {
+      if (!id) return;
+      try {
+        const data = await api(`/api/decisions/${encodeURIComponent(id)}`);
+        decisionDescriptions = data.descriptions || decisionDescriptions;
+        const recs = data.records || [];
+        const dec = recs.find(r => r.record_type === 'decision');
+        const props = recs.filter(r => r.record_type === 'proposal').map(p =>
+          `<div style="font-size:12px;">Proposal: ${esc(p.status)} (${esc(p.code)})${p.grant_id ? ' grant ' + esc(p.grant_id) : ''}</div>`).join('');
+        document.getElementById('dec-detail').innerHTML = (dec ? renderDecisionRecord(dec) : '') + props;
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function lookupDecision() {
+      showDecision(document.getElementById('dec-id').value.trim());
     }
 
     async function loadSampleAgent() {
@@ -1464,6 +1587,9 @@
       else if (act === 'expandAllTree') expandAllTree();
       else if (act === 'collapseAllTree') collapseAllTree();
       else if (act === 'loadTree') loadTree();
+      else if (act === 'loadDecisions') loadDecisions();
+      else if (act === 'showDecision') showDecision(arg);
+      else if (act === 'lookupDecision') lookupDecision();
       else if (act === 'openProposeForResource') openProposeForResource(arg, btn.dataset.excluded || '', btn.dataset.stdcount || '0');
     });
     document.addEventListener('change', (ev) => {

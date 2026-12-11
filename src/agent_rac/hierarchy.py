@@ -970,6 +970,91 @@ def is_protected_control_plane(resource: str) -> bool:
     return False
 
 
+# Names that can only mean Agent RAC's own permission system (never a business table).
+_PERMISSION_SYSTEM_NAMES = frozenset(
+    {
+        "racgrants",
+        "grantnodes",
+        "revocationlist",
+        "signingkeys",
+        "approverkeys",
+        "trustedkeys",
+        "decisionlog",
+        "decisionlogs",
+    }
+)
+# Note: the dashboard is also protected by host, see register_permission_system_host().
+# Directory names that hold Agent RAC's own files (default log, spool, keys).
+_PERMISSION_SYSTEM_DIRS = frozenset({".agent_rac", "agent_rac"})
+
+
+# Web hosts that serve Agent RAC's own dashboard. Registered automatically when the
+# dashboard starts in this process; add others with AGENT_RAC_UI_HOSTS (comma separated).
+_PERMISSION_SYSTEM_HOSTS: set[str] = set()
+_LOOPBACK_ALIASES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0", "::"})
+
+
+def register_permission_system_host(host: str) -> None:
+    """Mark *host* as serving the permission system (agents may never call or browse it)."""
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return
+    if h in _LOOPBACK_ALIASES or h.startswith("127."):
+        _PERMISSION_SYSTEM_HOSTS.update({"localhost", "127.0.0.1", "::1"})
+    _PERMISSION_SYSTEM_HOSTS.add(h)
+
+
+def _permission_system_hosts() -> set[str]:
+    import os
+
+    hosts = set(_PERMISSION_SYSTEM_HOSTS)
+    for raw in (os.getenv("AGENT_RAC_UI_HOSTS") or "").split(","):
+        h = raw.strip().lower().strip("[]")
+        if h:
+            hosts.add(h.split(":", 1)[0] if h.count(":") == 1 else h)
+    return hosts
+
+
+def is_permission_system_resource(
+    resource: str, protected_paths: tuple[str, ...] | list[str] = ()
+) -> bool:
+    """Return True if *resource* is part of Agent RAC's own permission system.
+
+    Agents may take no action at all on these, not even read: ``permissions/*``,
+    ``rac_*`` tables, signing / approver / trusted key stores, the revocation list, the
+    decision log, any file under a ``.agent_rac`` or ``agent_rac`` directory, and the
+    exact store, log, spool and watermark paths passed in *protected_paths* (as
+    ``code/<path>`` resource keys).
+
+    Business tables that merely share a generic name (``audit_log``, ``approvals``)
+    keep the older rule: agents may read them but never write them.
+    """
+    low = normalize_for_matching(resource or "").strip()
+    if not low:
+        return False
+    if low == "permissions" or low.startswith("permissions/"):
+        return True
+    head, _, rest = low.partition("/")
+    if head in ("api", "http", "https", "url", "web", "endpoint"):
+        host = rest.split("/", 1)[0].strip("[]")
+        if host and host in _permission_system_hosts():
+            return True
+    for prefix in protected_paths:
+        p = normalize_for_matching(prefix).strip().rstrip("/")
+        if p and (low == p or low.startswith(p + "/")):
+            return True
+    parts = [x for x in re.split(r"[/\\]", rest) if x]
+    if head == "code" and any(x in _PERMISSION_SYSTEM_DIRS for x in parts):
+        return True
+    for part in re.split(r"[/.\\]", rest or low):
+        compact = re.sub(r"[^a-z0-9]", "", part)
+        if compact in _PERMISSION_SYSTEM_NAMES:
+            return True
+        if head != "code" and (part.startswith(("rac_", "rac-")) or compact.startswith("racgrant")):
+            return True
+    return False
+
+
 def derive_parent_chain(resource: str) -> list[tuple[str, str]]:
     """Return ordered ``[(resource_key, resource_kind), ...]`` from root -> leaf for *resource*."""
     raw = (resource or "").strip()

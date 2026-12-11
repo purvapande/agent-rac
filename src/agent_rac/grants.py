@@ -15,6 +15,7 @@ import unicodedata
 import uuid
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pyoxigraph
@@ -1871,6 +1872,7 @@ class GrantStore:
             can_inherit_from_parent,
             get_declared_tool_mode,
             get_tool_mode,
+            is_permission_system_resource,
             is_protected_control_plane,
             validate_request_resource,
         )
@@ -1904,6 +1906,15 @@ class GrantStore:
         except (ValueError, TypeError, UnicodeError) as exc:
             return stop(dl.RULE_INVALID_SUBJECT, f"Subject could not be normalised: {exc}")
         subj_label = norm_subject
+        # Agents can take no action at all, not even read, on the permission system itself:
+        # its rules, keys, revocation list, decision log, backup spool and store files.
+        if not _is_human_subject(norm_subject) and is_permission_system_resource(
+            clean_res, self._permission_system_paths()
+        ):
+            return stop(
+                dl.RULE_PERMISSION_SYSTEM_PROTECTED,
+                f"Agents cannot {action.value} the permission system resource {clean_res}",
+            )
         # E8: agents can never write/delete/admin protected control-plane resources
         # (audit tables, rac_grants, approvals, revocations, signing_keys, permissions/*).
         if (
@@ -2068,6 +2079,39 @@ class GrantStore:
             candidates=candidates,
             matched_grants=matched,
         )
+
+    def _permission_system_paths(self) -> tuple[str, ...]:
+        """``code/<path>`` keys for this graph's own files (store, log, spool, watermark)."""
+        import os
+        import posixpath
+
+        graph = self._graph
+        raw: list[Any] = [
+            getattr(graph, "_store_path", None) or os.getenv("OXIGRAPH_STORE_PATH"),
+            getattr(graph, "_revocation_watermark_path_arg", None),
+        ]
+        log = getattr(graph, "_decision_log", None)
+        if log is None:
+            from .decision_log import default_log_path, default_spool_path
+
+            lp = getattr(graph, "_decision_log_path_arg", None)
+            lp = lp if lp is not None else default_log_path()
+            sp = getattr(graph, "_decision_spool_path_arg", None)
+            raw += [lp, sp if sp is not None else default_spool_path(Path(lp))]
+        else:
+            raw += [getattr(log, "path", None), getattr(log, "spool_path", None)]
+        out: list[str] = []
+        for item in raw:
+            if not item:
+                continue
+            try:
+                full = os.path.realpath(os.path.expanduser(os.fspath(item))).replace("\\", "/")
+            except (OSError, TypeError, ValueError):
+                continue
+            key = posixpath.normpath(full).lstrip("/")
+            if key and key != ".":
+                out.append(f"code/{key}")
+        return tuple(out)
 
     def _subject_has_grant_at(
         self,
