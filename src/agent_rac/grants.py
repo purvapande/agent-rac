@@ -121,6 +121,34 @@ ONBOARDING_AGENT_PREFIX = "agent:rac-onboarding-"
 PROPOSAL_REFUSED_PERMISSION_SYSTEM = "PERMISSION_SYSTEM_REFUSED"
 PROPOSAL_REFUSED_PROPOSER = "PROPOSER_NOT_ALLOWED"
 PROPOSAL_REFUSED_SELF_GRANT = "ONBOARDING_AGENT_SELF_GRANT"
+PROPOSAL_REFUSED_SCOPE = "ONBOARDING_SCOPE"
+PROPOSAL_REFUSED_SESSION_CLOSED = "ONBOARDING_SESSION_CLOSED"
+
+# Per-run onboarding agents (one per "Onboard Agent" run). Each may propose only for the
+# agent it was created for, and only until it is closed or expires.
+_ONB_SESSION_NS = f"{_BASE}/config/onboarding/"
+P_ONB_ID = f"{_BASE}/config/onboarding/id"
+P_ONB_SCOPE = f"{_BASE}/config/onboarding/scope"
+P_ONB_CREATED_AT = f"{_BASE}/config/onboarding/createdAt"
+P_ONB_CREATED_BY = f"{_BASE}/config/onboarding/createdBy"
+P_ONB_EXPIRES_AT = f"{_BASE}/config/onboarding/expiresAt"
+P_ONB_CLOSED_AT = f"{_BASE}/config/onboarding/closedAt"
+DEFAULT_ONBOARDING_SESSION_TTL = timedelta(hours=1)
+
+
+class OnboardingSession(BaseModel):
+    """An onboarding agent created for one onboarding run."""
+
+    agent_id: str
+    scope: str
+    created_at: datetime
+    created_by: str
+    expires_at: datetime
+    closed_at: datetime | None = None
+
+    def active(self, at: datetime | None = None) -> bool:
+        t = _ensure_utc(at or _utcnow())
+        return self.closed_at is None and t < _ensure_utc(self.expires_at)
 
 
 def _propose_gate_mark(
@@ -1053,26 +1081,54 @@ class GrantStore:
         proposer = _normalize_proposer(proposed_by)
         norm_action_early = normalize_action(action).value
         onboarding_id = self.onboarding_agent_id()
-        if onboarding_id is not None:
+        session = (
+            self.get_onboarding_session(proposer)
+            if proposer.startswith(ONBOARDING_AGENT_PREFIX) and proposer != onboarding_id
+            else None
+        )
+        if session is not None:
+            # A per-run onboarding agent: only for its own agent, only while open.
+            if not session.active():
+                self._refuse_proposal(
+                    PROPOSAL_REFUSED_SESSION_CLOSED,
+                    f"onboarding agent {proposer} is closed or expired",
+                    subject=norm_subject,
+                    action=norm_action_early,
+                    resource=norm_resource,
+                    proposer=proposer,
+                )
+            if norm_subject != session.scope:
+                self._refuse_proposal(
+                    PROPOSAL_REFUSED_SCOPE,
+                    f"onboarding agent {proposer} may only propose for {session.scope}, "
+                    f"not {norm_subject}",
+                    subject=norm_subject,
+                    action=norm_action_early,
+                    resource=norm_resource,
+                    proposer=proposer,
+                )
+        elif onboarding_id is not None:
             if proposer != onboarding_id:
                 self._refuse_proposal(
                     PROPOSAL_REFUSED_PROPOSER,
-                    f"only the onboarding agent {onboarding_id} may file grant proposals; "
-                    f"{proposer!r} may not",
+                    f"only an onboarding agent ({onboarding_id} or one started by the "
+                    f"Onboard Agent button) may file grant proposals; {proposer!r} may not",
                     subject=norm_subject,
                     action=norm_action_early,
                     resource=norm_resource,
                     proposer=proposer,
                 )
-            if norm_subject == onboarding_id:
-                self._refuse_proposal(
-                    PROPOSAL_REFUSED_SELF_GRANT,
-                    "the onboarding agent cannot propose grants for itself",
-                    subject=norm_subject,
-                    action=norm_action_early,
-                    resource=norm_resource,
-                    proposer=proposer,
-                )
+        if (onboarding_id is not None or session is not None) and norm_subject.startswith(
+            ONBOARDING_AGENT_PREFIX
+        ):
+            self._refuse_proposal(
+                PROPOSAL_REFUSED_SELF_GRANT,
+                "onboarding agents cannot receive grants",
+                subject=norm_subject,
+                action=norm_action_early,
+                resource=norm_resource,
+                proposer=proposer,
+            )
         early_mark, early_reasons = _propose_gate_mark(
             norm_subject, norm_action_early, norm_resource, _derive_sensitivity(norm_resource, sensitivity)
         )
@@ -1249,6 +1305,118 @@ class GrantStore:
                 }
             )
         return new_id
+
+    def start_onboarding_session(
+        self,
+        subject: str,
+        *,
+        created_by: str,
+        ttl: timedelta = DEFAULT_ONBOARDING_SESSION_TTL,
+    ) -> OnboardingSession:
+        """Create a new onboarding agent for one onboarding run.
+
+        It may file proposals only for *subject* (the agent being onboarded), and only
+        until :meth:`close_onboarding_session` or *ttl*. A person still approves each one.
+        """
+        import secrets
+
+        scope = _normalize_subject(subject)
+        if scope.startswith(ONBOARDING_AGENT_PREFIX):
+            msg = "cannot onboard an onboarding agent"
+            raise ValueError(msg)
+        if ttl <= timedelta(0) or ttl > timedelta(days=1):
+            msg = "onboarding session ttl must be between 0 and 24 hours"
+            raise ValueError(msg)
+        now = _utcnow()
+        hexid = secrets.token_hex(8)
+        sess = OnboardingSession(
+            agent_id=f"{ONBOARDING_AGENT_PREFIX}{hexid}",
+            scope=scope,
+            created_at=now,
+            created_by=str(created_by)[:200],
+            expires_at=now + ttl,
+        )
+        cfg = pyoxigraph.NamedNode(CONFIG_GRAPH_IRI)
+        node = pyoxigraph.NamedNode(_ONB_SESSION_NS + hexid)
+        for pred, val in (
+            (P_ONB_ID, _lit(sess.agent_id)),
+            (P_ONB_SCOPE, _lit(scope)),
+            (P_ONB_CREATED_AT, _dt_lit(now)),
+            (P_ONB_CREATED_BY, _lit(sess.created_by)),
+            (P_ONB_EXPIRES_AT, _dt_lit(sess.expires_at)),
+        ):
+            self._store.add(pyoxigraph.Quad(node, pyoxigraph.NamedNode(pred), val, cfg))
+        log = getattr(self._graph, "decision_log", None)
+        if log is not None:
+            log.write(
+                {
+                    "record_version": 1,
+                    "record_type": "onboarding_session_started",
+                    "timestamp": now.isoformat(),
+                    "agent_id": sess.agent_id,
+                    "scope": scope,
+                    "created_by": sess.created_by,
+                    "expires_at": sess.expires_at.isoformat(),
+                }
+            )
+        return sess
+
+    def get_onboarding_session(self, agent_id: str) -> OnboardingSession | None:
+        """Return the per-run onboarding agent with this ID, or None."""
+        if not agent_id.startswith(ONBOARDING_AGENT_PREFIX):
+            return None
+        hexid = agent_id[len(ONBOARDING_AGENT_PREFIX) :]
+        if not re.fullmatch(r"[0-9a-f]{16}", hexid):
+            return None
+        cfg = pyoxigraph.NamedNode(CONFIG_GRAPH_IRI)
+        node = pyoxigraph.NamedNode(_ONB_SESSION_NS + hexid)
+        props: dict[str, str] = {}
+        for q in self._store.quads_for_pattern(node, None, None, cfg):
+            props[q.predicate.value] = q.object.value
+        if props.get(P_ONB_ID) != agent_id:
+            return None
+        try:
+            return OnboardingSession(
+                agent_id=agent_id,
+                scope=props[P_ONB_SCOPE],
+                created_at=datetime.fromisoformat(props[P_ONB_CREATED_AT]),
+                created_by=props.get(P_ONB_CREATED_BY, ""),
+                expires_at=datetime.fromisoformat(props[P_ONB_EXPIRES_AT]),
+                closed_at=(
+                    datetime.fromisoformat(props[P_ONB_CLOSED_AT])
+                    if P_ONB_CLOSED_AT in props
+                    else None
+                ),
+            )
+        except (KeyError, ValueError):
+            return None  # malformed: treat as unknown, so it cannot propose
+
+    def close_onboarding_session(self, agent_id: str) -> None:
+        """Close a per-run onboarding agent. It can file no more proposals."""
+        sess = self.get_onboarding_session(agent_id)
+        if sess is None or sess.closed_at is not None:
+            return
+        hexid = agent_id[len(ONBOARDING_AGENT_PREFIX) :]
+        now = _utcnow()
+        self._store.add(
+            pyoxigraph.Quad(
+                pyoxigraph.NamedNode(_ONB_SESSION_NS + hexid),
+                pyoxigraph.NamedNode(P_ONB_CLOSED_AT),
+                _dt_lit(now),
+                pyoxigraph.NamedNode(CONFIG_GRAPH_IRI),
+            )
+        )
+        log = getattr(self._graph, "decision_log", None)
+        if log is not None:
+            log.write(
+                {
+                    "record_version": 1,
+                    "record_type": "onboarding_session_closed",
+                    "timestamp": now.isoformat(),
+                    "agent_id": agent_id,
+                    "scope": sess.scope,
+                }
+            )
 
     def _refuse_proposal(
         self,

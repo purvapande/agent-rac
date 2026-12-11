@@ -1526,8 +1526,22 @@ class PermissionGraph:
         """Generate and register the onboarding agent ID if missing. Run at startup."""
         return self.grant_store.ensure_onboarding_agent(rotate=rotate)
 
+    def start_onboarding_session(self, *args: Any, **kwargs: Any) -> Any:
+        """New onboarding agent for one onboarding run, limited to the agent being onboarded."""
+        return self.grant_store.start_onboarding_session(*args, **kwargs)
+
+    def close_onboarding_session(self, agent_id: str) -> None:
+        self.grant_store.close_onboarding_session(agent_id)
+
+    def get_onboarding_session(self, agent_id: str) -> Any:
+        return self.grant_store.get_onboarding_session(agent_id)
+
     def proposer_id(self, default: str) -> str:
         """Identity to file proposals as: the onboarding agent if registered, else *default*."""
+        from .grants import ONBOARDING_AGENT_PREFIX
+
+        if default.startswith(ONBOARDING_AGENT_PREFIX):
+            return default  # a per-run onboarding agent files as itself
         return self.onboarding_agent_id or default
 
     def reject_grant(self, *args: Any, **kwargs: Any) -> Any:

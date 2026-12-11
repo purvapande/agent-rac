@@ -43,7 +43,7 @@ def test_skill_md_frontmatter_and_workflow() -> None:
 
     assert meta.get("name") == "rac-scope-discovery"
     assert isinstance(meta.get("description"), str) and len(meta["description"].strip()) > 20
-    assert meta.get("version") == "0.3.0"
+    assert meta.get("version") == "0.4.0"
 
     # Required 4-step workflow headings
     for heading in (

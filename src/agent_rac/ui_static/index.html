@@ -579,6 +579,8 @@
           </div>
           <div id="wiz-review-done" class="hidden">
             <div class="banner success">Staged proposals! Review &amp; approve them in the Approval Queue, then connect your agent:</div>
+            <div id="wiz-onboarding-agent" style="font-size:12px;margin:6px 0;"></div>
+            <div id="wiz-refused" style="font-size:12px;margin:6px 0;"></div>
             <strong style="font-size:13px;">MCP Client Config (Shadow + Auto-Propose)</strong>
             <pre id="snip-mcp" class="snippet"></pre>
             <strong style="font-size:13px;">CLI: Shadow Mode → Enforce Mode</strong>
@@ -1309,7 +1311,7 @@
     async function loadSampleAgent() {
       try {
         const res = await api('/api/onboarding/sample', { method: 'POST', body: '{}' });
-        showBanner(`Loaded sample agent ${res.agent_id} (${res.staged_count} proposed grants). Try approving STRIPE_API_KEY + notify webhook to test the Lethal Trifecta invariant!`, 'success');
+        showBanner(`Loaded sample agent ${res.agent_id} (${res.staged_count} proposed grants, filed by ${res.onboarding_agent_id}). Try approving STRIPE_API_KEY + notify webhook to test the Lethal Trifecta invariant!`, 'success');
         switchTab('queue');
         await refreshAll();
       } catch (err) {
@@ -1604,6 +1606,13 @@
         });
         document.getElementById('wiz-review-before').classList.add('hidden');
         document.getElementById('wiz-review-done').classList.remove('hidden');
+        document.getElementById('wiz-onboarding-agent').innerHTML =
+          `Filed by onboarding agent <code>${esc(res.onboarding_agent_id || '-')}</code>, created for this run, limited to <code>${esc(res.agent_id)}</code>, and closed now.`;
+        const refused = res.refused || [];
+        document.getElementById('wiz-refused').innerHTML = refused.length
+          ? `<div class="banner error">Not filed (never permitted): ${refused.map(r =>
+              `${esc(r.action)} <code>${esc(r.resource)}</code> (${esc(r.code)}, decision <code>${esc(r.decision_id || '-')}</code>)`).join('; ')}</div>`
+          : '';
         document.getElementById('snip-mcp').textContent = res.snippets.mcp_config_json;
         document.getElementById('snip-cli').textContent = res.snippets.cli_shadow_to_enforce;
         document.getElementById('snip-py').textContent = res.snippets.python_sdk;

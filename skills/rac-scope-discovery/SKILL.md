@@ -1,7 +1,7 @@
 ---
 name: rac-scope-discovery
 description: Discover, contextualize, classify and stage least-privilege Agent RAC permission proposals for an AI agent or any other system, flag anything that should not be permitted, then guide human administrators through Approval Queue review and deterministic enforcement wiring (@rac.guard / rac mcp-proxy).
-version: 0.3.0
+version: 0.4.0
 ---
 
 # Agent RAC Scope Discovery
@@ -94,11 +94,25 @@ Verify that every discovered permission is staged in Oxigraph with **`status="pr
 - **`riskLevel`**: Contextual risk level (`low`, `medium`, `high`, `critical`) per [references/risk_matrix.md](references/risk_matrix.md).
 - **`reasoning`**: Clear, human-readable explanation of *why* the agent accesses the resource and whether it aligns with documented intent.
 
-If you refine `rac.yaml` (for example, narrowing a wildcard or adding clearer reasoning), stage the updated proposals via:
+Every onboarding run gets its own onboarding agent. Ask the person running the onboarding for their name, then create one for the agent or app being onboarded:
 
 ```bash
-rac import rac.yaml --proposed-by <proposer-id>
+rac onboard-agent --for agent:<name> --by human:<person>
+# prints: Onboarding agent: agent:rac-onboarding-<id>
 ```
+
+Stage the proposals as that onboarding agent, then close it:
+
+```bash
+rac import rac.yaml --proposed-by agent:rac-onboarding-<id>
+rac onboard-agent --for agent:<name> --close agent:rac-onboarding-<id>
+```
+
+- It may propose only for the agent it was created for. Anything else is refused.
+- It expires after 1 hour by default (`--hours`, at most 24). After it closes or expires, its proposals are refused.
+- Requests on the permission system are refused and never reach the queue. Each refusal has a decision ID (`rac decision <id>`).
+- For a second app or a new agent later, create a new onboarding agent. Never reuse one.
+- The dashboard's Onboard Agent button does the same for each run.
 
 > **HARD SECURITY RULE — NEVER SELF-APPROVE GRANTS**
 >

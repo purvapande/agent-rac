@@ -472,7 +472,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Import grants from rac.yaml as status='proposed' Grant Nodes.",
     )
     p_import.add_argument("yaml_path", help="Path to rac.yaml policy file.")
-    p_import.add_argument("--proposed-by", default="rac-cli", help="Proposer identity.")
+    p_import.add_argument(
+        "--proposed-by",
+        default="rac-cli",
+        help="Proposer identity. Pass an onboarding agent from `rac onboard-agent` to file as it.",
+    )
     p_import.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
     p_import.set_defaults(func=_cmd_import)
 
@@ -596,7 +600,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_kg.set_defaults(func=_cmd_keygen)
 
-    # rac compile
+    # rac onboard-agent
+    p_onb = subparsers.add_parser(
+        "onboard-agent",
+        help="Create a new onboarding agent for one agent or app (used by the onboarding skill)",
+    )
+    p_onb.add_argument("--for", dest="subject", required=True, help="Agent being onboarded, e.g. agent:billing-bot")
+    p_onb.add_argument("--by", dest="created_by", default=None, help="Person starting this run (default: $USER)")
+    p_onb.add_argument("--hours", type=float, default=1.0, help="Hours until it expires (default 1, max 24)")
+    p_onb.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_onb.add_argument("--close", default=None, metavar="ONBOARDING_AGENT_ID", help="Close this onboarding agent instead")
+    p_onb.set_defaults(func=_cmd_onboard_agent)
+
     p_dec = subparsers.add_parser(
         "decision",
         help="Show why one access decision was made, by its decision ID (for people, not agents)",
@@ -657,6 +672,35 @@ def _open_decision_log(args: argparse.Namespace) -> Any:
     from .decision_log import DecisionLog
 
     return DecisionLog(args.log, spool_path=args.spool)
+
+
+def _cmd_onboard_agent(args: argparse.Namespace) -> int:
+    """Create (or close) a per-run onboarding agent, limited to one agent or app."""
+    import getpass
+    from datetime import timedelta
+
+    graph = _open_graph(args.store)
+    if args.close:
+        graph.close_onboarding_session(args.close)
+        print(f"Closed onboarding agent {args.close}")
+        return 0
+    if not 0 < args.hours <= 24:
+        print("Error: --hours must be more than 0 and at most 24", file=sys.stderr)
+        return 2
+    created_by = args.created_by or f"human:{getpass.getuser()}"
+    try:
+        sess = graph.start_onboarding_session(
+            args.subject, created_by=created_by, ttl=timedelta(hours=args.hours)
+        )
+    except ValueError as exc:
+        print(f"Error: {_clean_tty(str(exc))}", file=sys.stderr)
+        return 2
+    print(f"Onboarding agent: {sess.agent_id}")
+    print(f"  May propose for: {sess.scope}")
+    print(f"  Started by: {sess.created_by}")
+    print(f"  Expires: {sess.expires_at.isoformat()}")
+    print("  Use it as --proposed-by for rac import. A person approves every request.")
+    return 0
 
 
 def _cmd_decision(args: argparse.Namespace) -> int:

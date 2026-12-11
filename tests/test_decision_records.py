@@ -1101,3 +1101,129 @@ def test_without_registration_old_proposers_still_work(oxigraph_tmp_path: Path) 
     pg = PermissionGraph()
     g = pg.propose_grant("agent:a", "read", "table/orders", proposed_by="scanner")
     assert g.proposed_by == "scanner"
+
+
+# ── A new onboarding agent for each onboarding run ──────────────────────────
+
+
+def test_each_onboarding_run_gets_its_own_scoped_agent(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    pg.ensure_onboarding_agent()
+    s1 = pg.start_onboarding_session("agent:billing-bot", created_by="human:alice")
+    s2 = pg.start_onboarding_session("agent:support-bot", created_by="human:alice")
+    assert s1.agent_id != s2.agent_id != pg.onboarding_agent_id
+    assert s1.agent_id.startswith(G.ONBOARDING_AGENT_PREFIX)
+    g = pg.propose_grant("agent:billing-bot", "read", "table/invoices", proposed_by=s1.agent_id)
+    assert g.proposed_by == s1.agent_id and g.status == G.GrantStatus.PROPOSED
+    # Only for its own agent.
+    with pytest.raises(G.ProposalRefusedError) as exc:
+        pg.propose_grant("agent:support-bot", "read", "table/tickets", proposed_by=s1.agent_id)
+    assert exc.value.code == G.PROPOSAL_REFUSED_SCOPE and exc.value.decision_id
+    pg.propose_grant("agent:support-bot", "read", "table/tickets", proposed_by=s2.agent_id)
+    # Closed means no more proposals.
+    pg.close_onboarding_session(s1.agent_id)
+    with pytest.raises(G.ProposalRefusedError) as exc:
+        pg.propose_grant("agent:billing-bot", "read", "table/payments", proposed_by=s1.agent_id)
+    assert exc.value.code == G.PROPOSAL_REFUSED_SESSION_CLOSED
+    # Still needs a person.
+    assert pg.evaluate_access("agent:billing-bot", "read", "table/invoices") == "deny"
+    types = [r.get("record_type") for r in pg.decision_log.records()]
+    assert types.count("onboarding_session_started") == 2
+    assert "onboarding_session_closed" in types
+
+
+def test_onboarding_run_expires(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    s = pg.start_onboarding_session("agent:a", created_by="human:alice", ttl=timedelta(seconds=1))
+    sess = pg.get_onboarding_session(s.agent_id)
+    assert sess is not None and sess.active()
+    assert not sess.active(datetime.now(UTC) + timedelta(seconds=5))
+
+
+def test_onboarding_run_cannot_onboard_an_onboarding_agent(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    s = pg.start_onboarding_session("agent:a", created_by="human:alice")
+    with pytest.raises(ValueError):
+        pg.start_onboarding_session(s.agent_id, created_by="human:alice")
+
+
+def test_unknown_onboarding_id_is_refused(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    pg.ensure_onboarding_agent()
+    with pytest.raises(G.ProposalRefusedError) as exc:
+        pg.propose_grant(
+            "agent:a", "read", "table/x", proposed_by=G.ONBOARDING_AGENT_PREFIX + "0" * 16
+        )
+    assert exc.value.code == G.PROPOSAL_REFUSED_PROPOSER
+
+
+def test_onboarding_run_still_refuses_permission_system(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    s = pg.start_onboarding_session("agent:a", created_by="human:alice")
+    with pytest.raises(G.ProposalRefusedError) as exc:
+        pg.propose_grant("agent:a", "write", "table/rac_grants", proposed_by=s.agent_id)
+    assert exc.value.code == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM
+
+
+def test_wizard_run_uses_fresh_onboarding_agent(oxigraph_tmp_path: Path) -> None:
+    import threading
+
+    import httpx
+
+    from agent_rac.ui_server import create_ui_server
+
+    pg = PermissionGraph(store_path=oxigraph_tmp_path)
+    server = create_ui_server(pg, host="127.0.0.1", port=0, approver_id="human:alice")
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{server.server_address[1]}",
+            headers={"X-RAC-Token": server.auth_token},
+            timeout=5.0,
+        ) as c:
+            ids = []
+            for agent in ("agent:app-one", "agent:app-two"):
+                r = c.post(
+                    "/api/onboarding/stage",
+                    json={
+                        "agent_id": agent,
+                        "grants": [
+                            {"action": "read", "resource": "table/orders"},
+                            {"action": "write", "resource": "table/rac_grants"},
+                        ],
+                    },
+                )
+                assert r.status_code == 201, r.text
+                body = r.json()
+                assert body["staged_count"] == 1
+                assert body["refused"][0]["code"] == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM
+                oid = body["onboarding_agent_id"]
+                assert body["grants"][0]["proposed_by"] == oid
+                sess = pg.get_onboarding_session(oid)
+                assert sess is not None and sess.scope == agent and sess.created_by == "human:alice"
+                assert not sess.active()  # closed when the run finished
+                ids.append(oid)
+            assert ids[0] != ids[1] != pg.onboarding_agent_id
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=2.0)
+
+
+def test_cli_onboard_agent_then_import(oxigraph_tmp_path: Path, tmp_path: Path, capsys: Any) -> None:
+    import yaml
+
+    from agent_rac.cli import main as cli_main
+
+    store = str(tmp_path / "store")
+    assert cli_main(["onboard-agent", "--for", "agent:billing-bot", "--by", "human:alice", "--store", store]) == 0
+    out = capsys.readouterr().out
+    oid = out.split("Onboarding agent: ")[1].split()[0]
+    doc = {"version": "0.2", "grants": [{"subject": "agent:billing-bot", "action": "read", "resource": "table/invoices"}]}
+    path = tmp_path / "rac.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert cli_main(["import", str(path), "--proposed-by", oid, "--store", store]) == 0
+    assert cli_main(["onboard-agent", "--for", "x", "--close", oid, "--store", store]) == 0
+    # After closing, the same onboarding agent can file nothing more.
+    assert cli_main(["import", str(path), "--proposed-by", oid, "--store", store]) == 2

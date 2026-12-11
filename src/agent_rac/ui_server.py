@@ -35,7 +35,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .exceptions import PermissionInvariantViolation
-from .grants import GrantNode
+from .grants import GrantNode, ProposalRefusedError
 from .graph import PermissionGraph
 from .onboarding import (
     TOOL_CATALOG,
@@ -588,18 +588,39 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     selected_tools = [str(t) for t in (body.get("selected_tools") or [])]
                     warnings = detect_toxic_combos(grants_in)
                     staged: list[GrantNode] = []
-                    for item in grants_in:
-                        node = state.graph.propose_grant(
-                            agent_id,
-                            str(item["action"]),
-                            str(item["resource"]),
-                            proposed_by=state.graph.proposer_id("onboarding-wizard"),
-                            risk_level=str(item.get("risk_level") or "medium"),
-                            sensitivity=item.get("sensitivity"),
-                            evidence=item.get("evidence") or "onboarding-wizard",
-                            reasoning=item.get("reasoning"),
-                        )
-                        staged.append(node)
+                    refused: list[dict[str, Any]] = []
+                    # Each onboarding run gets its own onboarding agent, limited to this
+                    # agent. It is closed as soon as the run has staged its requests.
+                    session = state.graph.start_onboarding_session(
+                        agent_id, created_by=state.approver_id
+                    )
+                    try:
+                        for item in grants_in:
+                            try:
+                                node = state.graph.propose_grant(
+                                    agent_id,
+                                    str(item["action"]),
+                                    str(item["resource"]),
+                                    proposed_by=session.agent_id,
+                                    risk_level=str(item.get("risk_level") or "medium"),
+                                    sensitivity=item.get("sensitivity"),
+                                    evidence=item.get("evidence") or "onboarding-wizard",
+                                    reasoning=item.get("reasoning"),
+                                )
+                            except ProposalRefusedError as exc:
+                                refused.append(
+                                    {
+                                        "action": str(item.get("action")),
+                                        "resource": str(item.get("resource")),
+                                        "code": exc.code,
+                                        "decision_id": exc.decision_id,
+                                        "detail": str(exc),
+                                    }
+                                )
+                                continue
+                            staged.append(node)
+                    finally:
+                        state.graph.close_onboarding_session(session.agent_id)
                     snippets = generate_integration_snippets(
                         agent_id,
                         selected_tool_ids=selected_tools,
@@ -607,8 +628,10 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(
                         {
                             "agent_id": agent_id,
+                            "onboarding_agent_id": session.agent_id,
                             "staged_count": len(staged),
                             "grants": [_serialize_grant(g) for g in staged],
+                            "refused": refused,
                             "warnings": [w.model_dump() for w in warnings],
                             "snippets": snippets,
                         },
@@ -617,7 +640,15 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/onboarding/sample":
-                    staged = load_sample_billing_agent(state.graph, proposed_by=state.graph.proposer_id("onboarding-demo"))
+                    sample_session = state.graph.start_onboarding_session(
+                        "agent:billing-bot", created_by=state.approver_id
+                    )
+                    try:
+                        staged = load_sample_billing_agent(
+                            state.graph, proposed_by=sample_session.agent_id
+                        )
+                    finally:
+                        state.graph.close_onboarding_session(sample_session.agent_id)
                     snippets = generate_integration_snippets(
                         "billing-bot",
                         selected_tool_ids=["payments", "database"],
@@ -625,6 +656,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(
                         {
                             "agent_id": "agent:billing-bot",
+                            "onboarding_agent_id": sample_session.agent_id,
                             "staged_count": len(staged),
                             "grants": [_serialize_grant(g) for g in staged],
                             "snippets": snippets,
