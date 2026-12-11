@@ -361,8 +361,12 @@ def _http_action(method: str) -> str:
 
 
 def _clean_path(raw: str) -> str:
-    cleaned = raw.strip().lstrip("./").lstrip("/")
-    return cleaned or "*"
+    # Only a leading "./" is dropped: dotfiles (".env"), "../" and absolute paths are
+    # kept so code_tree can resolve them against the scan root.
+    cleaned = raw.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned if cleaned and cleaned != "." else "*"
 
 
 def _named_children(node: Any) -> list[Any]:

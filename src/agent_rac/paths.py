@@ -8,9 +8,13 @@ covers reading existing files and creating new ones:
    not exist yet too.
 2. If the result is inside the workspace root, name it relative to the root:
    ``code/src/app.py``.
-3. Otherwise name it by its absolute path without the leading slash: ``code/etc/passwd``.
+3. Otherwise name it under a separate ``@abs/`` namespace: ``code/@abs/etc/passwd``.
+   A grant on the workspace folder ``tmp/`` (``code/tmp/*``) therefore never covers the
+   system folder ``/tmp``.
 
-The workspace root is ``AGENT_RAC_WORKSPACE_ROOT`` when set, else the current directory.
+The workspace root is ``AGENT_RAC_WORKSPACE_ROOT`` when set, else the current directory
+as it was when this module was first imported. An agent that later calls ``chdir``
+does not move the root.
 Set it to the agent's project folder for the guard, the MCP proxy and onboarding alike,
 so the names they produce agree. Onboarding grants are written in this same form.
 """
@@ -22,12 +26,32 @@ import posixpath
 from pathlib import Path
 
 ENV_WORKSPACE_ROOT = "AGENT_RAC_WORKSPACE_ROOT"
+OUTSIDE_PREFIX = "@abs/"
+
+_START_DIR: str | None = os.getcwd()
+
+
+def _start_dir() -> str:
+    global _START_DIR
+    if _START_DIR is None:
+        _START_DIR = os.getcwd()
+    return _START_DIR
+
+
+def reset_start_dir() -> None:
+    """Capture the current directory again (for tests and long-lived tools)."""
+    global _START_DIR
+    _START_DIR = os.getcwd()
 
 
 def workspace_root() -> str:
-    """The resolved workspace root (``AGENT_RAC_WORKSPACE_ROOT`` or the current directory)."""
+    """The resolved workspace root.
+
+    ``AGENT_RAC_WORKSPACE_ROOT`` when set, else the current directory captured when this
+    module was first imported (not the current directory at check time).
+    """
     raw = (os.getenv(ENV_WORKSPACE_ROOT) or "").strip()
-    base = os.path.expanduser(raw) if raw else os.getcwd()
+    base = os.path.expanduser(raw) if raw else _start_dir()
     return os.path.realpath(base).replace("\\", "/")
 
 
@@ -46,6 +70,7 @@ def canonical_code_path(path: str | os.PathLike[str], *, root: str | Path | None
         resolved = os.path.realpath(raw).replace("\\", "/")
     except (OSError, ValueError):
         resolved = posixpath.normpath(posixpath.join(os.getcwd().replace("\\", "/"), raw))
+    # Relative paths are taken from the current directory, as the file call itself would.
     base = (
         os.path.realpath(os.fspath(root)).replace("\\", "/")
         if root is not None
@@ -63,7 +88,13 @@ def canonical_code_path(path: str | os.PathLike[str], *, root: str | Path | None
     if not out or out == ".":
         msg = f"Invalid normalized path: {path!r}"
         raise ValueError(msg)
-    return out
+    return OUTSIDE_PREFIX + out
 
 
-__all__ = ["ENV_WORKSPACE_ROOT", "canonical_code_path", "workspace_root"]
+__all__ = [
+    "ENV_WORKSPACE_ROOT",
+    "OUTSIDE_PREFIX",
+    "canonical_code_path",
+    "reset_start_dir",
+    "workspace_root",
+]

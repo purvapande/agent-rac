@@ -448,10 +448,10 @@ def test_unc_and_device_paths_rejected_everywhere(path: str) -> None:
 
 
 def test_local_file_uris_still_map() -> None:
-    assert map_resource_uri("file:///workspace/src/main.py") == "code/workspace/src/main.py"
-    assert map_resource_uri("file://localhost/workspace/a.py") == "code/workspace/a.py"
-    assert map_resource_uri("FILE://LOCALHOST/workspace/a.py") == "code/workspace/a.py"
+    assert map_resource_uri("file:///workspace/src/main.py") == "code/@abs/workspace/src/main.py"
+    assert map_resource_uri("file://localhost/workspace/a.py") == "code/@abs/workspace/a.py"
+    assert map_resource_uri("FILE://LOCALHOST/workspace/a.py") == "code/@abs/workspace/a.py"
     ext = extract_file_resource("path", action="read")
-    assert ext((), {"path": "file:///etc/shadow"}) == ("read", "code/etc/shadow")
-    assert ext((), {"path": "file://localhost/etc/shadow"}) == ("read", "code/etc/shadow")
+    assert ext((), {"path": "file:///etc/shadow"}) == ("read", "code/@abs/etc/shadow")
+    assert ext((), {"path": "file://localhost/etc/shadow"}) == ("read", "code/@abs/etc/shadow")
     assert ext((), {"path": "src\\main.py"}) == ("read", "code/src/main.py")

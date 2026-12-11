@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -74,8 +75,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from . import polyglot_scanner
+from .hierarchy import resource_sensitivity
 from .onboarding import _IGNORED_DIRS, _resolve_contained_path
-from .scanner import DiscoveredResource, MultiSurfaceScanner
+from .paths import canonical_code_path
+from .scanner import DiscoveredResource, MultiSurfaceScanner, score_finding
 
 FileStatus = Literal["parsed", "parser_missing", "unsupported", "too_large", "error"]
 
@@ -90,6 +93,10 @@ class CodeResource(BaseModel):
     risk_level: str
     sensitivity: str
     evidence: str
+    # False when the path cannot be named as a safe, specific grant (outside the
+    # workspace, or dynamic/wildcard-only); ``note`` says why.
+    grantable: bool = True
+    note: str | None = None
 
 
 class CodeTool(BaseModel):
@@ -615,6 +622,48 @@ def _to_resource(f: DiscoveredResource) -> CodeResource:
     )
 
 
+_NOTE_OUTSIDE = "path outside the workspace"
+_NOTE_DYNAMIC = "dynamic path: cannot be granted from code; grant the folder in Files & Folders"
+_WIN_DRIVE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _canonicalize_file_resource(res: CodeResource, rel: str, root: Path) -> CodeResource:
+    """Give a code/file resource its runtime name and mark unsafe ones not grantable.
+
+    A relative literal is resolved against the top-level repo folder of the file
+    (the first component of *rel* under the scan root; agents normally run from
+    their repo root); absolute literals stay absolute. The name is
+    ``canonical_code_path(resolved, root=root)``, as the guard computes it.
+    """
+    if res.category != "code" or not res.resource.startswith("code/"):
+        return res
+    lit = res.resource[len("code/") :].replace("\\", "/")
+    if not lit.strip("/*"):
+        return res.model_copy(update={"grantable": False, "note": _NOTE_DYNAMIC})
+    if lit.startswith("/") or _WIN_DRIVE.match(lit):
+        candidate = lit
+    else:
+        top = rel.split("/", 1)[0] if "/" in rel else ""
+        candidate = os.path.join(str(root / top) if top else str(root), lit)
+    resolved = os.path.realpath(candidate).replace("\\", "/")
+    base = str(root).replace("\\", "/").rstrip("/")
+    inside = resolved.startswith(base + "/")
+    try:
+        name = canonical_code_path(resolved, root=root)
+    except ValueError:
+        return res.model_copy(update={"grantable": False, "note": _NOTE_OUTSIDE})
+    resource = f"code/{name}"
+    sens = resource_sensitivity(resource)
+    wildcard = "*" in lit
+    risk = score_finding(res.category, res.action, sens, is_wildcard=wildcard)
+    update: dict[str, Any] = {"resource": resource, "sensitivity": str(sens)}
+    if not inside:
+        update.update(grantable=False, note=_NOTE_OUTSIDE, risk_level="critical")
+    else:
+        update["risk_level"] = str(risk)
+    return res.model_copy(update=update)
+
+
 def _dedupe(resources: Iterable[CodeResource]) -> list[CodeResource]:
     out: dict[tuple[str, str], CodeResource] = {}
     for r in sorted(resources, key=lambda r: (r.line or 0, r.resource, r.action)):
@@ -627,6 +676,8 @@ def _attribute(
     findings: list[DiscoveredResource],
     *,
     server_name: str,
+    rel: str = "",
+    root: Path | None = None,
 ) -> tuple[list[CodeTool], list[CodeResource]]:
     tools = sorted(det.tools, key=lambda t: (t.start, t.end, t.name))
     own_mcp = {f"mcp/{t.name}" for t in tools}
@@ -635,6 +686,8 @@ def _attribute(
         for f in findings
         if not (f.category == "mcp" and f.resource in own_mcp)  # the tool registering itself
     ]
+    if root is not None:
+        resources = [_canonicalize_file_resource(r, rel, root) for r in resources]
     per_tool: list[list[CodeResource]] = [[] for _ in tools]
     module: list[CodeResource] = []
     for res in resources:
@@ -750,13 +803,15 @@ def _scan_file(
         if ts_root is None:
             if lang == "sql":  # regex fallback, same as the Python scanner
                 scanner._scan_sql_text(source.decode("utf-8", "replace"), rel, 1, findings)
-                _, module = _attribute(_Detection(), findings, server_name=server_name)
+                _, module = _attribute(
+                    _Detection(), findings, server_name=server_name, rel=rel, root=root
+                )
                 return CodeFile(path=rel, language=lang, status="parsed", module_resources=module)
             return CodeFile(path=rel, language=lang, status="parser_missing")
         detector = _TS_DETECTORS.get(lang)
         det = detector(ts_root, source) if detector else _Detection()
         findings = polyglot_scanner.scan_polyglot_findings(source, lang, rel) or []
-    tools, module = _attribute(det, findings, server_name=server_name)
+    tools, module = _attribute(det, findings, server_name=server_name, rel=rel, root=root)
     return CodeFile(path=rel, language=lang, status="parsed", tools=tools, module_resources=module)
 
 

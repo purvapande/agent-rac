@@ -95,7 +95,14 @@ def test_mcp_discovery_and_tools_by_id_only(env) -> None:  # type: ignore[no-unt
     client, _root, _graph = env
     servers = client.get("/api/onboarding/mcp/servers").json()["servers"]
     fake = next(s for s in servers if s["name"] == "fake")
+    assert fake["untrusted"] is True
+    assert "command" not in fake and "url" not in fake
+    # A server from a project file runs only after the person confirms it.
     r = client.post("/api/onboarding/mcp/tools", json={"server_id": fake["id"]})
+    assert r.status_code == 409
+    r = client.post(
+        "/api/onboarding/mcp/tools", json={"server_id": fake["id"], "confirm_untrusted": True}
+    )
     assert r.status_code == 200, r.text
     tools = r.json()["tools"]
     assert tools and all(t["resource"].startswith("mcp/fake/") for t in tools)

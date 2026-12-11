@@ -607,7 +607,14 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         home=Path.home(), project_dirs=_project_dirs(sr)
                     )
                     state.mcp_servers = {srv.id: srv for srv in servers}
-                    self._send_json({"servers": [srv.model_dump() for srv in servers]})
+                    # Raw argv and URLs may carry secrets; the page gets the redacted forms.
+                    self._send_json(
+                        {
+                            "servers": [
+                                srv.model_dump(exclude={"command", "url"}) for srv in servers
+                            ]
+                        }
+                    )
                     return
 
                 if path == "/api/onboarding/files":
@@ -775,6 +782,16 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             HTTPStatus.NOT_FOUND,
                         )
                         return
+                    if srv.untrusted and body.get("confirm_untrusted") is not True:
+                        self._send_json(
+                            {
+                                "detail": "This server comes from a project config file. "
+                                "Confirm that its command may run.",
+                                "code": "confirm_untrusted_required",
+                            },
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
                     try:
                         listing = list_server_tools(srv)
                     except McpDiscoveryError as exc:
@@ -815,6 +832,9 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         msg = "Choose at least one folder to scan."
                         raise ValueError(msg)
                     server_name = str(body.get("server_name") or "tools").strip() or "tools"
+                    if not _AGENT_SLUG_RE.fullmatch(server_name):
+                        msg = "Server name: lowercase letters, digits, '.', '_' or '-'."
+                        raise ValueError(msg)
                     tree = build_code_tree(sr, paths, server_name=server_name)
                     self._send_json(tree.model_dump(mode="json"))
                     return

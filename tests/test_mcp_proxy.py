@@ -194,7 +194,7 @@ def test_tools_call_enforces_derived_sql_http_and_file_resources(
     _grant_approved(pg, "analyst", "execute", "mcp/toolbox/*")
     _grant_approved(pg, "analyst", "read", "table/orders")
     _grant_approved(pg, "analyst", "read", "api/api.github.com")
-    _grant_approved(pg, "analyst", "read", "code/src/app.py")
+    _grant_approved(pg, "analyst", "read", "code/@abs/src/app.py")
 
     server = MockMcpServer()
     proxy = McpPolicyProxy(pg, server, agent_id="analyst", server_name="toolbox")
@@ -277,7 +277,7 @@ def test_tools_call_enforces_derived_sql_http_and_file_resources(
     )
     assert r_deny_file is not None
     assert r_deny_file["error"]["code"] == ACCESS_DENIED_ERROR_CODE
-    assert r_deny_file["error"]["data"]["resource"] == "code/etc/passwd"
+    assert r_deny_file["error"]["data"]["resource"] == "code/@abs/etc/passwd"
     assert len(server.received) == 3  # Only the 3 allowed calls reached upstream
 
 
@@ -324,7 +324,7 @@ def test_tools_call_with_custom_tool_resource_mapper(oxigraph_tmp_path: Path) ->
 
 
 def test_map_resource_uri_canonical_forms() -> None:
-    assert map_resource_uri("file:///workspace/src/main.py") == "code/workspace/src/main.py"
+    assert map_resource_uri("file:///workspace/src/main.py") == "code/@abs/workspace/src/main.py"
     assert map_resource_uri("https://API.Stripe.com/v1/charges") == "api/api.stripe.com"
     # Round 4 (E9/F2): internal-only hosts fail closed
     with pytest.raises(ValueError):
@@ -334,7 +334,7 @@ def test_map_resource_uri_canonical_forms() -> None:
 
 def test_resources_read_allow_and_deny(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    _grant_approved(pg, "reader-bot", "read", "code/workspace/README.md")
+    _grant_approved(pg, "reader-bot", "read", "code/@abs/workspace/README.md")
     _grant_approved(pg, "reader-bot", "read", "api/docs.python.org")
     _grant_approved(pg, "reader-bot", "read", "doc/wiki://handbook")
 
@@ -362,7 +362,7 @@ def test_resources_read_allow_and_deny(oxigraph_tmp_path: Path) -> None:
     assert denied is not None
     assert denied["error"]["code"] == ACCESS_DENIED_ERROR_CODE
     assert denied["error"]["data"]["action"] == "read"
-    assert denied["error"]["data"]["resource"] == "code/etc/shadow"
+    assert denied["error"]["data"]["resource"] == "code/@abs/etc/shadow"
     assert len(server.received) == 3
 
 
@@ -448,7 +448,7 @@ def test_shadow_mode_forwards_and_records_observed_calls_and_denials(
     assert proxy.shadow_denials[1].outcome == "shadow_deny"
     assert proxy.shadow_denials[1].resource == "mcp/github/delete_repo"
     assert proxy.shadow_denials[2].outcome == "shadow_deny"
-    assert proxy.shadow_denials[2].resource == "code/secrets/keys.env"
+    assert proxy.shadow_denials[2].resource == "code/@abs/secrets/keys.env"
 
 
 # ── auto_propose=True & deduplication ──────────────────────────────────────
@@ -512,7 +512,7 @@ def test_auto_propose_stages_and_deduplicates_grants_in_oxigraph(
 
     proposed_all = pg.list_grants(status=GrantStatus.PROPOSED, subject="new-agent")
     assert len(proposed_all) == 2
-    res_grants = [g for g in proposed_all if g.resource == "code/docs/spec.md"]
+    res_grants = [g for g in proposed_all if g.resource == "code/@abs/docs/spec.md"]
     assert len(res_grants) == 1
     assert res_grants[0].action == "read"
 

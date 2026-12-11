@@ -311,8 +311,13 @@ def _clean_rel_path(file_path: Path, scope_root: Path) -> str:
 
 
 def _clean_code_resource_path(raw: str) -> str:
-    cleaned = raw.strip().lstrip("./").lstrip("/")
-    return cleaned or "*"
+    # Only a leading "./" is dropped. Dotfiles (".env") keep their dot, and "../" or
+    # absolute paths are kept so callers can resolve them (code_tree) or so the graph's
+    # resource validation refuses them, rather than renaming them to a workspace path.
+    cleaned = raw.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned if cleaned and cleaned != "." else "*"
 
 
 def _action_from_open_mode(mode: str | None) -> str:

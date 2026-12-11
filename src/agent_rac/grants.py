@@ -31,6 +31,7 @@ from .data_scope import (
 )
 from .decision_log import CandidateOutcome, DecisionRecord, SubjectDecision
 from .invariants import _BASE, GRAPH_IRI, run_all_invariants
+from .paths import OUTSIDE_PREFIX, canonical_code_path
 from .vocabulary import ActionTier, SensitivityLevel, action_satisfies, normalize_action
 
 if TYPE_CHECKING:
@@ -2672,8 +2673,15 @@ class GrantStore:
                 continue
             key = posixpath.normpath(full).lstrip("/")
             if key and key != ".":
+                # Every name a guard or the proxy can give this path: the legacy absolute
+                # form, the outside-workspace form, and the workspace-relative form.
                 out.append(f"code/{key}")
-        return tuple(out)
+                out.append(f"code/{OUTSIDE_PREFIX}{key}")
+                try:
+                    out.append(f"code/{canonical_code_path(full)}")
+                except ValueError:
+                    pass
+        return tuple(dict.fromkeys(out))
 
     def _subject_has_grant_at(
         self,

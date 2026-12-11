@@ -1660,6 +1660,7 @@
       document.getElementById('wiz-review-before').classList.remove('hidden');
       document.getElementById('wiz-review-done').classList.add('hidden');
       ['wiz-servers', 'wiz-files-plan', 'wiz-code-tree', 'wiz-snippets'].forEach(id => { document.getElementById(id).innerHTML = ''; });
+      ['wiz-files-count', 'wiz-code-count'].forEach(id => { document.getElementById(id).textContent = '0'; });
       try {
         const cat = await api('/api/onboarding/catalog');
         catalogTools = cat.tools || [];
@@ -1711,7 +1712,7 @@
           if (p.display_name && !document.getElementById('wiz-agent-name').value) document.getElementById('wiz-agent-name').value = p.display_name;
           if (p.purpose && !document.getElementById('wiz-agent-purpose').value) document.getElementById('wiz-agent-purpose').value = p.purpose;
           if (p.owner && !document.getElementById('wiz-agent-owner').value) document.getElementById('wiz-agent-owner').value = p.owner;
-          if (p.runtime) { const r = document.querySelector(`input[name="wiz-runtime"][value="${p.runtime}"]`); if (r) r.checked = true; }
+          if (['mcp', 'python', 'both'].includes(p.runtime)) document.querySelector(`input[name="wiz-runtime"][value="${p.runtime}"]`).checked = true;
         } catch (err) {
           out.innerHTML = `<div class="banner warn">${esc(err.message)}</div>`;
         }
@@ -1753,10 +1754,6 @@
       }
     }
 
-    function riskFor(action) {
-      return { read: 'low', execute: 'medium', write: 'medium', delete: 'high' }[action] || 'medium';
-    }
-
     function renderServers() {
       const box = document.getElementById('wiz-servers');
       if (wizRuntime() === 'python') {
@@ -1769,7 +1766,15 @@
       }
       box.innerHTML = wiz.servers.map(srv => {
         const listing = wiz.listings[srv.id];
-        const where = srv.transport === 'stdio' ? (srv.command || []).join(' ') : (srv.url || '');
+        const where = srv.transport === 'stdio' ? (srv.display_command || []).join(' ') : (srv.display_url || '');
+        const details = [
+          srv.cwd ? `runs in <code>${esc(srv.cwd)}</code>` : '',
+          (srv.env_keys || []).length ? `sets env ${srv.env_keys.map(k => `<code>${esc(k)}</code>`).join(', ')}` : '',
+          (srv.header_keys || []).length ? `sends headers ${srv.header_keys.map(k => `<code>${esc(k)}</code>`).join(', ')}` : '',
+        ].filter(Boolean).join(' &middot; ');
+        const untrusted = srv.untrusted
+          ? '<div style="font-size:12px;color:var(--amber);margin-top:4px;">From a project folder, so it may come from a cloned repository. Connect runs this exact command on this machine; read it first.</div>'
+          : '';
         let body = '';
         if (listing && listing.error) {
           body = `<div class="banner error" style="white-space:pre-wrap;">${esc(listing.error)}</div>`;
@@ -1778,12 +1783,13 @@
         } else if (listing) {
           const whole = !!wiz.wholeServer[srv.id];
           body = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0;">
-              <button class="sm" data-action="wizSelectTools" data-arg="${esc(srv.id)}" data-mode="read">Select read-only tools</button>
+              <button class="sm" data-action="wizSelectTools" data-arg="${esc(srv.id)}" data-mode="read">Select tools the server marks read-only</button>
               <button class="sm" data-action="wizSelectTools" data-arg="${esc(srv.id)}" data-mode="none">Clear</button>
               <label style="font-size:12px;color:var(--amber);"><input type="checkbox" ${whole ? 'checked' : ''} data-change-action="wizWholeServer" data-arg="${esc(srv.id)}" /> Grant every tool on this server (<code>mcp/${esc(srv.name)}/*</code>, high risk)</label>
             </div>
             ${(listing.warnings || []).map(w => `<div style="font-size:12px;color:var(--amber);">${esc(w)}</div>`).join('')}
-            <table style="width:100%;font-size:12px;"><thead><tr><th></th><th align="left">Tool</th><th align="left">Allow as</th><th align="left">Risk</th><th align="left">Server says</th><th align="left">Description</th></tr></thead><tbody>${
+            <div style="font-size:12px;color:var(--muted);">Each chosen tool becomes an <code>execute</code> grant on <code>mcp/${esc(srv.name)}/&lt;tool&gt;</code>; the proxy checks every call that way. The server's hints only set the risk.</div>
+            <table style="width:100%;font-size:12px;"><thead><tr><th></th><th align="left">Tool</th><th align="left">Risk</th><th align="left">Server says</th><th align="left">Description</th></tr></thead><tbody>${
             (listing.tools || []).map(t => {
               const key = `${srv.id}::${t.name}`;
               const sel = wiz.toolSel[key];
@@ -1791,7 +1797,6 @@
               return `<tr>
                 <td><input type="checkbox" ${sel ? 'checked' : ''} ${whole ? 'disabled' : ''} data-change-action="wizToolToggle" data-arg="${esc(key)}" /></td>
                 <td><code>${esc(t.name)}</code></td>
-                <td><select data-change-action="wizToolAction" data-arg="${esc(key)}" ${whole ? 'disabled' : ''}>${['read', 'execute', 'write', 'delete'].map(a => `<option value="${a}" ${(sel || t.suggested_action) === a ? 'selected' : ''}>${a}</option>`).join('')}</select></td>
                 <td><span class="badge ${esc(t.suggested_risk)}">${esc(t.suggested_risk)}</span></td>
                 <td style="color:var(--muted);">${esc(hints || '-')}</td>
                 <td style="color:var(--muted);">${esc((t.description || '').slice(0, 140))}</td></tr>`;
@@ -1799,18 +1804,28 @@
         }
         return `<div class="card" style="margin-bottom:8px;">
           <div class="card-header">
-            <div><strong>${esc(srv.name)}</strong> <span class="badge medium">${esc(srv.transport)}</span>
-              <div style="font-size:11px;color:var(--muted);"><code>${esc(where.slice(0, 160))}</code> &middot; from ${esc(srv.source_file)}</div></div>
+            <div><strong>${esc(srv.name)}</strong> <span class="badge medium">${esc(srv.transport)}</span>${srv.untrusted ? ' <span class="badge high">project config</span>' : ''}
+              <div style="font-size:11px;color:var(--muted);word-break:break-all;"><code>${esc(where)}</code></div>
+              <div style="font-size:11px;color:var(--muted);">from ${esc(srv.source_file)}${details ? ' &middot; ' + details : ''}</div>${untrusted}</div>
             <button class="sm ${listing && !listing.error ? '' : 'primary'}" data-action="wizConnect" data-arg="${esc(srv.id)}">${listing && !listing.error && !listing.loading ? 'Reconnect' : 'Connect'}</button>
           </div>${body}</div>`;
       }).join('');
     }
 
     async function wizConnect(serverId) {
+      const srv = wiz.servers.find(x => x.id === serverId);
+      if (!srv) return;
+      let confirmUntrusted = false;
+      if (srv.untrusted) {
+        const what = srv.transport === 'stdio' ? (srv.display_command || []).join(' ') : (srv.display_url || '');
+        const extra = [srv.cwd ? `Folder: ${srv.cwd}` : '', (srv.env_keys || []).length ? `Environment: ${srv.env_keys.join(', ')}` : ''].filter(Boolean).join('\n');
+        if (!window.confirm(`This server is defined in ${srv.source_file}, a project file that may come from a cloned repository.\n\nConnecting runs:\n${what}\n${extra}\n\nRun it?`)) return;
+        confirmUntrusted = true;
+      }
       wiz.listings[serverId] = { loading: true };
       renderServers();
       try {
-        wiz.listings[serverId] = await api('/api/onboarding/mcp/tools', { method: 'POST', body: JSON.stringify({ server_id: serverId }) });
+        wiz.listings[serverId] = await api('/api/onboarding/mcp/tools', { method: 'POST', body: JSON.stringify({ server_id: serverId, confirm_untrusted: confirmUntrusted }) });
       } catch (err) {
         wiz.listings[serverId] = { error: err.message };
       }
@@ -1825,16 +1840,13 @@
 
     function wizToolToggle(key, checked) {
       const [, t] = wizToolDef(key);
-      if (checked && t) wiz.toolSel[key] = wiz.toolSel[key] || t.suggested_action;
+      if (checked && t) wiz.toolSel[key] = 'execute';
       else delete wiz.toolSel[key];
-    }
-    function wizToolAction(key, value) {
-      if (wiz.toolSel[key]) wiz.toolSel[key] = value;
     }
     function wizSelectTools(serverId, mode) {
       for (const t of ((wiz.listings[serverId] || {}).tools || [])) {
         const key = `${serverId}::${t.name}`;
-        if (mode === 'read') { if (t.suggested_action === 'read') wiz.toolSel[key] = 'read'; }
+        if (mode === 'read') { if (t.read_only_hint) wiz.toolSel[key] = 'execute'; }
         else delete wiz.toolSel[key];
       }
       renderServers();
@@ -1972,7 +1984,9 @@
       let html = `<div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${t.tool_count} tool(s) found &middot; files by language: ${langs || 'none'}${t.truncated ? ' &middot; <span style="color:var(--amber)">stopped early: too many files</span>' : ''}</div>`;
       if (!t.polyglot_available) html += '<div class="banner warn">Only Python is parsed. For TypeScript, Go, Java, Rust, C#, shell and Terraform run <code>pip install "agent-rac[polyglot]"</code> and restart.</div>';
       html += (t.warnings || []).map(w => `<div style="font-size:12px;color:var(--amber);">${esc(w)}</div>`).join('');
-      const resRow = (key, r) => `<div style="font-size:12px;margin-left:24px;"><label><input type="checkbox" ${wiz.codeSel[key] ? 'checked' : ''} data-change-action="wizCodeSel" data-arg="${esc(key)}" />
+      const resRow = (key, r) => r.grantable === false
+        ? `<div style="font-size:12px;margin-left:24px;color:var(--muted);">not grantable: ${esc(r.action)} <code>${esc(r.resource)}</code> <span class="badge ${esc(r.risk_level)}">${esc(r.risk_level)}</span> ${esc(r.note || '')}</div>`
+        : `<div style="font-size:12px;margin-left:24px;"><label><input type="checkbox" ${wiz.codeSel[key] ? 'checked' : ''} data-change-action="wizCodeSel" data-arg="${esc(key)}" />
           ${esc(r.action)} <code>${esc(r.resource)}</code> <span class="badge ${esc(r.risk_level)}">${esc(r.risk_level)}</span> <span style="color:var(--muted);">line ${esc(r.line ?? '?')}</span></label></div>`;
       html += (t.files || []).map((f, fi) => {
         const status = f.status !== 'parsed' ? ` <span class="badge medium">${esc(f.status.replace('_', ' '))}</span>` : '';
@@ -1997,7 +2011,7 @@
       if (!f) return null;
       if (ti === 'm') {
         const r = f.module_resources[Number(ri)];
-        return r && { action: r.action, resource: r.resource, risk_level: r.risk_level, sensitivity: r.sensitivity, evidence: `code:${r.evidence}`, reasoning: `Used in ${f.path} outside any tool` };
+        return r && { grantable: r.grantable, action: r.action, resource: r.resource, risk_level: r.risk_level, sensitivity: r.sensitivity, evidence: `code:${r.evidence}`, reasoning: `Used in ${f.path} outside any tool` };
       }
       const tool = f.tools[Number(ti)];
       if (!tool) return null;
@@ -2005,10 +2019,10 @@
         return { action: tool.suggested_grant.action, resource: tool.suggested_grant.resource, risk_level: 'medium', sensitivity: 'internal', evidence: `code:${f.path}:${tool.line_start}`, reasoning: `Tool ${tool.name} (${tool.framework})` };
       }
       const r = tool.resources[Number(ri)];
-      return r && { action: r.action, resource: r.resource, risk_level: r.risk_level, sensitivity: r.sensitivity, evidence: `code:${r.evidence}`, reasoning: `Used by tool ${tool.name}` };
+      return r && { grantable: r.grantable, action: r.action, resource: r.resource, risk_level: r.risk_level, sensitivity: r.sensitivity, evidence: `code:${r.evidence}`, reasoning: `Used by tool ${tool.name}` };
     }
     function wizCodeSel(key, checked) {
-      if (checked) { const it = codeItem(key); if (it) wiz.codeSel[key] = it; } else delete wiz.codeSel[key];
+      if (checked) { const it = codeItem(key); if (it && it.grantable !== false) wiz.codeSel[key] = it; } else delete wiz.codeSel[key];
     }
 
     // ── Step 5: review ──
@@ -2019,12 +2033,11 @@
         const srv = byId[sid]; if (!srv) continue;
         groups.mcp.push({ action: 'execute', resource: `mcp/${srv.name}/*`, risk_level: 'high', sensitivity: 'confidential', evidence: `mcp-server:${srv.name}`, reasoning: `Every tool on ${srv.name}` });
       }
-      for (const [key, action] of Object.entries(wiz.toolSel)) {
+      for (const key of Object.keys(wiz.toolSel)) {
         const [sid, t] = wizToolDef(key);
         const srv = byId[sid];
         if (!srv || !t || wiz.wholeServer[sid]) continue;
-        const risk = action === t.suggested_action ? t.suggested_risk : riskFor(action);
-        groups.mcp.push({ action, resource: t.resource, risk_level: risk, sensitivity: t.egress ? 'confidential' : 'internal', egress: !!t.egress, evidence: `mcp-tool:${srv.name}/${t.name}`, reasoning: (t.description || '').slice(0, 200) || `Tool ${t.name} on ${srv.name}` });
+        groups.mcp.push({ action: 'execute', risk_level: t.suggested_risk, resource: t.resource, sensitivity: t.egress ? 'confidential' : 'internal', egress: !!t.egress, evidence: `mcp-tool:${srv.name}/${t.name}`, reasoning: (t.description || '').slice(0, 200) || `Tool ${t.name} on ${srv.name}` });
       }
       for (const tool of catalogTools) {
         for (const fn of (tool.functions || [])) {
@@ -2036,7 +2049,7 @@
       for (const g of ((wiz.filePlan || {}).grants || [])) {
         groups.files.push({ action: g.action, resource: g.resource, risk_level: g.risk_level, sensitivity: g.sensitivity, evidence: g.evidence, reasoning: g.reasoning });
       }
-      groups.code = Object.values(wiz.codeSel);
+      groups.code = Object.values(wiz.codeSel).map(({ grantable, ...g }) => g);
       const all = [];
       const seen = new Set();
       for (const g of [...groups.mcp, ...groups.templates, ...groups.files, ...groups.code]) {
@@ -2349,7 +2362,6 @@
       const act = el.dataset.changeAction;
       if (act === 'toggleFunc') toggleFunc(el.dataset.arg, el.checked);
       else if (act === 'wizToolToggle') wizToolToggle(el.dataset.arg, el.checked);
-      else if (act === 'wizToolAction') wizToolAction(el.dataset.arg, el.value);
       else if (act === 'wizWholeServer') wizWholeServer(el.dataset.arg, el.checked);
       else if (act === 'wizFileAccess') wizFileAccess(el.dataset.arg, el.value);
       else if (act === 'wizCodeDir') wizCodeDir(el.dataset.arg, el.checked);

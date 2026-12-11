@@ -185,7 +185,7 @@ class TestResourceExtractors:
         assert extractor(("./src/app.py",), {}) == ("read", "code/src/app.py")
         assert extractor((), {"path": "src/sub/../utils/io.py"}) == ("read", "code/src/utils/io.py")
         assert extractor((Path("src\\main.py"),), {}) == ("read", "code/src/main.py")
-        assert extractor(("/etc/passwd",), {}) == ("read", "code/etc/passwd")
+        assert extractor(("/etc/passwd",), {}) == ("read", "code/@abs/etc/passwd")
 
         _grant_approved(graph, "agent:coder", "read", "code/src/*")
         rac = RacGuard(graph, agent_id="agent:coder")

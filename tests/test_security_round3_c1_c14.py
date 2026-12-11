@@ -363,7 +363,7 @@ def test_d3_d5_d6_argument_walker_depth_nested_lists_urls_and_paths(
 
     # D3: Nested lists inside paths are traversed
     derived = derive_argument_resources("read_files", {"paths": ["src/a.py", ["/etc/passwd"]]})
-    assert ("read", "code/etc/passwd") in derived
+    assert ("read", "code/@abs/etc/passwd") in derived
 
     # D3: Nesting deeper than max_depth=8 fails closed instead of silently returning []
     deep: dict[str, Any] = {"path": "/etc/passwd"}
@@ -387,7 +387,7 @@ def test_d3_d5_d6_argument_walker_depth_nested_lists_urls_and_paths(
     file_ext = extract_file_resource("path", action="read")
     with pytest.raises(ValueError, match="NUL"):
         file_ext((), {"path": "/workspace/a.py\x00.txt"})
-    assert file_ext((), {"path": "file:///etc/shadow"}) == ("read", "code/etc/shadow")
+    assert file_ext((), {"path": "file:///etc/shadow"}) == ("read", "code/@abs/etc/shadow")
     _, tilde_res = file_ext((), {"path": "~/.ssh/id_rsa"})
     assert tilde_res.endswith("/.ssh/id_rsa")
     assert "~" not in tilde_res

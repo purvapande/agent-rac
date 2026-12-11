@@ -925,7 +925,7 @@ def generate_onboarding_snippets(
     remote: list[str] = []
     for srv in servers or []:
         if getattr(srv, "transport", "stdio") != "stdio" or not getattr(srv, "command", None):
-            remote.append(f"{srv.name} ({srv.url})")
+            remote.append(f"{srv.name} ({getattr(srv, 'display_url', None) or 'remote'})")
             continue
         env: dict[str, str] = dict(root_env)
         for key in getattr(srv, "env_keys", []) or []:
@@ -941,11 +941,14 @@ def generate_onboarding_snippets(
                 "--mode",
                 "shadow",
                 "--",
-                *srv.command,
+                # Redacted: secret-looking arguments show as <redacted>; keep your values.
+                *(getattr(srv, "display_command", None) or srv.command),
             ],
         }
         if env:
             entry["env"] = env
+        if getattr(srv, "cwd", None):
+            entry["cwd"] = srv.cwd
         entries[srv.name] = entry
     if entries:
         sources = sorted(
@@ -955,7 +958,8 @@ def generate_onboarding_snippets(
         out["mcp_config_note"] = (
             "Replace these entries in: "
             + ", ".join(sources)
-            + ". Start in shadow mode, check the Agent Activity tab, then change "
+            + ". Arguments shown as <redacted> keep the value from your current config. "
+            "Start in shadow mode, check the Agent Activity tab, then change "
             "--mode shadow to --mode enforce."
         )
     if remote:

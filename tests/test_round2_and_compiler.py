@@ -129,10 +129,10 @@ def test_b4_b5_b6_b8_recursive_multi_arg_enforcement(oxigraph_tmp_path: Path) ->
         },
     )
     resources = {r for _, r in derived}
-    assert "code/etc/passwd" in resources
-    assert "code/etc/hosts" in resources
-    assert "code/etc/shadow" in resources
-    assert "code/var/secret.key" in resources
+    assert "code/@abs/etc/passwd" in resources
+    assert "code/@abs/etc/hosts" in resources
+    assert "code/@abs/etc/shadow" in resources
+    assert "code/@abs/var/secret.key" in resources
     assert "api/evil.example" in resources
 
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from agent_rac import polyglot_scanner
-from agent_rac.code_tree import CodeFile, CodeTool, CodeTree, build_code_tree
+from agent_rac.code_tree import CodeFile, CodeResource, CodeTool, CodeTree, build_code_tree
 
 needs_polyglot = pytest.mark.skipif(
     not polyglot_scanner.is_polyglot_available(),
@@ -121,13 +121,13 @@ class TestPython:
         assert _pairs(tools["send_report"]) == {("write", "api/hooks.slack.com")}
         assert _pairs(tools["run_job"]) == {("execute", "infra/kubectl")}
         assert _pairs(tools["refund"]) == {("write", "table/payments")}
-        assert _pairs(tools["read_notes"]) == {("read", "code/notes/today.txt")}
-        assert _pairs(tools["write_notes"]) == {("write", "code/notes/out.txt")}
+        assert _pairs(tools["read_notes"]) == {("read", "code/repo/notes/today.txt")}
+        assert _pairs(tools["write_notes"]) == {("write", "code/repo/notes/out.txt")}
         assert _pairs(tools["adk_fn"]) == {("read", "api/api.weather.example.com")}
         assert tools["plain_mcp"].resources == []
         # module-level and helper findings stay in module_resources; imports are dropped
         module = {(r.action, r.resource) for r in f.module_resources}
-        assert ("read", "code/config/settings.yaml") in module
+        assert ("read", "code/repo/config/settings.yaml") in module
         assert ("read", "table/customers") in module
         assert not any(r.resource == "code/subprocess" for r in f.module_resources)
         # guarded detection
@@ -259,7 +259,7 @@ class TestTypeScript:
         assert _pairs(tools["create_invoice"]) == {("write", "api/api.stripe.com")}
         assert tools["create_invoice"].line_start == 2
         assert tools["create_invoice"].line_end == 4
-        assert _pairs(tools["list_files"]) == {("read", "code/data/index.json")}
+        assert _pairs(tools["list_files"]) == {("read", "code/svc/data/index.json")}
         assert _pairs(tools["weather"]) == {("read", "api/api.weather.example.com")}
         assert _pairs(tools["search"]) == {("read", "api/search.example.com")}  # via helper()
         assert _pairs(tools["lookup"]) == {("read", "table/orders")}
@@ -457,3 +457,70 @@ class TestSafetyAndLimits:
         assert py.status == "parsed"
         assert len(py.tools) == 8
         assert any("agent-rac[polyglot]" in w for w in tree.warnings)
+
+
+# ── Canonical file resources ───────────────────────────────────────────────
+
+_FILES_JS = """\
+const fs = require("fs");
+server.tool("t", async (p) => {
+  fs.readFileSync(".env");
+  fs.readFileSync("./.ssh/id_rsa");
+  fs.readFileSync("../shared/cfg");
+  fs.readFileSync("data/x.csv");
+  fs.readFileSync("../../../etc/passwd");
+  fs.readFileSync("/etc/hostname");
+  fs.readFileSync(p);
+});
+"""
+
+
+def _by_name(tool: CodeTool) -> dict[str, CodeResource]:
+    return {r.resource: r for r in tool.resources}
+
+
+def _multi_repo(tmp_path: Path) -> dict[str, CodeResource]:
+    root = tmp_path / "scan"
+    _write(root, "billing/src/tools.js", _FILES_JS)
+    (root / "shared").mkdir()
+    tree = build_code_tree(root, ["billing"])
+    return _by_name(_tools(_file(tree, "billing/src/tools.js"))["t"])
+
+
+@needs_polyglot
+def test_file_resources_canonical_and_resolved_against_repo(tmp_path: Path) -> None:
+    res = _multi_repo(tmp_path)
+    env = res["code/billing/.env"]  # dotfile keeps its dot, re-scored as sensitive
+    assert env.grantable
+    assert env.sensitivity in ("restricted", "control_plane")
+    assert env.risk_level != "low"
+    assert "code/billing/.ssh/id_rsa" in res
+    assert res["code/billing/data/x.csv"].grantable  # against the repo folder
+    assert res["code/shared/cfg"].grantable  # ../ inside the scan root
+    assert "code/env" not in res
+    assert "code/ssh/id_rsa" not in res
+
+
+@needs_polyglot
+def test_outside_workspace_paths_not_grantable(tmp_path: Path) -> None:
+    res = _multi_repo(tmp_path)
+    outside = {n: r for n, r in res.items() if r.note == "path outside the workspace"}
+    assert any(n.endswith("etc/passwd") for n in outside)
+    assert any(n.endswith("etc/hostname") for n in outside)
+    assert all(not r.grantable and r.risk_level == "critical" for r in outside.values())
+
+
+@needs_polyglot
+def test_dynamic_path_not_grantable(tmp_path: Path) -> None:
+    dyn = _multi_repo(tmp_path)["code/*"]
+    assert not dyn.grantable
+    assert "dynamic path" in (dyn.note or "")
+
+
+@needs_polyglot
+def test_single_root_relative_literal(tmp_path: Path) -> None:
+    _write(tmp_path, "t.js", 'server.tool("t", async () => { fs.readFileSync("data/x.csv"); });\n')
+    tool = _tools(_file(build_code_tree(tmp_path, ["."]), "t.js"))["t"]
+    assert [r.resource for r in tool.resources] == ["code/data/x.csv"]
+    assert tool.resources[0].grantable
+    assert tool.resources[0].note is None

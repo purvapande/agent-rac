@@ -330,7 +330,7 @@ def test_a9_a10_mcp_proxy_method_canonicalization_batches_and_default_deny(
     assert batch_resp[3]["error"]["code"] == ACCESS_DENIED_ERROR_CODE
 
     # A10: resources/list filtered by policy
-    _grant_approved(pg, "agent:bot", "read", "code/allowed.py")
+    _grant_approved(pg, "agent:bot", "read", "code/@abs/allowed.py")
     res_list = proxy.handle_message({"jsonrpc": "2.0", "id": 20, "method": "resources/list"})
     assert isinstance(res_list, dict)
     assert res_list["result"]["resources"] == [{"uri": "file:///allowed.py"}]
