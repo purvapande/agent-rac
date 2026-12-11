@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, Field
 
-from .grants import GrantNode, GrantStatus, ProposalRefusedError, RiskLevel, resolve_proposer
+from .grants import GrantNode, GrantStatus, ProposalRefusedError, RiskLevel, proposer_for
 from .graph import PermissionGraph
 from .models import BoundaryScanResult
 from .vocabulary import (
@@ -1132,6 +1132,7 @@ class MultiSurfaceScanner:
         graph: PermissionGraph | None = None,
         stage_proposals: bool = True,
         proposed_by: str = "rac-scan",
+        created_by: str | None = None,
         yaml_out: str | Path | None = None,
         report_out: str | Path | None = None,
     ) -> DiscoveryReport:
@@ -1169,24 +1170,25 @@ class MultiSurfaceScanner:
         staged_grants: list[GrantNode] = []
         if stage_proposals:
             pg = graph or PermissionGraph()
-            for f in findings:
-                try:
-                    grant = pg.propose_grant(
-                        agent_id,
-                        f.action,
-                        f.resource,
-                        proposed_by=resolve_proposer(pg, proposed_by),
-                        risk_level=f.risk_level,
-                        evidence=f.evidence,
-                        reasoning=f.reasoning,
-                        sensitivity=f.sensitivity,
-                    )
-                except ProposalRefusedError as exc:
-                    # Never permitted (permission system or protected table): not staged for
-                    # review. The finding stays in the report under "should not be permitted".
-                    logger.info("Not staged %s %s: %s", f.action, f.resource, exc)
-                    continue
-                staged_grants.append(grant)
+            with proposer_for(pg, agent_id, proposed_by, created_by=created_by) as proposer:
+                for f in findings:
+                    try:
+                        grant = pg.propose_grant(
+                            agent_id,
+                            f.action,
+                            f.resource,
+                            proposed_by=proposer,
+                            risk_level=f.risk_level,
+                            evidence=f.evidence,
+                            reasoning=f.reasoning,
+                            sensitivity=f.sensitivity,
+                        )
+                    except ProposalRefusedError as exc:
+                        # Never permitted (permission system or protected table): not
+                        # staged. The finding stays in the report as "should not be permitted".
+                        logger.info("Not staged %s %s: %s", f.action, f.resource, exc)
+                        continue
+                    staged_grants.append(grant)
 
         report = DiscoveryReport(
             agent_id=agent_id,
@@ -1354,6 +1356,7 @@ def scan_directory(
     graph: PermissionGraph | None = None,
     stage_proposals: bool = True,
     proposed_by: str = "rac-scan",
+    created_by: str | None = None,
     yaml_out: str | Path | None = None,
     report_out: str | Path | None = None,
 ) -> DiscoveryReport:
@@ -1364,6 +1367,7 @@ def scan_directory(
         graph=graph,
         stage_proposals=stage_proposals,
         proposed_by=proposed_by,
+        created_by=created_by,
         yaml_out=yaml_out,
         report_out=report_out,
     )

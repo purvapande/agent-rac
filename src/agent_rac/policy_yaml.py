@@ -9,6 +9,7 @@ NEVER auto-approves permissions.
 from __future__ import annotations
 
 import re
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .grants import GrantNode, GrantStatus, RiskLevel, resolve_proposer
+from .grants import GrantNode, GrantStatus, RiskLevel, proposer_for
 from .vocabulary import (
     DEFAULT_IRI_BASE,
     VOCABULARY,
@@ -545,35 +546,50 @@ def import_yaml_as_proposals(
     graph: PermissionGraph,
     yaml_path: str | Path,
     proposed_by: str = "rac-yaml",
+    *,
+    created_by: str | None = None,
 ) -> list[GrantNode]:
     """Import grant declarations from ``rac.yaml`` as ``status='proposed'`` Grant Nodes.
 
     Registers any ``custom_categories`` declared in the YAML into ``VOCABULARY``.
     NEVER auto-approves imported grants — every imported grant requires explicit
     human approval before ``can_act`` will evaluate to ``True``.
+
+    When the store requires onboarding runs, one run is opened per agent in the file
+    (started by *created_by*) and closed at the end, unless *proposed_by* is a run already.
     """
     spec = load_policy_yaml(yaml_path)
     _register_custom_categories(spec)
 
     created: list[GrantNode] = []
-    for grant in spec.all_grants():
-        assert grant.subject is not None
-        node = graph.propose_grant(
-            grant.subject,
-            grant.action,
-            grant.resource,
-            proposed_by=resolve_proposer(graph, proposed_by),
-            risk_level=grant.risk_level,
-            evidence=grant.evidence,
-            reasoning=grant.reasoning,
-            sensitivity=grant.sensitivity,
-            effective_from=grant.effective_from,
-            effective_until=grant.effective_until,
-            recommendation=grant.recommendation,
-            recommendation_reasons=grant.recommendation_reasons,
-        )
-        created.append(node)
+    with ExitStack() as runs:
+        run_for: dict[str, str] = {}
+        for grant in spec.all_grants():
+            assert grant.subject is not None
+            if grant.subject not in run_for:
+                run_for[grant.subject] = runs.enter_context(
+                    proposer_for(graph, grant.subject, proposed_by, created_by=created_by)
+                )
+            created.append(_propose_spec(graph, grant, run_for[grant.subject]))
     return created
+
+
+def _propose_spec(graph: PermissionGraph, grant: GrantSpec, proposer: str) -> GrantNode:
+    assert grant.subject is not None
+    return graph.propose_grant(
+        grant.subject,
+        grant.action,
+        grant.resource,
+        proposed_by=proposer,
+        risk_level=grant.risk_level,
+        evidence=grant.evidence,
+        reasoning=grant.reasoning,
+        sensitivity=grant.sensitivity,
+        effective_from=grant.effective_from,
+        effective_until=grant.effective_until,
+        recommendation=grant.recommendation,
+        recommendation_reasons=grant.recommendation_reasons,
+    )
 
 
 def export_graph_to_yaml(

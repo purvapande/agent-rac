@@ -51,7 +51,7 @@ def _grant(
     *,
     mode: str = "standing",
 ) -> str:
-    node = pg.propose_grant(subject, action, resource, proposed_by=pg.proposer_id("test"), execution_mode=mode)
+    node = pg.propose_grant(subject, action, resource, proposed_by=pg.start_onboarding_session(subject, created_by="human:test").agent_id, execution_mode=mode)
     pg.approve_grant(node.grant_id, "human:alice", execution_mode=mode)
     return node.grant_id
 

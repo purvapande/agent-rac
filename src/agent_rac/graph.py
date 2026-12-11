@@ -1517,14 +1517,13 @@ class PermissionGraph:
     def approve_grant(self, *args: Any, **kwargs: Any) -> Any:
         return self.grant_store.approve_grant(*args, **kwargs)
 
-    @property
-    def onboarding_agent_id(self) -> str | None:
-        """The registered onboarding agent ID, the only agent allowed to file proposals."""
-        return self.grant_store.onboarding_agent_id()
+    def onboarding_runs_required(self) -> bool:
+        """True once startup switched on "only an open onboarding run may propose"."""
+        return bool(self.grant_store.onboarding_runs_required())
 
-    def ensure_onboarding_agent(self, *, rotate: bool = False) -> str:
-        """Generate and register the onboarding agent ID if missing. Run at startup."""
-        return self.grant_store.ensure_onboarding_agent(rotate=rotate)
+    def require_onboarding_runs(self) -> None:
+        """Startup: only open onboarding runs may file proposals from now on."""
+        self.grant_store.require_onboarding_runs()
 
     def start_onboarding_session(self, *args: Any, **kwargs: Any) -> Any:
         """New onboarding agent for one onboarding run, limited to the agent being onboarded."""
@@ -1536,13 +1535,6 @@ class PermissionGraph:
     def get_onboarding_session(self, agent_id: str) -> Any:
         return self.grant_store.get_onboarding_session(agent_id)
 
-    def proposer_id(self, default: str) -> str:
-        """Identity to file proposals as: the onboarding agent if registered, else *default*."""
-        from .grants import ONBOARDING_AGENT_PREFIX
-
-        if default.startswith(ONBOARDING_AGENT_PREFIX):
-            return default  # a per-run onboarding agent files as itself
-        return self.onboarding_agent_id or default
 
     def reject_grant(self, *args: Any, **kwargs: Any) -> Any:
         return self.grant_store.reject_grant(*args, **kwargs)

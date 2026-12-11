@@ -31,7 +31,7 @@ _GRAPH = pyoxigraph.NamedNode(GRAPH_IRI)
 
 
 def _propose(pg: PermissionGraph, subject: str, action: str, resource: str, **kw: Any) -> Any:
-    return pg.propose_grant(subject, action, resource, proposed_by=pg.proposer_id("scanner"), **kw)
+    return pg.propose_grant(subject, action, resource, proposed_by=pg.start_onboarding_session(subject, created_by="human:test").agent_id, **kw)
 
 
 # ── What the system marks on its own ─────────────────────────────────────────

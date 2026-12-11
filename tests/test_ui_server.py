@@ -81,7 +81,7 @@ def test_security_unauthenticated_requests_rejected(
     ui_env: tuple[str, str, Path, PermissionGraph],
 ) -> None:
     base_url, _token, _scan_root, graph = ui_env
-    proposal = graph.propose_grant("agent:rogue", "write", "table/orders", proposed_by=graph.proposer_id("x"))
+    proposal = graph.propose_grant("agent:rogue", "write", "table/orders", proposed_by=graph.start_onboarding_session("agent:rogue", created_by="human:test").agent_id)
 
     with httpx.Client(base_url=base_url, timeout=5.0) as anon:
         assert anon.get("/api/grants").status_code == 401
@@ -131,7 +131,7 @@ def test_security_cookie_bootstrap_csrf_and_origin_host_checks(
     ui_env: tuple[str, str, Path, PermissionGraph],
 ) -> None:
     base_url, token, _scan_root, graph = ui_env
-    proposal = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.proposer_id("scanner"))
+    proposal = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
 
     with httpx.Client(base_url=base_url, follow_redirects=False, timeout=5.0) as browser:
         # Query-string ?token= unlock is disabled (A14) so tokens never leak via URL/history

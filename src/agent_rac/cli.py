@@ -38,10 +38,20 @@ def _open_graph(
         graph = PermissionGraph(store_path=store, **kwargs)
     else:
         graph = PermissionGraph(**kwargs)
-    # Startup: generate and register the onboarding agent ID if this store has none.
-    # After this only that ID may file grant proposals; a person still approves each one.
-    graph.ensure_onboarding_agent()
+    # Startup: from now on only an open onboarding run may file grant proposals.
+    # A person still approves each one.
+    graph.require_onboarding_runs()
     return graph
+
+
+def _current_person() -> str:
+    """The person running the CLI, recorded as the starter of onboarding runs."""
+    import getpass
+
+    try:
+        return f"human:{getpass.getuser()}"
+    except Exception:  # noqa: BLE001 - no user name available
+        return "human:unknown"
 
 
 def _parse_iso_datetime(raw: str | None, *, flag_name: str) -> datetime | None:
@@ -189,7 +199,8 @@ def _cmd_import(args: argparse.Namespace) -> int:
         staged = import_yaml_as_proposals(
             graph,
             args.yaml_path,
-            proposed_by=graph.proposer_id(args.proposed_by),
+            proposed_by=args.proposed_by,
+            created_by=_current_person(),
         )
     except (FileNotFoundError, PolicyValidationError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -274,7 +285,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
         agent_id=agent_id,
         graph=graph,
         stage_proposals=True,
-        proposed_by=graph.proposer_id("rac-init"),
+        proposed_by="rac-init",
+        created_by=_current_person(),
     )
 
     yaml_out = Path(args.yaml_out)
@@ -676,7 +688,6 @@ def _open_decision_log(args: argparse.Namespace) -> Any:
 
 def _cmd_onboard_agent(args: argparse.Namespace) -> int:
     """Create (or close) a per-run onboarding agent, limited to one agent or app."""
-    import getpass
     from datetime import timedelta
 
     graph = _open_graph(args.store)
@@ -687,7 +698,7 @@ def _cmd_onboard_agent(args: argparse.Namespace) -> int:
     if not 0 < args.hours <= 24:
         print("Error: --hours must be more than 0 and at most 24", file=sys.stderr)
         return 2
-    created_by = args.created_by or f"human:{getpass.getuser()}"
+    created_by = args.created_by or _current_person()
     try:
         sess = graph.start_onboarding_session(
             args.subject, created_by=created_by, ttl=timedelta(hours=args.hours)

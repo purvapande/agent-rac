@@ -21,7 +21,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from .grants import GrantNode, RiskLevel, resolve_proposer
+from .grants import GrantNode, RiskLevel
 from .graph import PermissionGraph
 from .scanner import scan_directory
 
@@ -810,7 +810,6 @@ def generate_integration_snippets(
                 tool.mcp_server_name,
                 "--mode",
                 "shadow",
-                "--auto-propose",
                 "--",
                 *tool.mcp_sample_command,
             ],
@@ -827,9 +826,10 @@ rac = RacGuard(graph, agent_id="{clean_agent}", mode="shadow")
 safe_tools = guard_tools(my_tools, graph, agent_id="{clean_agent}", mode="shadow")
 """
 
-    cli_snippet = f"""# 1. Start in shadow mode (zero downtime — logs & proposes real tool calls)
+    cli_snippet = f"""# 1. Start in shadow mode (zero downtime; every refusal is logged with a decision ID.
+#    To grant something new, start an onboarding run: Onboard Agent or rac onboard-agent)
 rac mcp-proxy --agent {clean_agent} --server {chosen_tools[0].mcp_server_name} \\
-  --mode shadow --auto-propose -- {' '.join(chosen_tools[0].mcp_sample_command)}
+  --mode shadow -- {' '.join(chosen_tools[0].mcp_sample_command)}
 
 # 2. Once reviewed in the Approval Queue, flip to enforce mode:
 rac mcp-proxy --agent {clean_agent} --server {chosen_tools[0].mcp_server_name} \\
@@ -897,7 +897,7 @@ def load_sample_billing_agent(
             "agent:billing-bot",
             spec["action"],
             spec["resource"],
-            proposed_by=resolve_proposer(graph, proposed_by),
+            proposed_by=proposed_by,
             risk_level=spec["risk_level"],
             sensitivity=spec["sensitivity"],
             evidence=spec["evidence"],

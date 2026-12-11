@@ -13,6 +13,8 @@ import logging
 import re
 import unicodedata
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -109,10 +111,12 @@ class ExecutionMode(StrEnum):
     REQUIRE_HUMAN_APPROVAL = "require_human_approval"
 
 
-# Onboarding agent: the only agent identity allowed to file grant proposals once a
-# store has one registered. Its ID is generated at startup and kept in the store's
-# config graph so every process on the same store sees the same ID.
+# One onboarding flow: once startup has switched the rule on, only an open onboarding
+# run (a per-run onboarding agent, limited to one agent and started by a person) may file
+# grant proposals. The rule is kept in the store's config graph.
 CONFIG_GRAPH_IRI = f"{_BASE}/config"
+P_ONBOARDING_REQUIRED = f"{_BASE}/config/onboardingRunsRequired"
+# Retired: the store-wide onboarding agent of earlier builds. Read only to retire it.
 P_ONBOARDING_AGENT = f"{_BASE}/config/onboardingAgent"
 _CONFIG_NODE = f"{_BASE}/config/system"
 ONBOARDING_AGENT_PREFIX = "agent:rac-onboarding-"
@@ -123,6 +127,7 @@ PROPOSAL_REFUSED_PROPOSER = "PROPOSER_NOT_ALLOWED"
 PROPOSAL_REFUSED_SELF_GRANT = "ONBOARDING_AGENT_SELF_GRANT"
 PROPOSAL_REFUSED_SCOPE = "ONBOARDING_SCOPE"
 PROPOSAL_REFUSED_SESSION_CLOSED = "ONBOARDING_SESSION_CLOSED"
+PROPOSAL_ONBOARDING_RUN_REQUIRED = "ONBOARDING_RUN_REQUIRED"
 
 # Per-run onboarding agents (one per "Onboard Agent" run). Each may propose only for the
 # agent it was created for, and only until it is closed or expires.
@@ -160,15 +165,29 @@ def _propose_gate_mark(
     return assess_proposal(subject, action, resource, sensitivity=sensitivity)
 
 
-def resolve_proposer(graph: Any, default: str) -> str:
-    """File proposals as the registered onboarding agent when there is one."""
-    fn = getattr(graph, "proposer_id", None)
-    if callable(fn):
-        try:
-            return str(fn(default))
-        except Exception:  # noqa: BLE001 - duck-typed graphs fall back to the default
-            return default
-    return default
+@contextmanager
+def proposer_for(
+    graph: Any, subject: str, proposed_by: str, *, created_by: str | None = None
+) -> Iterator[str]:
+    """Yield the identity to file proposals for *subject* as.
+
+    - *proposed_by* is an onboarding run already: use it.
+    - The store requires onboarding runs: open one for *subject*, started by
+      *created_by*, and close it on exit. This is the same flow as the Onboard button.
+    - Otherwise (a library graph that never ran startup): use *proposed_by*.
+    """
+    if proposed_by.startswith(ONBOARDING_AGENT_PREFIX):
+        yield proposed_by
+        return
+    required = getattr(graph, "onboarding_runs_required", None)
+    if not (callable(required) and required()):
+        yield proposed_by
+        return
+    run = graph.start_onboarding_session(subject, created_by=created_by or "human:unknown")
+    try:
+        yield run.agent_id
+    finally:
+        graph.close_onboarding_session(run.agent_id)
 
 
 class ProposalRefusedError(ValueError):
@@ -1080,14 +1099,13 @@ class GrantStore:
             raise ValueError(msg)
         proposer = _normalize_proposer(proposed_by)
         norm_action_early = normalize_action(action).value
-        onboarding_id = self.onboarding_agent_id()
         session = (
             self.get_onboarding_session(proposer)
-            if proposer.startswith(ONBOARDING_AGENT_PREFIX) and proposer != onboarding_id
+            if proposer.startswith(ONBOARDING_AGENT_PREFIX)
             else None
         )
         if session is not None:
-            # A per-run onboarding agent: only for its own agent, only while open.
+            # An onboarding run: only for its own agent, only while open.
             if not session.active():
                 self._refuse_proposal(
                     PROPOSAL_REFUSED_SESSION_CLOSED,
@@ -1107,19 +1125,17 @@ class GrantStore:
                     resource=norm_resource,
                     proposer=proposer,
                 )
-        elif onboarding_id is not None and proposer != onboarding_id:
+        elif proposer.startswith(ONBOARDING_AGENT_PREFIX) or self.onboarding_runs_required():
             self._refuse_proposal(
                 PROPOSAL_REFUSED_PROPOSER,
-                f"only an onboarding agent ({onboarding_id} or one started by the "
-                f"Onboard Agent button) may file grant proposals; {proposer!r} may not",
+                "only an open onboarding run may file grant proposals; start one with the "
+                f"Onboard Agent button or `rac onboard-agent`. {proposer!r} may not",
                 subject=norm_subject,
                 action=norm_action_early,
                 resource=norm_resource,
                 proposer=proposer,
             )
-        if (onboarding_id is not None or session is not None) and norm_subject.startswith(
-            ONBOARDING_AGENT_PREFIX
-        ):
+        if norm_subject.startswith(ONBOARDING_AGENT_PREFIX):
             self._refuse_proposal(
                 PROPOSAL_REFUSED_SELF_GRANT,
                 "onboarding agents cannot receive grants",
@@ -1258,52 +1274,55 @@ class GrantStore:
         assert node is not None
         return node
 
-    def onboarding_agent_id(self) -> str | None:
-        """Return the registered onboarding agent ID, or None if none is registered."""
+    def onboarding_runs_required(self) -> bool:
+        """True once startup has switched on "only an open onboarding run may propose"."""
         q = (
-            f"SELECT ?id WHERE {{ GRAPH <{CONFIG_GRAPH_IRI}> "
-            f"{{ <{_CONFIG_NODE}> <{P_ONBOARDING_AGENT}> ?id }} }}"
+            f"ASK {{ GRAPH <{CONFIG_GRAPH_IRI}> {{ <{_CONFIG_NODE}> "
+            f"<{P_ONBOARDING_REQUIRED}> ?v }} }}"
         )
         try:
-            rows = list(self._store.query(q))
-        except Exception:  # noqa: BLE001 - a store without the graph has no registration
-            return None
-        if not rows:
-            return None
-        return _term_str(rows[0]["id"])
+            return bool(self._store.query(q))
+        except Exception:  # noqa: BLE001 - a store without the graph has no rule yet
+            return False
 
-    def ensure_onboarding_agent(self, *, rotate: bool = False) -> str:
-        """Generate and register the onboarding agent ID if missing (or *rotate*).
+    def require_onboarding_runs(self) -> None:
+        """Startup: switch on "only an open onboarding run may propose". Creates no identity.
 
-        Called at startup. The ID is random (``agent:rac-onboarding-<16 hex>``) and is
-        kept in the store, so every process on this store files proposals as the same
-        agent. After registration only this ID may file grant proposals.
+        A store-wide onboarding agent left by an earlier build is retired here, with a log
+        entry. Requests it already filed stay in the queue for a person to decide.
         """
-        import secrets
-
-        current = self.onboarding_agent_id()
-        if current is not None and not rotate:
-            return current
-        new_id = f"{ONBOARDING_AGENT_PREFIX}{secrets.token_hex(8)}"
         cfg = pyoxigraph.NamedNode(CONFIG_GRAPH_IRI)
         node = pyoxigraph.NamedNode(_CONFIG_NODE)
-        pred = pyoxigraph.NamedNode(P_ONBOARDING_AGENT)
-        old = list(self._store.quads_for_pattern(node, pred, None, cfg))
-        for q in old:
-            self._store.remove(q)
-        self._store.add(pyoxigraph.Quad(node, pred, _lit(new_id), cfg))
         log = getattr(self._graph, "decision_log", None)
+        legacy = list(
+            self._store.quads_for_pattern(node, pyoxigraph.NamedNode(P_ONBOARDING_AGENT), None, cfg)
+        )
+        for q in legacy:
+            self._store.remove(q)
+            if log is not None:
+                log.write(
+                    {
+                        "record_version": 1,
+                        "record_type": "onboarding_agent_retired",
+                        "timestamp": _utcnow().isoformat(),
+                        "agent_id": q.object.value,
+                    }
+                )
+        if self.onboarding_runs_required():
+            return
+        self._store.add(
+            pyoxigraph.Quad(
+                node, pyoxigraph.NamedNode(P_ONBOARDING_REQUIRED), _lit("true"), cfg
+            )
+        )
         if log is not None:
             log.write(
                 {
                     "record_version": 1,
-                    "record_type": "onboarding_agent_registered",
+                    "record_type": "onboarding_runs_required",
                     "timestamp": _utcnow().isoformat(),
-                    "agent_id": new_id,
-                    "replaced": current,
                 }
             )
-        return new_id
 
     def start_onboarding_session(
         self,

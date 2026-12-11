@@ -54,7 +54,7 @@ def test_unsigned_and_rogue_approvals_ignored_by_enforcement(
     assert enforced_graph.can_act("agent:rogue", "write", "table/orders") is False
 
     # Legitimate human approval signed with the trusted Ed25519 private key succeeds
-    p3 = enforced_graph.propose_grant("agent:rogue", "read", "table/orders", proposed_by=enforced_graph.proposer_id("scanner"))
+    p3 = enforced_graph.propose_grant("agent:rogue", "read", "table/orders", proposed_by=enforced_graph.start_onboarding_session("agent:rogue", created_by="human:test").agent_id)
     approved = enforced_graph.approve_grant(p3.grant_id, "human:alice", signer=human_signer, execution_mode="standing")
     assert approved.approval_signature is not None
     assert approved.approval_key_id == human_signer.key_id
@@ -69,7 +69,7 @@ def test_tampering_with_signed_grant_in_oxigraph_invalidates_signature(
     signer = Ed25519Signer(priv_pem)
 
     graph = PermissionGraph(store_path=oxigraph_tmp_path, trusted_approver_keys=pub_pem)
-    p = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.proposer_id("scanner"))
+    p = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     approved = graph.approve_grant(p.grant_id, "human:alice", signer=signer, execution_mode="standing")
     assert graph.can_act("agent:bot", "read", "table/orders") is True
 
@@ -102,7 +102,7 @@ def test_signed_approval_works_across_guard_mcp_proxy_supersede_and_revocation_h
     t1 = t0 + timedelta(minutes=5)
     t2 = t0 + timedelta(minutes=30)
 
-    p = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.proposer_id("scanner"), proposed_at=t0)
+    p = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.start_onboarding_session("agent:bot", created_by="human:test").agent_id, proposed_at=t0)
     approved = graph.approve_grant(
         p.grant_id, "human:alice", ttl_seconds=7200, approved_at=t0, signer=signer, execution_mode="standing"
     )
@@ -128,7 +128,7 @@ def test_signed_approval_works_across_guard_mcp_proxy_supersede_and_revocation_h
     assert graph.can_act("agent:bot", "read", "table/orders", at=t2) is False
 
     # edit_and_supersede_grant signs replacement grant for MCP proxy
-    p_mcp = graph.propose_grant("agent:bot", "execute", "mcp/db/query", proposed_by=graph.proposer_id("scanner"))
+    p_mcp = graph.propose_grant("agent:bot", "execute", "mcp/db/query", proposed_by=graph.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     sup = graph.edit_and_supersede_grant(
         p_mcp.grant_id, "human:alice", action="execute", resource="mcp/db/run_sql", signer=signer, execution_mode="standing"
     )
@@ -183,7 +183,7 @@ def test_rogue_ui_without_private_key_cannot_produce_enforceable_grants(
     assert enforced_graph.can_act("agent:rogue", "write", "table/orders") is False
 
     # Now human approves via UI configured with the Ed25519 private key -> enforced!
-    p_legit = enforced_graph.propose_grant("agent:rogue", "read", "table/orders", proposed_by=enforced_graph.proposer_id("scanner"))
+    p_legit = enforced_graph.propose_grant("agent:rogue", "read", "table/orders", proposed_by=enforced_graph.start_onboarding_session("agent:rogue", created_by="human:test").agent_id)
     human_server = create_ui_server(
         enforced_graph,
         host="127.0.0.1",
@@ -226,12 +226,12 @@ def test_cli_keygen_and_env_trusted_pubkeys(
 
     monkeypatch.setenv(ENV_TRUSTED_PUBKEYS, str(pub_path))
     graph = PermissionGraph(store_path=oxigraph_tmp_path)
-    p = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.proposer_id("scanner"))
+    p = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     graph.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
     # Unsigned approval denied because AGENT_RAC_TRUSTED_APPROVER_PUBKEYS is set
     assert graph.can_act("agent:bot", "read", "table/orders") is False
 
-    p2 = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.proposer_id("scanner"))
+    p2 = graph.propose_grant("agent:bot", "read", "table/orders", proposed_by=graph.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     graph.approve_grant(p2.grant_id, "human:alice", signer=Ed25519Signer(priv_path), execution_mode="standing")
     assert graph.can_act("agent:bot", "read", "table/orders") is True
 
@@ -350,9 +350,9 @@ def test_adversarial_revocation_list_deletion_and_rollback_fail_closed(
         revocation_watermark_path=watermark_file,
     )
 
-    p1 = human.propose_grant("agent:bot", "read", "table/orders", proposed_by=human.proposer_id("scanner"))
+    p1 = human.propose_grant("agent:bot", "read", "table/orders", proposed_by=human.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     human.approve_grant(p1.grant_id, "human:alice", execution_mode="standing")
-    p2 = human.propose_grant("agent:bot", "write", "table/orders", proposed_by=human.proposer_id("scanner"))
+    p2 = human.propose_grant("agent:bot", "write", "table/orders", proposed_by=human.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     human.approve_grant(p2.grant_id, "human:alice", execution_mode="standing")
     human.revoke_grant(p2.grant_id, "human:alice")
 
@@ -388,7 +388,7 @@ def test_adversarial_supersede_rollback_and_multi_triple_injection_blocked(
     enf = PermissionGraph(store_path=oxigraph_tmp_path, trusted_approver_keys=[pub])
 
     # Supersede an approved grant, then strip closing triples from the old grant
-    p = human.propose_grant("agent:bot", "write", "table/orders", proposed_by=human.proposer_id("scanner"))
+    p = human.propose_grant("agent:bot", "write", "table/orders", proposed_by=human.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     human.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
     human.edit_and_supersede_grant(p.grant_id, "human:alice", action="read", resource="table/orders", execution_mode="standing")
     for pred in (G.P_REVOKED_AT, G.P_REVOKED_BY, G.P_STATUS, G.P_EFFECTIVE_UNTIL):
@@ -401,7 +401,7 @@ def test_adversarial_supersede_rollback_and_multi_triple_injection_blocked(
     assert enf.can_act("agent:bot", "read", "table/orders") is False
 
     # Multi-triple injection: append a second P_RESOURCE "*" onto the signed 'read' grant
-    p_legit = human.propose_grant("agent:bot2", "read", "table/orders", proposed_by=human.proposer_id("scanner"))
+    p_legit = human.propose_grant("agent:bot2", "read", "table/orders", proposed_by=human.start_onboarding_session("agent:bot2", created_by="human:test").agent_id)
     approved = human.approve_grant(p_legit.grant_id, "human:alice", execution_mode="standing")
     assert enf.can_act("agent:bot2", "read", "table/orders") is True
 
@@ -464,19 +464,19 @@ def test_fail_closed_require_signed_and_max_ttl_and_encrypted_key(
         trusted_approver_keys=[pub_pem],
         max_approval_ttl_seconds=3600,
     )
-    p_indef = g_admin.propose_grant("agent:bot", "read", "table/a", proposed_by=g_admin.proposer_id("scanner"))
+    p_indef = g_admin.propose_grant("agent:bot", "read", "table/a", proposed_by=g_admin.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     with pytest.raises(ValueError, match="max_approval_ttl_seconds"):
         g_max.approve_grant(p_indef.grant_id, "human:alice", signer=cb_signer, execution_mode="standing")
     g_admin.approve_grant(p_indef.grant_id, "human:alice", signer=cb_signer, execution_mode="standing")
     assert g_max.can_act("agent:bot", "read", "table/a") is False
 
-    p_long = g_admin.propose_grant("agent:bot", "read", "table/b", proposed_by=g_admin.proposer_id("scanner"))
+    p_long = g_admin.propose_grant("agent:bot", "read", "table/b", proposed_by=g_admin.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     with pytest.raises(ValueError, match="exceeds max_approval_ttl_seconds"):
         g_max.approve_grant(p_long.grant_id, "human:alice", ttl_seconds=7200, signer=cb_signer, execution_mode="standing")
     g_admin.approve_grant(p_long.grant_id, "human:alice", ttl_seconds=7200, signer=cb_signer, execution_mode="standing")
     assert g_max.can_act("agent:bot", "read", "table/b") is False
 
-    p_ok = g_max.propose_grant("agent:bot", "read", "table/c", proposed_by=g_max.proposer_id("scanner"))
+    p_ok = g_max.propose_grant("agent:bot", "read", "table/c", proposed_by=g_max.start_onboarding_session("agent:bot", created_by="human:test").agent_id)
     g_max.approve_grant(p_ok.grant_id, "human:alice", ttl_seconds=1800, signer=cb_signer, execution_mode="standing")
     assert g_max.can_act("agent:bot", "read", "table/c") is True
 

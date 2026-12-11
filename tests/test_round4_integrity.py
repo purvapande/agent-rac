@@ -278,7 +278,7 @@ def test_e14_ui_approve_requires_execution_mode(oxigraph_tmp_path: Path) -> None
             )
             assert r.status_code == 201
             gid = r.json()["grant_id"]
-            assert r.json()["proposed_by"] == graph.onboarding_agent_id
+            assert r.json()["proposed_by"].startswith(G.ONBOARDING_AGENT_PREFIX)
             for body in ({}, {"execution_mode": ""}, {"execution_mode": None}):
                 bad = c.post(f"/api/grants/{gid}/approve", json=body)
                 assert bad.status_code == 400

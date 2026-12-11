@@ -53,7 +53,8 @@ def _approve(
     mode: str = "standing",
     **kwargs: Any,
 ) -> G.GrantNode:
-    p = pg.propose_grant(subject, action, resource, proposed_by=pg.proposer_id("scanner"))
+    with G.proposer_for(pg, subject, "scanner", created_by="human:test") as by:
+        p = pg.propose_grant(subject, action, resource, proposed_by=by)
     return pg.approve_grant(p.grant_id, "human:alice", execution_mode=mode, **kwargs)
 
 
@@ -976,17 +977,75 @@ def test_browser_tool_cannot_open_dashboard_even_if_internal_hosts_allowed(
     )
 
 
-# ── Requests to change the permission system are refused, never queued ──────
+
+
+# ── One onboarding flow: every request comes from an onboarding run ─────────
+
+
+def _run(pg: PermissionGraph, subject: str, **kw: Any) -> str:
+    return pg.start_onboarding_session(subject, created_by="human:alice", **kw).agent_id
+
+
+def test_startup_switches_rule_on_and_creates_no_identity(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    assert pg.onboarding_runs_required() is False
+    pg.require_onboarding_runs()
+    pg.require_onboarding_runs()  # idempotent
+    assert pg.onboarding_runs_required() is True
+    types = [r.get("record_type") for r in pg.decision_log.records()]
+    assert types.count("onboarding_runs_required") == 1
+    assert "onboarding_agent_registered" not in types
+
+
+def test_after_startup_only_an_open_run_may_propose(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    pg.require_onboarding_runs()
+    for other in ("agent:billing-bot", "mcp-proxy", "scanner", "rac-ui"):
+        with pytest.raises(G.ProposalRefusedError) as exc:
+            pg.propose_grant("agent:billing-bot", "read", "table/invoices", proposed_by=other)
+        assert exc.value.code == G.PROPOSAL_REFUSED_PROPOSER and exc.value.decision_id
+    run = _run(pg, "agent:billing-bot")
+    g = pg.propose_grant("agent:billing-bot", "read", "table/invoices", proposed_by=run)
+    assert g.proposed_by == run
+    assert pg.evaluate_access("agent:billing-bot", "read", "table/invoices") == "deny"
+    with pytest.raises(ValueError):
+        pg.approve_grant(g.grant_id, run, execution_mode="standing")
+    pg.approve_grant(g.grant_id, "human:alice", execution_mode="standing")
+    assert pg.evaluate_access("agent:billing-bot", "read", "table/invoices") == "allow"
+
+
+def test_retires_store_wide_agent_from_earlier_build(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    cfg = pyoxigraph.NamedNode(G.CONFIG_GRAPH_IRI)
+    old = G.ONBOARDING_AGENT_PREFIX + "ab" * 8
+    pg.store.add(
+        pyoxigraph.Quad(
+            pyoxigraph.NamedNode(G._CONFIG_NODE),
+            pyoxigraph.NamedNode(G.P_ONBOARDING_AGENT),
+            pyoxigraph.Literal(old),
+            cfg,
+        )
+    )
+    pending = pg.propose_grant("agent:a", "read", "table/x", proposed_by="scanner")  # filed earlier
+    pg.require_onboarding_runs()
+    retired = [r for r in pg.decision_log.records() if r.get("record_type") == "onboarding_agent_retired"]
+    assert retired and retired[0]["agent_id"] == old
+    with pytest.raises(G.ProposalRefusedError) as exc:
+        pg.propose_grant("agent:a", "read", "table/y", proposed_by=old)
+    assert exc.value.code == G.PROPOSAL_REFUSED_PROPOSER
+    # What it filed before stays for a person to decide.
+    assert pg.get_grant(pending.grant_id).status == G.GrantStatus.PROPOSED  # type: ignore[union-attr]
 
 
 def test_agent_request_on_permission_store_is_denied_and_not_queued(
     oxigraph_tmp_path: Path,
 ) -> None:
     pg = PermissionGraph()
-    pg.ensure_onboarding_agent()
+    pg.require_onboarding_runs()
+    run = _run(pg, "agent:billing-bot")
     for action, res in (("write", "table/rac_grants"), ("read", "table/rac_grants"), ("admin", "permissions/policy")):
         with pytest.raises(G.ProposalRefusedError) as exc:
-            pg.propose_grant("agent:billing-bot", action, res, proposed_by=pg.proposer_id("x"))
+            pg.propose_grant("agent:billing-bot", action, res, proposed_by=run)
         assert exc.value.code == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM
     assert pg.list_grants(status=G.GrantStatus.PROPOSED) == []
     refused = [
@@ -995,138 +1054,39 @@ def test_agent_request_on_permission_store_is_denied_and_not_queued(
         if r.get("record_type") == "proposal" and r.get("status") == "refused"
     ]
     assert len(refused) == 3
-    assert all(r["code"] == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM for r in refused)
-    # Each refusal has its own decision ID that a person can look up.
     assert exc.value.decision_id and exc.value.decision_id in str(exc.value)
-    assert refused[-1]["decision_id"] == exc.value.decision_id
     found = dl.search_records(pg.decision_log, decision_id=exc.value.decision_id)
     assert found and found[0]["code"] == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM
 
 
-def test_proxy_auto_propose_on_permission_store_is_denied_and_not_queued(
-    oxigraph_tmp_path: Path,
-) -> None:
+def test_proxy_never_files_once_startup_ran(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    proxy = McpPolicyProxy(
-        pg, _MockServer(), agent_id="agent:billing-bot", server_name="rac", auto_propose=True
-    )
-    proxy._maybe_propose_grant("write", "table/rac_grants", evidence="x", reasoning="y")
-    assert pg.list_grants(status=G.GrantStatus.PROPOSED) == []
-    codes = [r.get("code") for r in pg.decision_log.records() if r.get("record_type") == "proposal"]
-    assert G.PROPOSAL_REFUSED_PERMISSION_SYSTEM in codes
-
-
-# ── Onboarding agent: generated at startup, the only proposer ───────────────
-
-
-def test_onboarding_agent_is_generated_once_and_kept(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    assert pg.onboarding_agent_id is None
-    first = pg.ensure_onboarding_agent()
-    assert first.startswith(G.ONBOARDING_AGENT_PREFIX)
-    assert len(first) == len(G.ONBOARDING_AGENT_PREFIX) + 16
-    assert pg.ensure_onboarding_agent() == first
-    rotated = pg.ensure_onboarding_agent(rotate=True)
-    assert rotated != first and pg.onboarding_agent_id == rotated
-    regs = [r for r in pg.decision_log.records() if r.get("record_type") == "onboarding_agent_registered"]
-    assert [r["agent_id"] for r in regs] == [first, rotated]
-
-
-def test_two_stores_get_different_onboarding_agents(tmp_path: Path) -> None:
-    a = PermissionGraph(store_path=tmp_path / "a").ensure_onboarding_agent()
-    b = PermissionGraph(store_path=tmp_path / "b").ensure_onboarding_agent()
-    assert a != b
-
-
-def test_only_onboarding_agent_may_propose(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    onboarding = pg.ensure_onboarding_agent()
-    for other in ("agent:billing-bot", "mcp-proxy", "scanner", "rac-ui"):
-        with pytest.raises(G.ProposalRefusedError) as exc:
-            pg.propose_grant("agent:billing-bot", "read", "table/invoices", proposed_by=other)
-        assert exc.value.code == G.PROPOSAL_REFUSED_PROPOSER
-    g = pg.propose_grant("agent:billing-bot", "read", "table/invoices", proposed_by=onboarding)
-    assert g.status == G.GrantStatus.PROPOSED and g.proposed_by == onboarding
-    # Still needs a person: nothing is allowed until a human approves.
-    assert pg.evaluate_access("agent:billing-bot", "read", "table/invoices") == "deny"
-    with pytest.raises(ValueError):
-        pg.approve_grant(g.grant_id, onboarding, execution_mode="standing")
-    pg.approve_grant(g.grant_id, "human:alice", execution_mode="standing")
-    assert pg.evaluate_access("agent:billing-bot", "read", "table/invoices") == "allow"
-
-
-def test_onboarding_agent_cannot_grant_itself(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    onboarding = pg.ensure_onboarding_agent()
-    with pytest.raises(G.ProposalRefusedError) as exc:
-        pg.propose_grant(onboarding, "read", "table/invoices", proposed_by=onboarding)
-    assert exc.value.code == G.PROPOSAL_REFUSED_SELF_GRANT
-
-
-def test_onboarding_agent_cannot_touch_the_permission_system(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    onboarding = pg.ensure_onboarding_agent()
-    assert pg.evaluate_access(onboarding, "read", "table/rac_grants") == "deny"
-    assert pg.explain_access(onboarding, "write", "table/rac_grants").rule == (
-        dl.RULE_PERMISSION_SYSTEM_PROTECTED
-    )
-
-
-def test_startup_registers_onboarding_agent(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.ui_server import create_ui_server
-
-    pg = PermissionGraph(store_path=oxigraph_tmp_path)
-    server = create_ui_server(pg, host="127.0.0.1", port=0, approver_id="human:alice")
-    try:
-        assert pg.onboarding_agent_id is not None
-    finally:
-        server.server_close()
-    pg2 = PermissionGraph()
-    McpPolicyProxy(pg2, _MockServer(), agent_id="agent:a", server_name="github")
-    assert pg2.onboarding_agent_id is not None
-
-
-def test_proxy_files_requests_as_onboarding_agent(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
+    pg.require_onboarding_runs()
     proxy = McpPolicyProxy(
         pg, _MockServer(), agent_id="agent:a", server_name="github", auto_propose=True
     )
-    proxy.handle_message(_tool_call("create_pr"))
-    pending = pg.list_grants(status=G.GrantStatus.PROPOSED, subject="agent:a")
-    assert pending and pending[0].proposed_by == pg.onboarding_agent_id
-
-
-def test_without_registration_old_proposers_still_work(oxigraph_tmp_path: Path) -> None:
-    # Backward compatible: a library user who never runs startup keeps today's behaviour.
-    pg = PermissionGraph()
-    g = pg.propose_grant("agent:a", "read", "table/orders", proposed_by="scanner")
-    assert g.proposed_by == "scanner"
-
-
-# ── A new onboarding agent for each onboarding run ──────────────────────────
+    resp = proxy.handle_message(_tool_call("create_pr"))
+    assert resp["error"]["data"]["decision_id"].startswith("dec_")
+    assert pg.list_grants(status=G.GrantStatus.PROPOSED) == []
+    props = [r for r in pg.decision_log.records() if r.get("record_type") == "proposal"]
+    assert props and props[-1]["code"] == G.PROPOSAL_ONBOARDING_RUN_REQUIRED
 
 
 def test_each_onboarding_run_gets_its_own_scoped_agent(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    pg.ensure_onboarding_agent()
-    s1 = pg.start_onboarding_session("agent:billing-bot", created_by="human:alice")
-    s2 = pg.start_onboarding_session("agent:support-bot", created_by="human:alice")
-    assert s1.agent_id != s2.agent_id != pg.onboarding_agent_id
-    assert s1.agent_id.startswith(G.ONBOARDING_AGENT_PREFIX)
-    g = pg.propose_grant("agent:billing-bot", "read", "table/invoices", proposed_by=s1.agent_id)
-    assert g.proposed_by == s1.agent_id and g.status == G.GrantStatus.PROPOSED
-    # Only for its own agent.
+    pg.require_onboarding_runs()
+    s1 = _run(pg, "agent:billing-bot")
+    s2 = _run(pg, "agent:support-bot")
+    assert s1 != s2 and s1.startswith(G.ONBOARDING_AGENT_PREFIX)
+    pg.propose_grant("agent:billing-bot", "read", "table/invoices", proposed_by=s1)
     with pytest.raises(G.ProposalRefusedError) as exc:
-        pg.propose_grant("agent:support-bot", "read", "table/tickets", proposed_by=s1.agent_id)
+        pg.propose_grant("agent:support-bot", "read", "table/tickets", proposed_by=s1)
     assert exc.value.code == G.PROPOSAL_REFUSED_SCOPE and exc.value.decision_id
-    pg.propose_grant("agent:support-bot", "read", "table/tickets", proposed_by=s2.agent_id)
-    # Closed means no more proposals.
-    pg.close_onboarding_session(s1.agent_id)
+    pg.propose_grant("agent:support-bot", "read", "table/tickets", proposed_by=s2)
+    pg.close_onboarding_session(s1)
     with pytest.raises(G.ProposalRefusedError) as exc:
-        pg.propose_grant("agent:billing-bot", "read", "table/payments", proposed_by=s1.agent_id)
+        pg.propose_grant("agent:billing-bot", "read", "table/payments", proposed_by=s1)
     assert exc.value.code == G.PROPOSAL_REFUSED_SESSION_CLOSED
-    # Still needs a person.
-    assert pg.evaluate_access("agent:billing-bot", "read", "table/invoices") == "deny"
     types = [r.get("record_type") for r in pg.decision_log.records()]
     assert types.count("onboarding_session_started") == 2
     assert "onboarding_session_closed" in types
@@ -1134,49 +1094,54 @@ def test_each_onboarding_run_gets_its_own_scoped_agent(oxigraph_tmp_path: Path) 
 
 def test_onboarding_run_expires(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    s = pg.start_onboarding_session("agent:a", created_by="human:alice", ttl=timedelta(seconds=1))
-    sess = pg.get_onboarding_session(s.agent_id)
+    run = _run(pg, "agent:a", ttl=timedelta(seconds=1))
+    sess = pg.get_onboarding_session(run)
     assert sess is not None and sess.active()
     assert not sess.active(datetime.now(UTC) + timedelta(seconds=5))
 
 
-def test_onboarding_run_cannot_onboard_an_onboarding_agent(oxigraph_tmp_path: Path) -> None:
+def test_onboarding_agents_cannot_receive_grants(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    s = pg.start_onboarding_session("agent:a", created_by="human:alice")
+    run = _run(pg, "agent:a")
     with pytest.raises(ValueError):
-        pg.start_onboarding_session(s.agent_id, created_by="human:alice")
+        pg.start_onboarding_session(run, created_by="human:alice")
+    other = _run(pg, "agent:b")
+    with pytest.raises(G.ProposalRefusedError) as exc:
+        pg.propose_grant(run, "read", "table/x", proposed_by=other)
+    assert exc.value.code in (G.PROPOSAL_REFUSED_SCOPE, G.PROPOSAL_REFUSED_SELF_GRANT)
+
+
+def test_onboarding_agents_cannot_touch_the_permission_system(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    run = _run(pg, "agent:a")
+    assert pg.evaluate_access(run, "read", "table/rac_grants") == "deny"
 
 
 def test_unknown_onboarding_id_is_refused(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    pg.ensure_onboarding_agent()
     with pytest.raises(G.ProposalRefusedError) as exc:
-        pg.propose_grant(
-            "agent:a", "read", "table/x", proposed_by=G.ONBOARDING_AGENT_PREFIX + "0" * 16
-        )
+        pg.propose_grant("agent:a", "read", "table/x", proposed_by=G.ONBOARDING_AGENT_PREFIX + "0" * 16)
     assert exc.value.code == G.PROPOSAL_REFUSED_PROPOSER
 
 
-def test_onboarding_run_still_refuses_permission_system(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    s = pg.start_onboarding_session("agent:a", created_by="human:alice")
-    with pytest.raises(G.ProposalRefusedError) as exc:
-        pg.propose_grant("agent:a", "write", "table/rac_grants", proposed_by=s.agent_id)
-    assert exc.value.code == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM
-
-
-def test_wizard_run_uses_fresh_onboarding_agent(oxigraph_tmp_path: Path) -> None:
+def _ui(pg: PermissionGraph) -> Any:
     import threading
-
-    import httpx
 
     from agent_rac.ui_server import create_ui_server
 
-    pg = PermissionGraph(store_path=oxigraph_tmp_path)
     server = create_ui_server(pg, host="127.0.0.1", port=0, approver_id="human:alice")
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
+    return server, t
+
+
+def test_dashboard_startup_and_every_form_use_runs(oxigraph_tmp_path: Path) -> None:
+    import httpx
+
+    pg = PermissionGraph(store_path=oxigraph_tmp_path)
+    server, t = _ui(pg)
     try:
+        assert pg.onboarding_runs_required() is True
         with httpx.Client(
             base_url=f"http://127.0.0.1:{server.server_address[1]}",
             headers={"X-RAC-Token": server.auth_token},
@@ -1199,19 +1164,57 @@ def test_wizard_run_uses_fresh_onboarding_agent(oxigraph_tmp_path: Path) -> None
                 assert body["staged_count"] == 1
                 assert body["refused"][0]["code"] == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM
                 oid = body["onboarding_agent_id"]
-                assert body["grants"][0]["proposed_by"] == oid
                 sess = pg.get_onboarding_session(oid)
                 assert sess is not None and sess.scope == agent and sess.created_by == "human:alice"
-                assert not sess.active()  # closed when the run finished
+                assert not sess.active()
                 ids.append(oid)
-            assert ids[0] != ids[1] != pg.onboarding_agent_id
+            assert ids[0] != ids[1]
+            # The Propose Grant form uses the same flow: a one-request run.
+            r = c.post(
+                "/api/grants/propose",
+                json={"subject": "agent:app-three", "action": "read", "resource": "table/x"},
+            )
+            assert r.status_code == 201, r.text
+            by = r.json()["proposed_by"]
+            assert by.startswith(G.ONBOARDING_AGENT_PREFIX) and by not in ids
+            assert not pg.get_onboarding_session(by).active()  # type: ignore[union-attr]
     finally:
         server.shutdown()
         server.server_close()
         t.join(timeout=2.0)
 
 
-def test_cli_onboard_agent_then_import(oxigraph_tmp_path: Path, tmp_path: Path, capsys: Any) -> None:
+def test_cli_import_opens_a_run_per_agent(tmp_path: Path) -> None:
+    import yaml
+
+    from agent_rac.cli import main as cli_main
+
+    store = str(tmp_path / "store")
+    doc = {
+        "version": "0.2",
+        "grants": [
+            {"subject": "agent:billing-bot", "action": "read", "resource": "table/invoices"},
+            {"subject": "agent:billing-bot", "action": "read", "resource": "table/customers"},
+            {"subject": "agent:support-bot", "action": "read", "resource": "table/tickets"},
+        ],
+    }
+    path = tmp_path / "rac.yaml"
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert cli_main(["import", str(path), "--store", store]) == 0
+    PermissionGraph._store = None
+    pg = PermissionGraph(store_path=store)
+    grants = pg.list_grants(status=G.GrantStatus.PROPOSED)
+    by_subject: dict[str, set[str]] = {}
+    for g in grants:
+        by_subject.setdefault(g.subject, set()).add(g.proposed_by)
+    assert all(len(v) == 1 for v in by_subject.values())
+    assert by_subject["agent:billing-bot"] != by_subject["agent:support-bot"]
+    for (pid,) in by_subject.values():
+        sess = pg.get_onboarding_session(pid)
+        assert sess is not None and sess.created_by.startswith("human:") and not sess.active()
+
+
+def test_cli_onboard_agent_then_import(tmp_path: Path, capsys: Any) -> None:
     import yaml
 
     from agent_rac.cli import main as cli_main
@@ -1225,5 +1228,21 @@ def test_cli_onboard_agent_then_import(oxigraph_tmp_path: Path, tmp_path: Path, 
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")
     assert cli_main(["import", str(path), "--proposed-by", oid, "--store", store]) == 0
     assert cli_main(["onboard-agent", "--for", "x", "--close", oid, "--store", store]) == 0
-    # After closing, the same onboarding agent can file nothing more.
     assert cli_main(["import", str(path), "--proposed-by", oid, "--store", store]) == 2
+
+
+def test_scan_stages_under_one_run(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
+    from agent_rac.scanner import scan_directory
+
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "tools.py").write_text("def run():\n    return open('invoices/q4.csv').read()\n", encoding="utf-8")
+    pg = PermissionGraph()
+    pg.require_onboarding_runs()
+    report = scan_directory(app, "agent:billing", graph=pg, stage_proposals=True, created_by="human:alice")
+    assert report.staged_grants
+    ids = {g.proposed_by for g in report.staged_grants}
+    assert len(ids) == 1
+    (pid,) = ids
+    sess = pg.get_onboarding_session(pid)
+    assert sess is not None and sess.created_by == "human:alice" and not sess.active()

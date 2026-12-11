@@ -42,7 +42,7 @@ def _grant_approved(
     resource: str,
     **approve_kwargs: Any,
 ) -> Any:
-    p = pg.propose_grant(subject, action, resource, proposed_by=pg.proposer_id("scanner"))
+    p = pg.propose_grant(subject, action, resource, proposed_by=pg.start_onboarding_session(subject, created_by="human:test").agent_id)
     approve_kwargs.setdefault("execution_mode", "standing")
     return pg.approve_grant(p.grant_id, "human:alice", **approve_kwargs)
 

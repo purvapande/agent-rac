@@ -35,7 +35,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .exceptions import PermissionInvariantViolation
-from .grants import GrantNode, ProposalRefusedError
+from .grants import GrantNode, ProposalRefusedError, proposer_for
 from .graph import PermissionGraph
 from .onboarding import (
     TOOL_CATALOG,
@@ -285,6 +285,22 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 raise TypeError(msg)
             return parsed
 
+        def _propose_from_form(self, body: dict[str, Any], proposer: str) -> GrantNode:
+            """File one request from the dashboard's Propose Grant form."""
+            return state.graph.propose_grant(
+                str(body["subject"]),
+                str(body["action"]),
+                str(body["resource"]),
+                proposed_by=proposer,
+                risk_level=str(body.get("risk_level") or "medium"),
+                sensitivity=body.get("sensitivity"),
+                evidence=body.get("evidence"),
+                reasoning=body.get("reasoning"),
+                execution_mode=str(body.get("execution_mode") or "standing"),
+                effective_from=_parse_iso_dt(body.get("effective_from")),
+                effective_until=_parse_iso_dt(body.get("effective_until")),
+            )
+
         def _effective_scan_root(self) -> Path | None:
             return state.scan_root or get_scan_root()
 
@@ -516,19 +532,14 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/grants/propose":
-                    node = state.graph.propose_grant(
-                        str(body["subject"]),
-                        str(body["action"]),
-                        str(body["resource"]),
-                        proposed_by=state.graph.proposer_id(_UI_PROPOSER_ID),
-                        risk_level=str(body.get("risk_level") or "medium"),
-                        sensitivity=body.get("sensitivity"),
-                        evidence=body.get("evidence"),
-                        reasoning=body.get("reasoning"),
-                        execution_mode=str(body.get("execution_mode") or "standing"),
-                        effective_from=_parse_iso_dt(body.get("effective_from")),
-                        effective_until=_parse_iso_dt(body.get("effective_until")),
-                    )
+                    # Same flow as the Onboard button: a one-request onboarding run.
+                    with proposer_for(
+                        state.graph,
+                        str(body["subject"]).strip(),
+                        _UI_PROPOSER_ID,
+                        created_by=state.approver_id,
+                    ) as proposer:
+                        node = self._propose_from_form(body, proposer)
                     self._send_json(_serialize_grant(node), HTTPStatus.CREATED)
                     return
 
@@ -810,7 +821,7 @@ def create_ui_server(
 
     # Agents may never browse or call the dashboard (browser automation included).
     register_permission_system_host(host)
-    graph.ensure_onboarding_agent()
+    graph.require_onboarding_runs()
     server = LocalUiServer((host, port), handler_cls)
     server.auth_token = state.auth_token
     return server
@@ -840,7 +851,7 @@ def serve_ui(
     print(f"Agent RAC Local UI (Open Source) running at {base_url}")
     print(f"  Session unlock token: {server.auth_token}")
     print(f"  Approver identity: {approver_id}")
-    print(f"  Onboarding agent (only proposer): {graph.onboarding_agent_id}")
+    print("  Requests: only onboarding runs (Onboard Agent button, rac onboard-agent) may file them")
     if approval_signer is not None:
         print(f"  Approval signing key: {approval_signer.key_id}")
     if scan_root or get_scan_root():

@@ -45,7 +45,8 @@ from pydantic import BaseModel, Field
 
 from . import decision_log as _dl
 from .decision_log import DecisionLogUnavailableError, ProposalRecord
-from .grants import ProposalRefusedError, resolve_proposer
+from .grants import PROPOSAL_ONBOARDING_RUN_REQUIRED as ONBOARDING_RUN_REQUIRED
+from .grants import ProposalRefusedError
 from .guard import (
     extract_file_resource,
     extract_http_resource,
@@ -926,10 +927,6 @@ class McpPolicyProxy:
             raise ValueError(msg)
 
         self._graph = graph
-        _ensure = getattr(graph, "ensure_onboarding_agent", None)
-        if callable(_ensure):
-            # Startup: generate and register the onboarding agent ID if this store has none.
-            _ensure()
         self._transport: McpTransport = (
             transport if isinstance(transport, McpTransport) else InMemoryMcpTransport(transport)
         )
@@ -1211,6 +1208,16 @@ class McpPolicyProxy:
                 ):
                     return grant.grant_id, "existing", _dl.PROPOSAL_EXISTING, None
 
+        _runs_required = getattr(self._graph, "onboarding_runs_required", None)
+        if callable(_runs_required) and _runs_required():
+            # One onboarding flow: the proxy never files requests. The refusal is logged
+            # with its decision ID; a person onboards the change with an onboarding run.
+            return (
+                None,
+                "skipped",
+                ONBOARDING_RUN_REQUIRED,
+                "only an onboarding run started by a person may file requests",
+            )
         if decision_id:
             evidence = f"{evidence} decision:{decision_id}"
         try:
@@ -1218,7 +1225,7 @@ class McpPolicyProxy:
                 self.agent_id,
                 norm_action,
                 norm_resource,
-                proposed_by=resolve_proposer(self._graph, "mcp-proxy"),
+                proposed_by="mcp-proxy",
                 risk_level=risk_level,
                 execution_mode=execution_mode,
                 evidence=self._sanitize_proposal_text(evidence),
