@@ -439,3 +439,101 @@ def test_ui_html_has_activity_tab() -> None:
     assert 'data-arg="activity"' in html
     assert 'data-action="runTelemetryScan"' in html
     assert "proposeFromTelemetry" in html
+
+
+# ── Review regressions ─────────────────────────────────────────────────────
+
+
+def test_guarded_call_does_not_vouch_for_a_retry() -> None:
+    exp = _export(
+        _tool("send_email", span="b" * 16, start=T0),
+        _tool("send_email", span="c" * 16, start=T0 + timedelta(milliseconds=1500)),
+    )
+    decs = [_dec("mcp/mail/send_email", at=T0 + timedelta(milliseconds=10))]
+    rep = _analyze(exp, decs)
+    assert rep.summary.checked_calls == 1
+    assert rep.summary.unguarded_calls == 1
+    by_span = {m.span_id: m.status for m in rep.spans}
+    assert by_span["b" * 16] == "allowed"
+    assert by_span["c" * 16] == "unguarded"
+
+
+def test_trace_match_is_exclusive_too() -> None:
+    exp = _export(
+        _tool("a", span="b" * 16, start=T0),
+        _tool("b", span="c" * 16, start=T0 + timedelta(milliseconds=500)),
+    )
+    decs = [_dec("table/x", at=T0 + timedelta(milliseconds=5), trace_id=TRACE_A)]
+    rep = _analyze(exp, decs)
+    assert rep.summary.checked_calls == 1
+
+
+def test_nested_call_to_a_different_tool_is_kept() -> None:
+    outer = _tool("run_workflow", span="b" * 16)
+    inner = _tool("delete_db", span="c" * 16, parent="b" * 16)
+    spans, stats = parse_otlp_traces(json.dumps(_export(outer, inner)))
+    assert sorted(s.tool_name for s in spans) == ["delete_db", "run_workflow"]
+    assert stats.nested_tool_spans_dropped == 0
+
+
+def test_agent_names_compare_loosely_and_untagged_calls_are_flagged() -> None:
+    exp = _export(
+        _tool("x", span="b" * 16, agent="Billing Bot"),
+        _tool("y", span="c" * 16, agent="billing_bot"),
+        _tool("z", span="d" * 16),
+        _tool("w", span="e" * 16, agent="support-bot"),
+    )
+    rep = _analyze(exp, [])
+    assert rep.summary.observed_calls == 3
+    assert rep.summary.untagged_calls == 1
+    assert rep.summary.other_agent_calls == 1
+    assert any("no agent name" in c for c in rep.caveats)
+
+
+def test_denied_call_that_ran_without_error_is_flagged() -> None:
+    ok = _tool("refund", span="b" * 16, start=T0)
+    failed = _tool("refund", span="c" * 16, start=T0 + timedelta(seconds=10))
+    failed["status"] = {"code": 2}
+    decs = [
+        _dec("mcp/billing/refund", at=T0, decision="deny", did="dec_a"),
+        _dec("mcp/billing/refund", at=T0 + timedelta(seconds=10), decision="deny", did="dec_b"),
+    ]
+    rep = _analyze(_export(ok, failed), decs)
+    assert rep.denied[0].calls == 2
+    assert rep.denied[0].ran_without_error == 1
+    assert any("may have run anyway" in c for c in rep.caveats)
+
+
+def test_time_only_match_looks_only_near_the_start() -> None:
+    long_call = _span(
+        "execute_tool slow",
+        span="b" * 16,
+        dur=600,
+        attrs={"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "slow"},
+    )
+    decs = [_dec("table/unrelated", at=T0 + timedelta(minutes=5))]
+    rep = _analyze(_export(long_call), decs)
+    assert rep.summary.unguarded_calls == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        (
+            '{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"execute_tool t",'
+            '"startTimeUnixNano":1e400,"attributes":[{"key":"gen_ai.operation.name",'
+            '"value":{"stringValue":"execute_tool"}}]}]}]}]}'
+        ),
+        '{"resourceSpans":[{"resource":"x","scopeSpans":[]}]}',
+        '{"resourceSpans":[{"scopeSpans":[{"spans":5}]}]}',
+        '{"resourceSpans":[{"scopeSpans":"nope"}]}',
+    ],
+)
+def test_malformed_shapes_do_not_crash(payload: str) -> None:
+    spans, _stats = parse_otlp_traces(payload)
+    assert spans == []
+
+
+def test_deeply_nested_json_is_a_parse_error() -> None:
+    with pytest.raises(TraceParseError):
+        parse_otlp_traces("[" * 100_000 + "]" * 100_000)

@@ -523,7 +523,7 @@
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
           <input id="tel-file" type="file" accept=".json,.jsonl,application/json" />
           <label style="font-size:12px;color:var(--muted);">Clock tolerance (s)
-            <input id="tel-skew" type="number" min="0" max="60" step="0.5" value="2" style="width:70px;" />
+            <input id="tel-skew" type="number" min="0" max="10" step="0.5" value="2" style="width:70px;" />
           </label>
           <button class="sm primary" data-action="runTelemetryScan">Run telemetry scan</button>
         </div>
@@ -1980,8 +1980,9 @@
       parts.push(`<h4 style="margin:12px 0 4px;">Checked and denied (${den.length})</h4>`);
       if (den.length) {
         parts.push(`<div style="font-size:12px;color:var(--muted);">Agent RAC saw these and refused them. If the agent should be allowed, propose a grant; it goes to the Approval Queue like any other.</div>`);
-        parts.push(`<table style="width:100%;font-size:12px;"><thead><tr><th align="left">Request</th><th align="left">Calls</th><th align="left">Tools</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
+        parts.push(`<table style="width:100%;font-size:12px;"><thead><tr><th align="left">Request</th><th align="left">Calls</th><th align="left">No error in trace</th><th align="left">Tools</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
           den.map((d, i) => `<tr><td>${esc(d.action)} <code>${esc(d.resource)}</code></td><td>${d.calls}</td>
+            <td style="color:${d.ran_without_error ? 'var(--amber)' : 'var(--muted)'};">${d.ran_without_error || 0}</td>
             <td>${(d.tool_names || []).map(t => `<code>${esc(t)}</code>`).join(' ')}</td>
             <td><code>${esc((d.codes || []).join(', '))}</code></td>
             <td><button class="sm" data-action="proposeFromTelemetry" data-arg="${i}">Propose grant</button></td></tr>`).join('')

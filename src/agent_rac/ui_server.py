@@ -380,7 +380,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 skew = float((qs.get("skew") or ["2"])[0])
             except ValueError:
                 skew = 2.0
-            skew = min(max(skew, 0.0), 60.0)
+            skew = min(max(skew, 0.0), 10.0)
 
             length = self._content_length()
             if length <= 0:

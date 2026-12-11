@@ -33,6 +33,7 @@ import base64
 import binascii
 import bisect
 import json
+import re
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -43,6 +44,9 @@ MAX_TRACE_BYTES = 32 * 1024 * 1024
 MAX_TOOL_SPANS = 50_000
 MAX_NAME_LEN = 256
 DEFAULT_SKEW_SECONDS = 2.0
+# Decisions are looked for at most this far into a long-running span, so one span with a
+# huge duration cannot sweep up every decision in the log.
+MAX_MATCH_SPAN = timedelta(minutes=15)
 _MAX_EXAMPLES = 5
 
 Convention = Literal["gen_ai", "mcp", "openinference"]
@@ -67,6 +71,7 @@ class ToolSpan(BaseModel):
     end: datetime
     arguments: dict[str, Any] | None = None
     convention: Convention
+    error: bool = False
 
 
 class ParseStats(BaseModel):
@@ -87,6 +92,7 @@ class SpanMatch(BaseModel):
     status: SpanStatus
     confidence: Confidence | None = None
     decision_ids: list[str] = Field(default_factory=list)
+    span_error: bool = False
 
 
 class UnguardedTool(BaseModel):
@@ -105,6 +111,9 @@ class DeniedRequest(BaseModel):
     tool_names: list[str] = Field(default_factory=list)
     codes: list[str] = Field(default_factory=list)
     example_decision_ids: list[str] = Field(default_factory=list)
+    # Calls whose span shows no error: the tool may have run despite the refusal
+    # (shadow mode, or a refusal the caller ignored).
+    ran_without_error: int = 0
 
 
 class UnusedGrant(BaseModel):
@@ -122,6 +131,7 @@ class CoverageSummary(BaseModel):
     checked_calls: int = 0
     unguarded_calls: int = 0
     other_agent_calls: int = 0
+    untagged_calls: int = 0
     checked_by_confidence: dict[str, int] = Field(default_factory=dict)
     decisions_in_window: int = 0
 
@@ -202,11 +212,11 @@ def _norm_id(raw: Any, nbytes: int) -> str | None:
 def _nanos(raw: Any) -> datetime | None:
     try:
         n = int(raw)
-    except (TypeError, ValueError):
+        if n <= 0:
+            return None
+        return datetime.fromtimestamp(n / 1_000_000_000, tz=UTC)
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
-    if n <= 0:
-        return None
-    return datetime.fromtimestamp(n / 1_000_000_000, tz=UTC)
 
 
 def _clean_name(raw: Any) -> str | None:
@@ -280,13 +290,39 @@ def _iter_requests(raw: bytes | str) -> Iterator[Mapping[str, Any]]:
             yield obj
 
 
+def _as_list(v: Any) -> list[Any]:
+    return v if isinstance(v, list) else []
+
+
+def _as_map(v: Any) -> Mapping[str, Any]:
+    return v if isinstance(v, Mapping) else {}
+
+
+def _is_error_status(sp: Mapping[str, Any]) -> bool:
+    code = _as_map(sp.get("status")).get("code")
+    return code in (2, "2", "STATUS_CODE_ERROR")
+
+
 def parse_otlp_traces(raw: bytes | str) -> tuple[list[ToolSpan], ParseStats]:
     """Read tool-call spans from an OTLP JSON trace export.
 
-    A tool span nested under another tool span (for example the MCP client span under
-    the framework's ``execute_tool`` span) is the same call seen twice; only the
-    outermost is kept.
+    A tool span nested under an ancestor tool span with the same tool name (for example
+    the MCP client span under the framework's ``execute_tool`` span) is the same call
+    seen twice; only the outermost is kept. A nested span for a different tool is a
+    separate call and is kept.
+
+    Raises ``TraceParseError`` for anything that is not a readable trace export.
     """
+    try:
+        return _parse_otlp_traces(raw)
+    except TraceParseError:
+        raise
+    except (RecursionError, TypeError, AttributeError, OverflowError, UnicodeDecodeError) as exc:
+        msg = f"The trace file is malformed ({type(exc).__name__})."
+        raise TraceParseError(msg) from None
+
+
+def _parse_otlp_traces(raw: bytes | str) -> tuple[list[ToolSpan], ParseStats]:
     if len(raw) > MAX_TRACE_BYTES:
         msg = f"Trace file is larger than {MAX_TRACE_BYTES // (1024 * 1024)} MiB."
         raise TraceParseError(msg)
@@ -306,12 +342,15 @@ def parse_otlp_traces(raw: bytes | str) -> tuple[list[ToolSpan], ParseStats]:
         for rs in rs_list:
             if not isinstance(rs, Mapping):
                 continue
-            res_attrs = _attrs((rs.get("resource") or {}).get("attributes"))
+            res_attrs = _attrs(_as_map(rs.get("resource")).get("attributes"))
             service = _clean_name(res_attrs.get("service.name"))
-            for ss in rs.get("scopeSpans") or rs.get("instrumentationLibrarySpans") or []:
+            scopes = _as_list(rs.get("scopeSpans")) or _as_list(
+                rs.get("instrumentationLibrarySpans")
+            )
+            for ss in scopes:
                 if not isinstance(ss, Mapping):
                     continue
-                for sp in ss.get("spans") or []:
+                for sp in _as_list(ss.get("spans")):
                     if not isinstance(sp, Mapping):
                         continue
                     stats.spans_read += 1
@@ -352,6 +391,7 @@ def parse_otlp_traces(raw: bytes | str) -> tuple[list[ToolSpan], ParseStats]:
                             end=max(start, end),
                             arguments=_parse_arguments(raw_args),
                             convention=conv,
+                            error=_is_error_status(sp),
                         )
                     )
 
@@ -362,7 +402,7 @@ def parse_otlp_traces(raw: bytes | str) -> tuple[list[ToolSpan], ParseStats]:
         )
         raise TraceParseError(msg)
 
-    tool_keys = {(t.trace_id, t.span_id) for t in tools if t.trace_id and t.span_id}
+    tool_names = {(t.trace_id, t.span_id): t.tool_name for t in tools if t.trace_id and t.span_id}
     kept: list[ToolSpan] = []
     for t in tools:
         nested = False
@@ -372,7 +412,7 @@ def parse_otlp_traces(raw: bytes | str) -> tuple[list[ToolSpan], ParseStats]:
             cur = t.parent_span_id
             while cur and cur not in seen:
                 seen.add(cur)
-                if (t.trace_id, cur) in tool_keys:
+                if tool_names.get((t.trace_id, cur)) == t.tool_name:
                     nested = True
                     break
                 entry = parents.get((t.trace_id, cur))
@@ -402,6 +442,14 @@ def parse_otlp_traces(raw: bytes | str) -> tuple[list[ToolSpan], ParseStats]:
 
 
 # ── Matching ───────────────────────────────────────────────────────────────
+
+
+def _agent_key(name: str) -> str:
+    """Loose form of an agent name: ``Research Bot``, ``research_bot`` and
+    ``agent:research-bot`` all compare equal."""
+    s = name.strip().lower()
+    s = s.removeprefix("agent:")
+    return re.sub(r"[\s_]+", "-", s).strip("-")
 
 
 def _norm_subject(s: str) -> str:
@@ -460,18 +508,22 @@ def analyze_coverage(
 ) -> CoverageReport:
     """Match tool spans to *agent_id*'s decision records and list the gaps."""
     agent = _norm_subject(agent_id)
-    bare = agent.split(":", 1)[1] if agent.startswith("agent:") else agent
+    key = _agent_key(agent)
     skew = timedelta(seconds=max(0.0, float(skew_seconds)))
 
     mine: list[ToolSpan] = []
     other = 0
+    untagged = 0
     for s in spans:
-        if s.agent_name is None or s.agent_name in (agent, bare):
+        if s.agent_name is None:
+            untagged += 1
+            mine.append(s)
+        elif _agent_key(s.agent_name) == key:
             mine.append(s)
         else:
             other += 1
 
-    summary = CoverageSummary(agent_id=agent, other_agent_calls=other)
+    summary = CoverageSummary(agent_id=agent, other_agent_calls=other, untagged_calls=untagged)
     report = CoverageReport(summary=summary, parse=parse_stats or ParseStats())
 
     if not mine:
@@ -479,7 +531,7 @@ def analyze_coverage(
         return report
 
     w_start = min(s.start for s in mine) - skew
-    w_end = max(s.end for s in mine) + skew
+    w_end = max(min(s.end, s.start + MAX_MATCH_SPAN) for s in mine) + skew
     summary.window_start = w_start
     summary.window_end = w_end
 
@@ -497,43 +549,57 @@ def analyze_coverage(
     rec_times = [ts for ts, _r in recs]
     summary.decisions_in_window = len(recs)
 
-    claimed_time: set[int] = set()
-    claimed_strong: set[int] = set()
-    results: list[tuple[ToolSpan, Confidence | None, list[int]]] = []
+    # Every decision backs at most one call, so a guarded call can never vouch for a
+    # retry or a parallel call of the same tool. Within a tier, each decision goes to the
+    # nearest eligible call (by start time).
+    n = len(mine)
+    owned: list[list[int]] = [[] for _ in range(n)]
+    conf_of: list[Confidence | None] = [None] * n
+    taken: set[int] = set()
 
-    # Pass 1: trace-ID and resource matches (not exclusive: one call may log several checks).
-    pending: list[tuple[int, ToolSpan, list[int]]] = []
-    for idx, s in enumerate(mine):
-        lo, hi = s.start - skew, s.end + skew
-        in_window = list(
-            range(bisect.bisect_left(rec_times, lo), bisect.bisect_right(rec_times, hi))
-        )
-        by_trace = [i for i in in_window if s.trace_id and recs[i][1].get("trace_id") == s.trace_id]
-        if by_trace:
-            results.append((s, "trace", by_trace))
-            claimed_strong.update(by_trace)
-            continue
-        derived = _span_resources(s)
-        by_res = [
-            i
-            for i in in_window
-            if _resource_names_tool(str(recs[i][1].get("resource") or ""), s, derived)
-        ]
-        if by_res:
-            results.append((s, "resource", by_res))
-            claimed_strong.update(by_res)
-            continue
-        results.append((s, None, []))
-        pending.append((idx, s, in_window))
+    def _window(s: ToolSpan, *, start_only: bool) -> range:
+        lo = s.start - skew
+        hi = (s.start if start_only else min(s.end, s.start + MAX_MATCH_SPAN)) + skew
+        return range(bisect.bisect_left(rec_times, lo), bisect.bisect_right(rec_times, hi))
 
-    # Pass 2: time-only matches, one decision per call, nearest first.
-    for idx, s, in_window in pending:
-        free = [i for i in in_window if i not in claimed_strong and i not in claimed_time]
-        if not free:
-            continue
-        best = min(free, key=lambda i: abs((recs[i][0] - s.start).total_seconds()))
-        claimed_time.add(best)
-        results[idx] = (s, "time", [best])
+    def _tier(conf: Confidence, test: Any, *, start_only: bool, one_each: bool) -> None:
+        pairs: list[tuple[float, int, int]] = []
+        for si, s in enumerate(mine):
+            if conf_of[si] is not None:
+                continue
+            for di in _window(s, start_only=start_only):
+                if di not in taken and test(s, recs[di][1]):
+                    pairs.append((abs((recs[di][0] - s.start).total_seconds()), si, di))
+        pairs.sort()
+        filled: set[int] = set()
+        for _dist, si, di in pairs:
+            if di in taken or (one_each and si in filled):
+                continue
+            taken.add(di)
+            filled.add(si)
+            owned[si].append(di)
+        for si in filled:
+            conf_of[si] = conf
+
+    def _by_trace(s: ToolSpan, r: Mapping[str, Any]) -> bool:
+        return bool(s.trace_id) and r.get("trace_id") == s.trace_id
+
+    derived_cache: dict[int, set[str]] = {}
+
+    def _by_resource(s: ToolSpan, r: Mapping[str, Any]) -> bool:
+        d = derived_cache.get(id(s))
+        if d is None:
+            d = derived_cache[id(s)] = _span_resources(s)
+        return _resource_names_tool(str(r.get("resource") or ""), s, d)
+
+    _tier("trace", _by_trace, start_only=False, one_each=False)
+    _tier("resource", _by_resource, start_only=False, one_each=False)
+    # Time only: a check happens as the call starts, so look only around the start.
+    _tier("time", lambda _s, _r: True, start_only=True, one_each=True)
+
+    results: list[tuple[ToolSpan, Confidence | None, list[int]]] = [
+        (mine[i], conf_of[i], sorted(owned[i])) for i in range(n)
+    ]
 
     by_conf: dict[str, int] = {}
     unguarded: dict[str, UnguardedTool] = {}
@@ -574,6 +640,8 @@ def analyze_coverage(
                 if key not in counted:
                     counted.add(key)
                     dr.calls += 1
+                    if not s.error:
+                        dr.ran_without_error += 1
                 if s.tool_name not in dr.tool_names:
                     dr.tool_names.append(s.tool_name)
                 if d.get("rule"):
@@ -600,6 +668,7 @@ def analyze_coverage(
                 status=status,
                 confidence=conf,
                 decision_ids=[str(m.get("decision_id")) for m in matched if m.get("decision_id")],
+                span_error=s.error,
             )
         )
 
@@ -644,6 +713,17 @@ def analyze_coverage(
         report.caveats.append(
             f"{by_conf['time']} call(s) were matched by time only. Treat these as likely, "
             "not proven: check them if the agent runs tools in parallel."
+        )
+    if untagged and untagged < len(mine):
+        report.caveats.append(
+            f"{untagged} call(s) carry no agent name and were counted as this agent's. "
+            "If the file holds several agents, tag their spans with gen_ai.agent.name."
+        )
+    ran = sum(d.ran_without_error for d in report.denied)
+    if ran:
+        report.caveats.append(
+            f"{ran} denied call(s) show no error in the trace: the tool may have run anyway "
+            "(shadow mode, or the refusal was not enforced). Check those first."
         )
     if report.unused_grants:
         report.caveats.append(
