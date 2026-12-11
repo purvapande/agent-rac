@@ -41,6 +41,10 @@ dev = [
     "ruff>=0.6",
     "twine>=5.0",
 ]
+polyglot = [
+    "tree-sitter>=0.23",
+    "tree-sitter-language-pack>=0.7,<1",
+]
 
 [project.scripts]
 rac = "agent_rac.cli:main"

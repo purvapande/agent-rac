@@ -232,7 +232,7 @@ Point your MCP client at `rac mcp-proxy` instead of the raw server:
 
 | Command | Purpose |
 | --- | --- |
-| `rac ui [--port 8787] [--scan-root <dir>] [--signing-key <pem>]` | Launch the zero-dependency embedded Local UI (**Guided Onboarding Wizard**, Approval Queue, Active Grants, History & Time-Travel Simulator, and **Agent Activity** with a telemetry scan that finds tool calls Agent RAC never checked). |
+| `rac ui [--port 8787] [--scan-root <dir>] [--signing-key <pem>]` | Launch the zero-dependency embedded Local UI (**Onboarding Wizard** with MCP tool discovery, file access and codebase parsing, Approval Queue, Active Grants, History & Time-Travel Simulator, and **Agent Activity** with a telemetry scan that finds tool calls Agent RAC never checked). |
 | `rac keygen [--encrypt] [--out-private <pem>] [--out-public <pem>]` | Generate an Ed25519 approver keypair (mode `0600`) for cryptographically signed approvals and signed revocation lists. |
 | `rac init [scope] [--agent <id>]` | Zero-to-policy initialization: scans a mapped directory, stages `proposed` grants, exports `rac.yaml`, and prints Shadow Mode proxy commands. |
 | `rac scan <scope> --agent <id>` | Scan Python, SQL, MCP configs, and secrets; stage `proposed` grants; optionally write `rac.yaml` and `rac-risk-report.md`. |
@@ -400,7 +400,7 @@ This repository (`agent-rac`) is the **Apache 2.0 Open Source** core engine + em
 | Temporal RDF Permission Graph & Time-Travel (`can_act`, `rac history`) | Included | Included |
 | Ed25519 Cryptographically Signed Approvals & Signed Monotonic Revocation List | Included | Included |
 | Embedded Local UI (`rac ui`): Approval Queue, Active Grants, Time-Travel Simulator | Included (single-user) | Included (multi-user) |
-| 4-Step Guided Onboarding Wizard (9-Category Tool Catalog, Directory Explorer, Sample Agent) | Included | Included |
+| 5-Step Onboarding Wizard (agent profile, live MCP tool lists, file and folder access, codebase tool tree, Sample Agent) | Included | Included |
 | Python `@rac.guard` SDK & HMAC-SHA256 Capability Tokens | Included | Included |
 | Drop-in `rac mcp-proxy` (`enforce`, `shadow`, `--auto-propose`) | Included | Included |
 | Core Safety Invariants (`no-self-escalation`, `no-audit-tampering`, `no-lethal-trifecta`) | Included | Included |

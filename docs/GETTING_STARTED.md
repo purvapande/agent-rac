@@ -39,11 +39,14 @@ rac ui --store ./perm-store --scan-root ./my_agent_repo --approver human:alice
 ```
 
 1. Copy the **session unlock token** printed in your terminal and paste it into the unlock modal at `http://127.0.0.1:8787`.
-2. Click **Load Sample Agent** (or **+ Onboard Agent** for the 4-step Guided Onboarding Wizard):
-   - **Step 1:** Name your agent.
-   - **Step 2:** Select granular functions from the **9-Category Tool Catalog** (with Read-Only / Draft-Only presets and live toxic-combo warnings).
-   - **Step 3:** Map allowed directories in the sandboxed **Directory Explorer** (everything unmapped stays denied by default).
-   - **Step 4:** Stage proposals (`status="proposed"`) and copy your **MCP Config JSON**, **Shadow → Enforce CLI**, or **Python SDK** snippet.
+2. Click **Load Sample Agent**, or **+ Onboard Agent** for the five-step wizard:
+   - **Agent:** an ID (lowercase, e.g. `billing-bot`), a display name, purpose, owner, and how its tools run (MCP servers, Python framework tools, or both). These are saved as the agent's profile.
+   - **MCP Connectors:** the servers found in Claude Desktop, Claude Code, Cursor, VS Code and Windsurf config files and in `.mcp.json` files in the workspace. **Connect** starts the server (or calls the HTTP endpoint) and lists its real tools; pick each tool and how it may be used (read, execute, write, delete). The server's read-only and destructive hints set the defaults, but they are only hints. The old fixed tool catalog is still there as "templates".
+   - **Files & Folders:** browse the `--scan-root` folder and set no access, read, write or delete per file or folder. **Preview** shows the grants and lists sensitive files (`.env`, keys, unknown types) that a folder grant will not reach.
+   - **Codebases:** pick local checkouts to parse. The scan lists each tool (LangChain, CrewAI, OpenAI Agents, PydanticAI, ADK, FastMCP, MCP TypeScript, Vercel AI SDK, Go MCP, Spring AI, LangChain4j, Rust rmcp, C# MCP), whether a guard is visible, and what the tool touches. Only tools and the resources they use can be granted. Python is parsed out of the box; for the other languages install `pip install "agent-rac[polyglot]"`.
+   - **Review & Connect:** every request grouped by source, with the toxic-combination warning; filing sends them to the Approval Queue. You then get the MCP config with each server wrapped in `rac mcp-proxy --mode shadow`, and the Python `guard_tools` snippet.
+
+   File grants are named relative to the workspace root. Run the agent and `rac mcp-proxy` with `AGENT_RAC_WORKSPACE_ROOT` set to that folder (the snippets include it), otherwise paths fall back to the current directory and may not match.
 3. Open the **Approval Queue** tab to approve proposals with a TTL (`15m`, `1h`, `24h`, or indefinite) — or try approving both `secret/STRIPE_API_KEY` and `api/hooks.partner.example/notify` to watch the `no-lethal-trifecta` SPARQL invariant block exfiltration automatically.
 
 ---

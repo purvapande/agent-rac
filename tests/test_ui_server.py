@@ -68,7 +68,7 @@ def test_ui_serves_html_without_leaking_token_and_health(
         r_html = anon.get("/")
         assert r_html.status_code == 200
         assert "text/html" in r_html.headers["content-type"]
-        assert "Guided Agent Onboarding Wizard" in r_html.text
+        assert "Onboard an Agent" in r_html.text
         # Critical: unauthenticated HTML must NEVER leak the session token
         assert token not in r_html.text
 

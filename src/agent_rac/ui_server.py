@@ -56,6 +56,9 @@ _GRANT_ACTION_RE = re.compile(r"^/api/grants/([^/]+)/(approve|reject|revoke|supe
 _SESSION_COOKIE = "rac_session"
 _MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
 _TELEMETRY_SCAN_PATH = "/api/telemetry/scan"
+_AGENT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+_PROFILE_INPUT_FIELDS = ("display_name", "purpose", "owner", "runtime")
+_RUNTIMES = ("mcp", "python", "both")
 _DEFAULT_SESSION_TTL_SECONDS = 8 * 3600
 _DEFAULT_MAX_SESSIONS = 64
 
@@ -107,6 +110,40 @@ def _scope_from_body(body: dict[str, Any]) -> DataScope | None:
         raise DataScopeError(DATA_SCOPE_INVALID, msg) from exc
 
 
+def _agent_slug(raw: str) -> str:
+    """Validate an agent ID from the wizard: lowercase letters, digits, '.', '_', '-'."""
+    slug = raw.strip().removeprefix("agent:")
+    if not _AGENT_SLUG_RE.match(slug):
+        msg = (
+            "Agent ID must be 1-63 characters: lowercase letters, digits, '.', '_' or '-', "
+            "starting with a letter or digit (for example billing-bot)."
+        )
+        raise ValueError(msg)
+    return slug
+
+
+def _status_counts(grants: list[GrantNode]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for g in grants:
+        key = getattr(g.status, "value", str(g.status))
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+def _project_dirs(scan_root: Path | None) -> list[Path]:
+    """The scan root and its direct subfolders: where project MCP config files live."""
+    if scan_root is None:
+        return []
+    dirs = [scan_root]
+    try:
+        for child in sorted(scan_root.iterdir()):
+            if child.is_dir() and not child.name.startswith(".") and not child.is_symlink():
+                dirs.append(child)
+    except OSError:
+        pass
+    return dirs[:200]
+
+
 def _list_agents(graph: PermissionGraph) -> list[str]:
     """Every agent the dashboard knows of: grant subjects and agents in the decision log."""
     from .decision_log import search_records
@@ -115,6 +152,9 @@ def _list_agents(graph: PermissionGraph) -> list[str]:
     for g in graph.list_grants():
         if isinstance(g.subject, str) and g.subject.startswith("agent:"):
             seen.add(g.subject)
+    for slug in graph.list_agents():
+        if _AGENT_SLUG_RE.match(slug):
+            seen.add(f"agent:{slug}")
     for r in search_records(graph.decision_log, record_type="decision"):
         aid = r.get("agent_id")
         if isinstance(aid, str) and aid.startswith("agent:"):
@@ -182,6 +222,9 @@ class _LocalUiState:
         self.max_sessions = max(1, int(max_sessions))
         self._sessions: dict[str, tuple[str, float]] = {}  # session_id -> (csrf_token, expires_at)
         self._lock = threading.Lock()
+        # MCP servers found on this machine, by id. Tool listing only ever starts a
+        # server from this map: the browser sends an id, never a command.
+        self.mcp_servers: dict[str, Any] = {}
 
     def _evict_locked(self, now: float) -> None:
         expired = [sid for sid, (_csrf, exp) in self._sessions.items() if exp <= now]
@@ -540,6 +583,40 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"agents": _list_agents(state.graph)})
                     return
 
+                if path == "/api/onboarding/agent":
+                    raw = (qs.get("agent") or [""])[0]
+                    slug = _agent_slug(raw)
+                    agent_id = f"agent:{slug}"
+                    grants = state.graph.list_grants(subject=agent_id)
+                    profile = state.graph.get_agent_profile(slug)
+                    self._send_json(
+                        {
+                            "agent_id": agent_id,
+                            "exists": bool(grants or profile),
+                            "profile": profile,
+                            "grant_counts": _status_counts(grants),
+                        }
+                    )
+                    return
+
+                if path == "/api/onboarding/mcp/servers":
+                    from .mcp_discovery import discover_mcp_servers
+
+                    sr = self._effective_scan_root()
+                    servers = discover_mcp_servers(
+                        home=Path.home(), project_dirs=_project_dirs(sr)
+                    )
+                    state.mcp_servers = {srv.id: srv for srv in servers}
+                    self._send_json({"servers": [srv.model_dump() for srv in servers]})
+                    return
+
+                if path == "/api/onboarding/files":
+                    from .file_access import browse_files
+
+                    rel_path = (qs.get("path") or [""])[0]
+                    self._send_json(browse_files(rel_path, root=self._effective_scan_root()))
+                    return
+
                 if path == "/api/grants":
                     status_filter = (qs.get("status") or [None])[0]
                     subject_filter = (qs.get("subject") or [None])[0]
@@ -668,6 +745,95 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
 
                 if path == _TELEMETRY_SCAN_PATH:
                     self._telemetry_scan(parse_qs(parsed.query))
+                    return
+
+                if path == "/api/onboarding/agent":
+                    slug = _agent_slug(str(body.get("agent_id") or ""))
+                    runtime = str(body.get("runtime") or "mcp")
+                    if runtime not in _RUNTIMES:
+                        msg = f"runtime must be one of {', '.join(_RUNTIMES)}"
+                        raise ValueError(msg)
+                    fields = {f: body.get(f) for f in _PROFILE_INPUT_FIELDS if f in body}
+                    fields["runtime"] = runtime
+                    sr = self._effective_scan_root()
+                    if sr is not None:
+                        fields["workspace_root"] = str(sr)
+                    profile = state.graph.set_agent_profile(
+                        slug, updated_by=state.approver_id, **fields
+                    )
+                    self._send_json({"agent_id": f"agent:{slug}", "profile": profile})
+                    return
+
+                if path == "/api/onboarding/mcp/tools":
+                    from .mcp_discovery import McpDiscoveryError, list_server_tools
+
+                    server_id = str(body.get("server_id") or "")
+                    srv = state.mcp_servers.get(server_id)
+                    if srv is None:
+                        self._send_json(
+                            {"detail": "Unknown server. Refresh the server list and try again."},
+                            HTTPStatus.NOT_FOUND,
+                        )
+                        return
+                    try:
+                        listing = list_server_tools(srv)
+                    except McpDiscoveryError as exc:
+                        self._send_json(
+                            {"detail": str(exc), "code": "mcp_connect_failed"},
+                            HTTPStatus.BAD_GATEWAY,
+                        )
+                        return
+                    self._send_json(listing.model_dump(mode="json"))
+                    return
+
+                if path == "/api/onboarding/files/plan":
+                    from .file_access import plan_file_grants
+
+                    selections = body.get("selections") or []
+                    if not isinstance(selections, list):
+                        msg = "selections must be a list"
+                        raise ValueError(msg)
+                    plan = plan_file_grants(selections, root=self._effective_scan_root())
+                    self._send_json(plan.model_dump(mode="json"))
+                    return
+
+                if path == "/api/onboarding/code-tree":
+                    try:
+                        from .code_tree import build_code_tree
+                    except ImportError:
+                        self._send_json(
+                            {"detail": "Codebase scanning is not available in this build."},
+                            HTTPStatus.NOT_IMPLEMENTED,
+                        )
+                        return
+                    sr = self._effective_scan_root()
+                    if sr is None:
+                        msg = "Start the UI with `rac ui --scan-root <folder>` to scan codebases."
+                        raise ValueError(msg)
+                    paths = [str(p) for p in (body.get("paths") or [])]
+                    if not paths:
+                        msg = "Choose at least one folder to scan."
+                        raise ValueError(msg)
+                    server_name = str(body.get("server_name") or "tools").strip() or "tools"
+                    tree = build_code_tree(sr, paths, server_name=server_name)
+                    self._send_json(tree.model_dump(mode="json"))
+                    return
+
+                if path == "/api/onboarding/snippets":
+                    from .onboarding import generate_onboarding_snippets
+
+                    slug = _agent_slug(str(body.get("agent_id") or ""))
+                    ids = [str(i) for i in (body.get("server_ids") or [])]
+                    servers = [state.mcp_servers[i] for i in ids if i in state.mcp_servers]
+                    sr = self._effective_scan_root()
+                    self._send_json(
+                        generate_onboarding_snippets(
+                            slug,
+                            runtime=str(body.get("runtime") or "mcp"),
+                            servers=servers,
+                            workspace_root=str(sr) if sr is not None else None,
+                        )
+                    )
                     return
 
                 if path == "/api/simulate":

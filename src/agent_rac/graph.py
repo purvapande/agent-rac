@@ -797,6 +797,71 @@ class PermissionGraph:
                 out.append(slug)
         return sorted(out)
 
+    # ── Agent profiles (onboarding metadata; never used in access decisions) ──
+
+    AGENT_PROFILE_FIELDS: ClassVar[tuple[str, ...]] = (
+        "display_name",
+        "purpose",
+        "owner",
+        "runtime",
+        "workspace_root",
+        "updated_by",
+        "updated_at",
+    )
+
+    @staticmethod
+    def _profile_pred(field: str) -> str:
+        return f"{_BASE}/profile/{field}"
+
+    def set_agent_profile(self, agent_id: str, *, updated_by: str, **fields: str | None) -> dict[str, str]:
+        """Store descriptive metadata for an agent (name, purpose, owner, runtime, ...).
+
+        Profiles are descriptive only: no access decision reads them. Unknown fields are
+        refused; values are single-line text up to 500 characters. ``None`` or empty
+        clears a field.
+        """
+        from datetime import UTC, datetime
+
+        slug = agent_id.removeprefix("agent:")
+        s_iri = _agent_iri(slug)
+        unknown = set(fields) - set(self.AGENT_PROFILE_FIELDS)
+        if unknown:
+            msg = f"Unknown profile field(s): {sorted(unknown)}"
+            raise ValueError(msg)
+        values = dict(fields)
+        values["updated_by"] = updated_by
+        values["updated_at"] = datetime.now(UTC).isoformat()
+        add: list[pyoxigraph.Quad] = []
+        remove: list[pyoxigraph.Quad] = []
+        graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        subj = pyoxigraph.NamedNode(s_iri)
+        for field, raw in values.items():
+            pred = pyoxigraph.NamedNode(self._profile_pred(field))
+            remove.extend(self.store.quads_for_pattern(subj, pred, None, graph))
+            text = (raw or "").strip()
+            if not text:
+                continue
+            if len(text) > 500 or any(
+                ord(ch) < 32 or unicodedata.category(ch) in ("Cf", "Cs", "Co") for ch in text
+            ):
+                msg = f"Invalid value for {field}: single-line text up to 500 characters"
+                raise ValueError(msg)
+            add.append(pyoxigraph.Quad(subj, pred, pyoxigraph.Literal(text), graph))
+        self._apply_mutation_atomic(add_quads=add, remove_quads=remove, check_invariants=False)
+        return self.get_agent_profile(slug)
+
+    def get_agent_profile(self, agent_id: str) -> dict[str, str]:
+        """Return the stored profile fields for *agent_id* (empty dict if none)."""
+        slug = agent_id.removeprefix("agent:")
+        subj = pyoxigraph.NamedNode(_agent_iri(slug))
+        graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        out: dict[str, str] = {}
+        for field in self.AGENT_PROFILE_FIELDS:
+            pred = pyoxigraph.NamedNode(self._profile_pred(field))
+            for q in self.store.quads_for_pattern(subj, pred, None, graph):
+                out[field] = _term_value(q.object)
+        return out
+
     def list_agent_group_permissions(self, agent_id: str) -> list[dict[str, Any]]:
         """Return all resource groups the agent has permissions on.
 

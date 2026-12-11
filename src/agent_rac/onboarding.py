@@ -790,11 +790,7 @@ def generate_integration_snippets(
     """Generate copy-paste MCP proxy, Python SDK, and rac.yaml snippets for *agent_id*."""
     clean_agent = agent_id.strip().removeprefix("agent:") or "my-agent"
     catalog_by_id = {item.id: item for item in TOOL_CATALOG}
-    chosen_tools = [
-        catalog_by_id[tid]
-        for tid in (selected_tool_ids or [])
-        if tid in catalog_by_id
-    ]
+    chosen_tools = [catalog_by_id[tid] for tid in (selected_tool_ids or []) if tid in catalog_by_id]
     if not chosen_tools:
         chosen_tools = [catalog_by_id["github"]]
 
@@ -829,11 +825,11 @@ safe_tools = guard_tools(my_tools, graph, agent_id="{clean_agent}", mode="shadow
     cli_snippet = f"""# 1. Start in shadow mode (zero downtime; every refusal is logged with a decision ID.
 #    To grant something new, start an onboarding run: Onboard Agent or rac onboard-agent)
 rac mcp-proxy --agent {clean_agent} --server {chosen_tools[0].mcp_server_name} \\
-  --mode shadow -- {' '.join(chosen_tools[0].mcp_sample_command)}
+  --mode shadow -- {" ".join(chosen_tools[0].mcp_sample_command)}
 
 # 2. Once reviewed in the Approval Queue, flip to enforce mode:
 rac mcp-proxy --agent {clean_agent} --server {chosen_tools[0].mcp_server_name} \\
-  --mode enforce -- {' '.join(chosen_tools[0].mcp_sample_command)}
+  --mode enforce -- {" ".join(chosen_tools[0].mcp_sample_command)}
 """
     return {
         "mcp_config_json": mcp_json,
@@ -905,3 +901,88 @@ def load_sample_billing_agent(
         )
         staged.append(node)
     return staged
+
+
+def generate_onboarding_snippets(
+    agent_id: str,
+    *,
+    runtime: str = "mcp",
+    servers: list[Any] | None = None,
+    workspace_root: str | None = None,
+) -> dict[str, str]:
+    """Setup snippets for an agent onboarded with real MCP servers and file grants.
+
+    *servers* are ``mcp_discovery.McpServerConfig`` objects the person connected. Each
+    stdio server's existing config entry is shown wrapped in ``rac mcp-proxy`` with the
+    same ``--server`` name the tool grants were written for. Environment values are
+    never printed: the snippet lists the variable names to keep from the current entry.
+    """
+    clean_agent = agent_id.strip().removeprefix("agent:") or "my-agent"
+    out: dict[str, str] = {}
+    root_env = {"AGENT_RAC_WORKSPACE_ROOT": workspace_root} if workspace_root else {}
+
+    entries: dict[str, Any] = {}
+    remote: list[str] = []
+    for srv in servers or []:
+        if getattr(srv, "transport", "stdio") != "stdio" or not getattr(srv, "command", None):
+            remote.append(f"{srv.name} ({srv.url})")
+            continue
+        env: dict[str, str] = dict(root_env)
+        for key in getattr(srv, "env_keys", []) or []:
+            env[key] = "<keep the value from your current config>"
+        entry: dict[str, Any] = {
+            "command": "rac",
+            "args": [
+                "mcp-proxy",
+                "--agent",
+                clean_agent,
+                "--server",
+                srv.name,
+                "--mode",
+                "shadow",
+                "--",
+                *srv.command,
+            ],
+        }
+        if env:
+            entry["env"] = env
+        entries[srv.name] = entry
+    if entries:
+        sources = sorted(
+            {getattr(s, "source_file", "") for s in servers or [] if s.name in entries}
+        )
+        out["mcp_config_json"] = json.dumps({"mcpServers": entries}, indent=2)
+        out["mcp_config_note"] = (
+            "Replace these entries in: "
+            + ", ".join(sources)
+            + ". Start in shadow mode, check the Agent Activity tab, then change "
+            "--mode shadow to --mode enforce."
+        )
+    if remote:
+        out["remote_servers_note"] = (
+            "These servers use HTTP and cannot be wrapped by the `rac mcp-proxy` command yet: "
+            + ", ".join(remote)
+            + ". Their tool grants are stored, but nothing enforces them until the calls go "
+            "through McpPolicyProxy (agent_rac.mcp_proxy.HttpMcpTransport) in your own code."
+        )
+
+    env_line = (
+        f'import os\nos.environ["AGENT_RAC_WORKSPACE_ROOT"] = {workspace_root!r}\n'
+        if workspace_root
+        else ""
+    )
+    out["python_sdk"] = f"""{env_line}from agent_rac import PermissionGraph
+from agent_rac.integrations import guard_tools
+
+graph = PermissionGraph(store_path="./perm-store")
+# Wraps LangChain, CrewAI, OpenAI Agents, PydanticAI and ADK tools; start in shadow mode.
+safe_tools = guard_tools(my_tools, graph, agent_id="{clean_agent}", mode="shadow")
+"""
+    if workspace_root:
+        out["workspace_note"] = (
+            f"File grants are named relative to {workspace_root}. Run the agent (or rac "
+            f"mcp-proxy) with AGENT_RAC_WORKSPACE_ROOT={workspace_root} so its file paths "
+            "get the same names."
+        )
+    out["runtime"] = runtime
+    return out

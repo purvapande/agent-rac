@@ -548,95 +548,130 @@
 
   <!-- Guided Onboarding Wizard Modal -->
   <div id="wizard-modal" class="modal-backdrop hidden">
-    <div class="modal">
+    <div class="modal" style="max-width:1100px;">
       <div class="modal-header">
         <div>
-          <strong>Guided Agent Onboarding Wizard</strong>
-          <div style="font-size:12px;color:var(--muted);">Default-deny: only explicitly mapped tools &amp; directories can be proposed.</div>
+          <strong>Onboard an Agent</strong>
+          <div style="font-size:12px;color:var(--muted);">Default-deny: the agent gets only what you choose here, and only after each grant is approved in the Approval Queue.</div>
         </div>
         <button class="sm" data-action="closeWizard">Close</button>
       </div>
       <div class="modal-body">
         <div class="stepper">
           <span class="step-pill" id="sp-1">1. Agent</span>
-          <span class="step-pill" id="sp-2">2. Tool Catalog</span>
-          <span class="step-pill" id="sp-3">3. Directory Explorer</span>
-          <span class="step-pill" id="sp-4">4. Review &amp; Connect</span>
+          <span class="step-pill" id="sp-2">2. MCP Connectors</span>
+          <span class="step-pill" id="sp-3">3. Files &amp; Folders</span>
+          <span class="step-pill" id="sp-4">4. Codebases</span>
+          <span class="step-pill" id="sp-5">5. Review &amp; Connect</span>
         </div>
 
-        <!-- Step 1 -->
+        <!-- Step 1: agent -->
         <div id="wiz-step-1">
-          <div class="field" style="max-width:420px;margin-bottom:14px;">
-            <label>Agent Identifier</label>
-            <input id="wiz-agent-id" placeholder="e.g. billing-bot or support-agent" />
+          <div class="sim-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+            <div class="field">
+              <label>Agent ID</label>
+              <input id="wiz-agent-id" placeholder="billing-bot" data-input-action="wizCheckAgent" />
+              <div id="wiz-agent-hint" style="font-size:11px;color:var(--muted);">Lowercase letters, digits, '.', '_' or '-'. Stored as <code>agent:&lt;id&gt;</code>.</div>
+            </div>
+            <div class="field">
+              <label>Display name</label>
+              <input id="wiz-agent-name" placeholder="Billing Bot" />
+            </div>
+            <div class="field">
+              <label>Purpose</label>
+              <input id="wiz-agent-purpose" placeholder="Answers billing questions and drafts refunds for review" />
+            </div>
+            <div class="field">
+              <label>Owner</label>
+              <input id="wiz-agent-owner" placeholder="payments-team or a person" />
+            </div>
           </div>
-          <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">
-            Choose what your agent is allowed to access in Steps 2 &amp; 3. Everything starts as <code>status="proposed"</code> — nothing executes until you approve it.
-          </p>
-          <div class="card" style="background:rgba(99,102,241,0.08);border-color:rgba(99,102,241,0.3);">
+          <div class="field" style="margin-top:8px;">
+            <label>How does the agent call tools?</label>
+            <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:13px;">
+              <label><input type="radio" name="wiz-runtime" value="mcp" checked /> Through MCP servers (Claude, Cursor, any MCP client)</label>
+              <label><input type="radio" name="wiz-runtime" value="python" /> Python framework tools (LangChain, OpenAI Agents, CrewAI, ...)</label>
+              <label><input type="radio" name="wiz-runtime" value="both" /> Both</label>
+            </div>
+          </div>
+          <div id="wiz-agent-existing" style="margin-top:10px;"></div>
+          <div class="card" style="margin-top:12px;background:rgba(99,102,241,0.08);border-color:rgba(99,102,241,0.3);">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
               <div>
                 <strong>Just exploring?</strong>
-                <div style="font-size:12px;color:var(--muted);">Stage a realistic 5-grant <code>billing-bot</code> demo (including a Lethal Trifecta pair to test the invariant).</div>
+                <div style="font-size:12px;color:var(--muted);">Stage a 5-grant <code>billing-bot</code> demo (including a Lethal Trifecta pair to test the invariant).</div>
               </div>
               <button class="primary sm" data-action="loadSampleFromWizard">Load Sample Agent</button>
             </div>
           </div>
         </div>
 
-        <!-- Step 2 -->
+        <!-- Step 2: MCP connectors -->
         <div id="wiz-step-2" class="hidden">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
-            <div style="font-size:13px;color:var(--muted);">Select specific functions this agent may call (separate from what your org's tools support):</div>
-            <div style="display:flex;gap:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap;">
+            <div style="font-size:13px;color:var(--muted);">MCP servers configured on this machine. <b>Connect</b> starts the server from its config file and reads its real tool list; nothing is granted until you pick tools.</div>
+            <button class="sm" data-action="wizLoadServers">Refresh</button>
+          </div>
+          <div id="wiz-servers"></div>
+          <details style="margin-top:12px;">
+            <summary style="cursor:pointer;font-size:13px;">Templates for servers not installed here</summary>
+            <div style="font-size:12px;color:var(--muted);margin:6px 0;">Generic tool names. Use only if they match the server you will run; a grant on a name the server never uses never matches a call.</div>
+            <div style="display:flex;gap:6px;margin-bottom:8px;">
               <button class="sm" data-action="applyPreset" data-arg="read_only">Preset: Read-Only</button>
               <button class="sm" data-action="applyPreset" data-arg="draft_only">Preset: Draft-Only</button>
               <button class="sm" data-action="applyPreset" data-arg="clear">Clear</button>
             </div>
-          </div>
-          <div id="wiz-warnings" class="banner warn hidden"></div>
-          <div id="wiz-tool-grid" class="tool-grid"></div>
+            <div id="wiz-tool-grid" class="tool-grid"></div>
+          </details>
         </div>
 
-        <!-- Step 3 -->
+        <!-- Step 3: files and folders -->
         <div id="wiz-step-3" class="hidden">
-          <div id="wiz-dir-disabled" class="banner warn hidden">
-            Directory Explorer is disabled by default (deny-by-default). Restart with <code>rac ui --scan-root ./your-repo</code> or set <code>AGENT_RAC_SCAN_ROOT</code> to browse and scan local directories.
+          <div id="wiz-files-disabled" class="banner warn hidden">
+            File access is off. Restart with <code>rac ui --scan-root /path/to/workspace</code> to choose files and folders the agent may use.
           </div>
-          <div id="wiz-dir-enabled" class="hidden">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
-              <div>
-                <span style="font-size:12px;color:var(--muted);">Current path:</span>
-                <code id="wiz-cwd" class="mono-pill">.</code>
-              </div>
-              <div style="display:flex;gap:6px;">
-                <button class="sm" data-action="browseDir" data-arg="">Root</button>
-                <button class="sm primary" data-action="scanSelectedDirs">Scan Mapped Directories (<span id="wiz-dir-count">0</span>)</button>
-              </div>
+          <div id="wiz-files-enabled" class="hidden">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:10px;flex-wrap:wrap;">
+              <div style="font-size:12px;color:var(--muted);">Workspace <code id="wiz-files-root"></code> &middot; in <code id="wiz-files-cwd" class="mono-pill">.</code></div>
+              <button class="sm" data-action="wizPreviewFiles">Preview grants (<span id="wiz-files-count">0</span>)</button>
             </div>
-            <div id="wiz-dir-list" class="card" style="padding:0;max-height:220px;overflow-y:auto;"></div>
-            <div id="wiz-scan-results" style="margin-top:12px;"></div>
+            <div id="wiz-files-list" class="card" style="padding:0;max-height:300px;overflow-y:auto;"></div>
+            <div id="wiz-files-plan" style="margin-top:10px;"></div>
           </div>
         </div>
 
-        <!-- Step 4 -->
+        <!-- Step 4: codebases -->
         <div id="wiz-step-4" class="hidden">
+          <div id="wiz-code-disabled" class="banner warn hidden">
+            Codebase scanning needs a workspace. Restart with <code>rac ui --scan-root /path/to/repos</code>; repos must already be cloned there.
+          </div>
+          <div id="wiz-code-enabled" class="hidden">
+            <div style="font-size:13px;color:var(--muted);margin-bottom:8px;">Choose repos or folders to parse. The scan finds the agent's tools (functions registered with an agent framework or MCP server) and what each one touches. Only tools are grantable: Agent RAC can only check calls that go through a guard or the proxy.</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+              <label style="font-size:12px;color:var(--muted);">Tool grants use server name
+                <input id="wiz-code-server" value="tools" style="width:140px;" />
+              </label>
+              <button class="sm primary" data-action="wizScanCode">Scan selected (<span id="wiz-code-count">0</span>)</button>
+            </div>
+            <div id="wiz-code-dirs" class="card" style="padding:0;max-height:160px;overflow-y:auto;"></div>
+            <div id="wiz-code-tree" style="margin-top:10px;"></div>
+          </div>
+        </div>
+
+        <!-- Step 5: review -->
+        <div id="wiz-step-5" class="hidden">
           <div id="wiz-review-before">
             <p style="font-size:13px;color:var(--muted);margin-bottom:10px;">
-              Ready to stage <strong id="wiz-total-count">0</strong> proposed grant(s) for <code id="wiz-review-agent" class="mono-pill"></code>:
+              <strong id="wiz-total-count">0</strong> grant request(s) for <code id="wiz-review-agent" class="mono-pill"></code>. They go to the Approval Queue; nothing is active until approved.
             </p>
-            <div id="wiz-review-list" style="max-height:260px;overflow-y:auto;"></div>
+            <div id="wiz-warnings" class="banner warn hidden"></div>
+            <div id="wiz-review-list" style="max-height:340px;overflow-y:auto;"></div>
           </div>
           <div id="wiz-review-done" class="hidden">
-            <div class="banner success">Staged proposals! Review &amp; approve them in the Approval Queue, then connect your agent:</div>
+            <div class="banner success">Requests filed. Approve them in the Approval Queue, then connect the agent:</div>
             <div id="wiz-onboarding-agent" style="font-size:12px;margin:6px 0;"></div>
             <div id="wiz-refused" style="font-size:12px;margin:6px 0;"></div>
-            <strong style="font-size:13px;">MCP Client Config (Shadow mode)</strong>
-            <pre id="snip-mcp" class="snippet"></pre>
-            <strong style="font-size:13px;">CLI: Shadow Mode → Enforce Mode</strong>
-            <pre id="snip-cli" class="snippet"></pre>
-            <strong style="font-size:13px;">Python SDK (@rac.guard / Framework Adapters)</strong>
-            <pre id="snip-py" class="snippet"></pre>
+            <div id="wiz-snippets"></div>
           </div>
         </div>
       </div>
@@ -644,7 +679,7 @@
         <button id="wiz-back" data-action="wizNav" data-arg="-1">Back</button>
         <div style="display:flex;gap:8px;">
           <button id="wiz-next" class="primary" data-action="wizNav" data-arg="1">Next</button>
-          <button id="wiz-stage" class="primary hidden" data-action="stageOnboarding">Stage Proposed Grants</button>
+          <button id="wiz-stage" class="primary hidden" data-action="stageOnboarding">File Grant Requests</button>
           <button id="wiz-finish" class="primary hidden" data-action="closeWizard">Go to Approval Queue</button>
         </div>
       </div>
@@ -738,8 +773,6 @@
     let csrfToken = '';
     let wizStep = 1;
     let selectedFuncKeys = new Set(); // "toolId::funcId"
-    let selectedDirs = new Set();
-    let scannedFindings = [];
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1599,16 +1632,34 @@
     }
 
     // Guided Onboarding Wizard
+    const WIZ_STEPS = 5;
+    let wiz = null;
+
+    function wizReset() {
+      wiz = {
+        servers: [],            // discovered MCP servers
+        listings: {},           // server_id -> tool listing
+        toolSel: {},            // "sid::tool" -> action
+        wholeServer: {},        // server_id -> true
+        files: {},              // rel path -> 'read'|'write'|'delete'
+        filePlan: null,
+        codeDirs: new Set(),
+        codeTree: null,
+        codeSel: {},            // key -> grant object
+        workspace: null,
+      };
+    }
+
     async function openWizard() {
       wizStep = 1;
+      wizReset();
       selectedFuncKeys = new Set();
-      selectedDirs = new Set();
-      scannedFindings = [];
-      document.getElementById('wiz-agent-id').value = '';
+      ['wiz-agent-id', 'wiz-agent-name', 'wiz-agent-purpose', 'wiz-agent-owner'].forEach(id => { document.getElementById(id).value = ''; });
+      document.querySelector('input[name="wiz-runtime"][value="mcp"]').checked = true;
+      document.getElementById('wiz-agent-existing').innerHTML = '';
       document.getElementById('wiz-review-before').classList.remove('hidden');
       document.getElementById('wiz-review-done').classList.add('hidden');
-      document.getElementById('wiz-scan-results').innerHTML = '';
-
+      ['wiz-servers', 'wiz-files-plan', 'wiz-code-tree', 'wiz-snippets'].forEach(id => { document.getElementById(id).innerHTML = ''; });
       try {
         const cat = await api('/api/onboarding/catalog');
         catalogTools = cat.tools || [];
@@ -1618,7 +1669,6 @@
         showBanner(err.message, 'error');
         return;
       }
-
       document.getElementById('wizard-modal').classList.remove('hidden');
       updateWizardUI();
     }
@@ -1634,210 +1684,441 @@
       closeWizard();
     }
 
+    function wizAgentSlug() {
+      return document.getElementById('wiz-agent-id').value.trim().replace(/^agent:/, '');
+    }
+    function wizRuntime() {
+      return (document.querySelector('input[name="wiz-runtime"]:checked') || {}).value || 'mcp';
+    }
+
+    let wizCheckTimer = null;
+    function wizCheckAgent() {
+      clearTimeout(wizCheckTimer);
+      wizCheckTimer = setTimeout(async () => {
+        const slug = wizAgentSlug();
+        const out = document.getElementById('wiz-agent-existing');
+        if (!slug) { out.innerHTML = ''; return; }
+        if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(slug)) {
+          out.innerHTML = '<div class="banner warn">Use lowercase letters, digits, \'.\', \'_\' or \'-\', starting with a letter or digit.</div>';
+          return;
+        }
+        try {
+          const res = await api(`/api/onboarding/agent?agent=${encodeURIComponent(slug)}`);
+          if (!res.exists) { out.innerHTML = `<div style="font-size:12px;color:var(--green);">New agent <code>${esc(res.agent_id)}</code>.</div>`; return; }
+          const p = res.profile || {};
+          const counts = Object.entries(res.grant_counts || {}).map(([k, v]) => `${v} ${esc(k)}`).join(', ') || 'no grants';
+          out.innerHTML = `<div class="banner warn"><code>${esc(res.agent_id)}</code> already exists (${counts}). Continuing edits its profile and files new grant requests; existing grants are unchanged.</div>`;
+          if (p.display_name && !document.getElementById('wiz-agent-name').value) document.getElementById('wiz-agent-name').value = p.display_name;
+          if (p.purpose && !document.getElementById('wiz-agent-purpose').value) document.getElementById('wiz-agent-purpose').value = p.purpose;
+          if (p.owner && !document.getElementById('wiz-agent-owner').value) document.getElementById('wiz-agent-owner').value = p.owner;
+          if (p.runtime) { const r = document.querySelector(`input[name="wiz-runtime"][value="${p.runtime}"]`); if (r) r.checked = true; }
+        } catch (err) {
+          out.innerHTML = `<div class="banner warn">${esc(err.message)}</div>`;
+        }
+      }, 250);
+    }
+
+    async function wizSaveAgent() {
+      const slug = wizAgentSlug();
+      if (!slug) { showBanner('Enter an agent ID.', 'warn'); return false; }
+      try {
+        await api('/api/onboarding/agent', {
+          method: 'POST',
+          body: JSON.stringify({
+            agent_id: slug,
+            display_name: document.getElementById('wiz-agent-name').value,
+            purpose: document.getElementById('wiz-agent-purpose').value,
+            owner: document.getElementById('wiz-agent-owner').value,
+            runtime: wizRuntime(),
+          }),
+        });
+        return true;
+      } catch (err) {
+        showBanner(err.message, 'error');
+        return false;
+      }
+    }
+
+    // ── Step 2: MCP connectors ──
+    async function wizLoadServers() {
+      const box = document.getElementById('wiz-servers');
+      box.innerHTML = '<div style="font-size:12px;color:var(--muted);">Looking for MCP config files...</div>';
+      try {
+        const res = await api('/api/onboarding/mcp/servers');
+        wiz.servers = res.servers || [];
+        renderServers();
+      } catch (err) {
+        box.innerHTML = '';
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function riskFor(action) {
+      return { read: 'low', execute: 'medium', write: 'medium', delete: 'high' }[action] || 'medium';
+    }
+
+    function renderServers() {
+      const box = document.getElementById('wiz-servers');
+      if (wizRuntime() === 'python') {
+        box.innerHTML = '<div class="banner warn">This agent uses Python framework tools only, so MCP servers do not apply. Skip to the next step, or change the runtime in step 1.</div>';
+        return;
+      }
+      if (!wiz.servers.length) {
+        box.innerHTML = '<div class="empty-state"><p>No MCP servers found in Claude Desktop, Claude Code, Cursor, VS Code or Windsurf config files, or in <code>.mcp.json</code> files in the workspace. Add the server to one of those files and press Refresh, or use the templates below.</p></div>';
+        return;
+      }
+      box.innerHTML = wiz.servers.map(srv => {
+        const listing = wiz.listings[srv.id];
+        const where = srv.transport === 'stdio' ? (srv.command || []).join(' ') : (srv.url || '');
+        let body = '';
+        if (listing && listing.error) {
+          body = `<div class="banner error" style="white-space:pre-wrap;">${esc(listing.error)}</div>`;
+        } else if (listing && listing.loading) {
+          body = '<div style="font-size:12px;color:var(--muted);">Connecting...</div>';
+        } else if (listing) {
+          const whole = !!wiz.wholeServer[srv.id];
+          body = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0;">
+              <button class="sm" data-action="wizSelectTools" data-arg="${esc(srv.id)}" data-mode="read">Select read-only tools</button>
+              <button class="sm" data-action="wizSelectTools" data-arg="${esc(srv.id)}" data-mode="none">Clear</button>
+              <label style="font-size:12px;color:var(--amber);"><input type="checkbox" ${whole ? 'checked' : ''} data-change-action="wizWholeServer" data-arg="${esc(srv.id)}" /> Grant every tool on this server (<code>mcp/${esc(srv.name)}/*</code>, high risk)</label>
+            </div>
+            ${(listing.warnings || []).map(w => `<div style="font-size:12px;color:var(--amber);">${esc(w)}</div>`).join('')}
+            <table style="width:100%;font-size:12px;"><thead><tr><th></th><th align="left">Tool</th><th align="left">Allow as</th><th align="left">Risk</th><th align="left">Server says</th><th align="left">Description</th></tr></thead><tbody>${
+            (listing.tools || []).map(t => {
+              const key = `${srv.id}::${t.name}`;
+              const sel = wiz.toolSel[key];
+              const hints = [t.read_only_hint ? 'read-only' : '', t.destructive_hint ? 'destructive' : '', t.egress ? 'reaches outside' : ''].filter(Boolean).join(', ');
+              return `<tr>
+                <td><input type="checkbox" ${sel ? 'checked' : ''} ${whole ? 'disabled' : ''} data-change-action="wizToolToggle" data-arg="${esc(key)}" /></td>
+                <td><code>${esc(t.name)}</code></td>
+                <td><select data-change-action="wizToolAction" data-arg="${esc(key)}" ${whole ? 'disabled' : ''}>${['read', 'execute', 'write', 'delete'].map(a => `<option value="${a}" ${(sel || t.suggested_action) === a ? 'selected' : ''}>${a}</option>`).join('')}</select></td>
+                <td><span class="badge ${esc(t.suggested_risk)}">${esc(t.suggested_risk)}</span></td>
+                <td style="color:var(--muted);">${esc(hints || '-')}</td>
+                <td style="color:var(--muted);">${esc((t.description || '').slice(0, 140))}</td></tr>`;
+            }).join('')}</tbody></table>`;
+        }
+        return `<div class="card" style="margin-bottom:8px;">
+          <div class="card-header">
+            <div><strong>${esc(srv.name)}</strong> <span class="badge medium">${esc(srv.transport)}</span>
+              <div style="font-size:11px;color:var(--muted);"><code>${esc(where.slice(0, 160))}</code> &middot; from ${esc(srv.source_file)}</div></div>
+            <button class="sm ${listing && !listing.error ? '' : 'primary'}" data-action="wizConnect" data-arg="${esc(srv.id)}">${listing && !listing.error && !listing.loading ? 'Reconnect' : 'Connect'}</button>
+          </div>${body}</div>`;
+      }).join('');
+    }
+
+    async function wizConnect(serverId) {
+      wiz.listings[serverId] = { loading: true };
+      renderServers();
+      try {
+        wiz.listings[serverId] = await api('/api/onboarding/mcp/tools', { method: 'POST', body: JSON.stringify({ server_id: serverId }) });
+      } catch (err) {
+        wiz.listings[serverId] = { error: err.message };
+      }
+      renderServers();
+    }
+
+    function wizToolDef(key) {
+      const [sid, name] = key.split('::');
+      const t = ((wiz.listings[sid] || {}).tools || []).find(x => x.name === name);
+      return [sid, t];
+    }
+
+    function wizToolToggle(key, checked) {
+      const [, t] = wizToolDef(key);
+      if (checked && t) wiz.toolSel[key] = wiz.toolSel[key] || t.suggested_action;
+      else delete wiz.toolSel[key];
+    }
+    function wizToolAction(key, value) {
+      if (wiz.toolSel[key]) wiz.toolSel[key] = value;
+    }
+    function wizSelectTools(serverId, mode) {
+      for (const t of ((wiz.listings[serverId] || {}).tools || [])) {
+        const key = `${serverId}::${t.name}`;
+        if (mode === 'read') { if (t.suggested_action === 'read') wiz.toolSel[key] = 'read'; }
+        else delete wiz.toolSel[key];
+      }
+      renderServers();
+    }
+    function wizWholeServer(serverId, checked) {
+      if (checked) wiz.wholeServer[serverId] = true; else delete wiz.wholeServer[serverId];
+      renderServers();
+    }
+
+    // Templates (the old fixed catalog)
     function renderToolCatalog() {
       const grid = document.getElementById('wiz-tool-grid');
       grid.innerHTML = catalogTools.map(tool => `
         <div class="tool-card">
-          <h4><span>${esc(tool.name)}</span><span class="badge medium">${esc(tool.category)}</span></h4>
-          <p>${esc(tool.description)}</p>
+          <h4><span>${esc(tool.name)}</span><span class="badge medium">${esc(tool.mcp_server_name)}</span></h4>
+          <p>${esc(tool.examples)}</p>
           ${(tool.functions || []).map(fn => {
             const key = `${tool.id}::${fn.id}`;
-            const checked = selectedFuncKeys.has(key) ? 'checked' : '';
-            return `
-              <label class="func-row">
-                <input type="checkbox" ${checked} data-change-action="toggleFunc" data-arg="${esc(key)}" />
-                <span>
-                  <strong>${esc(fn.label)}</strong>
-                  <span class="badge ${esc(fn.risk_level)}" style="margin-left:4px;">${esc(fn.action)}</span>
-                </span>
-              </label>
-            `;
+            return `<label class="func-row">
+                <input type="checkbox" ${selectedFuncKeys.has(key) ? 'checked' : ''} data-change-action="toggleFunc" data-arg="${esc(key)}" />
+                <span><strong>${esc(fn.label)}</strong> <span class="badge ${esc(fn.risk_level)}" style="margin-left:4px;">${esc(fn.action)}</span></span>
+              </label>`;
           }).join('')}
-        </div>
-      `).join('');
-      updateToxicWarnings();
+        </div>`).join('');
     }
-
     function toggleFunc(key, checked) {
-      if (checked) selectedFuncKeys.add(key);
-      else selectedFuncKeys.delete(key);
-      updateToxicWarnings();
+      if (checked) selectedFuncKeys.add(key); else selectedFuncKeys.delete(key);
     }
-
     function applyPreset(preset) {
       selectedFuncKeys.clear();
       if (preset !== 'clear') {
         for (const tool of catalogTools) {
           for (const fn of (tool.functions || [])) {
-            if (preset === 'read_only' && fn.action === 'read') {
-              selectedFuncKeys.add(`${tool.id}::${fn.id}`);
-            } else if (preset === 'draft_only' && (fn.action === 'read' || fn.action === 'propose')) {
-              selectedFuncKeys.add(`${tool.id}::${fn.id}`);
-            }
+            if (fn.action === 'read' || (preset === 'draft_only' && fn.action === 'propose')) selectedFuncKeys.add(`${tool.id}::${fn.id}`);
           }
         }
       }
       renderToolCatalog();
     }
 
-    function collectSelectedGrants() {
-      const out = [];
-      const selectedToolIds = new Set();
+    // ── Step 3: files and folders ──
+    async function wizBrowseFiles(relPath) {
+      try {
+        const data = await api(`/api/onboarding/files?path=${encodeURIComponent(relPath || '')}`);
+        wiz.workspace = data.workspace_root;
+        document.getElementById('wiz-files-root').textContent = data.workspace_root || '';
+        document.getElementById('wiz-files-cwd').textContent = data.current_path || '.';
+        let html = '';
+        if (data.parent_path !== null && data.parent_path !== undefined) {
+          html += `<div class="dir-row"><button class="sm" data-action="wizBrowseFiles" data-arg="${esc(data.parent_path)}">Up</button><span></span></div>`;
+        }
+        const entries = data.entries || [];
+        if (!entries.length) html += '<div style="padding:12px;font-size:12px;color:var(--muted);">Empty folder.</div>';
+        html += entries.map(e => {
+          const cur = wiz.files[e.rel_path] || '';
+          return `<div class="dir-row">
+            <span style="display:flex;align-items:center;gap:8px;">
+              ${e.kind === 'dir' ? `<button class="sm" data-action="wizBrowseFiles" data-arg="${esc(e.rel_path)}">Open</button>` : '<span style="width:46px;display:inline-block;"></span>'}
+              <span>${e.kind === 'dir' ? '[dir] ' : ''}${esc(e.name)}</span>
+              ${e.sensitive ? `<span class="badge critical" title="Sensitivity: ${esc(e.sensitivity)}. Folder grants do not reach it.">sensitive</span>` : ''}
+            </span>
+            <select data-change-action="wizFileAccess" data-arg="${esc(e.rel_path)}">
+              ${['', 'read', 'write', 'delete'].map(a => `<option value="${a}" ${cur === a ? 'selected' : ''}>${a || 'no access'}</option>`).join('')}
+            </select></div>`;
+        }).join('');
+        if (data.truncated) html += '<div style="padding:8px;font-size:12px;color:var(--amber);">Too many entries; only the first part is shown.</div>';
+        document.getElementById('wiz-files-list').innerHTML = html;
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+    function wizFileAccess(path, value) {
+      if (value) wiz.files[path] = value; else delete wiz.files[path];
+      wiz.filePlan = null;
+      document.getElementById('wiz-files-count').textContent = Object.keys(wiz.files).length;
+    }
+    async function wizPlanFiles() {
+      const selections = Object.entries(wiz.files).map(([path, access]) => ({ path, access }));
+      if (!selections.length) { wiz.filePlan = null; return null; }
+      wiz.filePlan = await api('/api/onboarding/files/plan', { method: 'POST', body: JSON.stringify({ selections }) });
+      return wiz.filePlan;
+    }
+    async function wizPreviewFiles() {
+      try {
+        const plan = await wizPlanFiles();
+        const out = document.getElementById('wiz-files-plan');
+        if (!plan) { out.innerHTML = '<div style="font-size:12px;color:var(--muted);">Nothing chosen.</div>'; return; }
+        out.innerHTML = `<div style="font-size:13px;"><b>${plan.grants.length}</b> grant request(s):</div>`
+          + plan.grants.map(g => `<div style="font-size:12px;"><span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span> ${esc(g.action)} <code>${esc(g.resource)}</code></div>`).join('')
+          + (plan.warnings || []).map(w => `<div style="font-size:12px;color:var(--amber);">${esc(w)}</div>`).join('')
+          + (plan.excluded.length ? `<details style="margin-top:6px;" open><summary style="font-size:12px;cursor:pointer;">${plan.excluded_total} file(s) the folder grants will not reach (sensitive; grant them one by one if needed)</summary>${
+              plan.excluded.map(x => `<div style="font-size:11px;"><code>${esc(x.path)}</code> <span style="color:var(--muted);">${esc(x.reason)}</span></div>`).join('')}</details>` : '');
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    // ── Step 4: codebases ──
+    async function wizLoadCodeDirs() {
+      try {
+        const data = await api('/api/onboarding/files?path=');
+        const dirs = (data.entries || []).filter(e => e.kind === 'dir');
+        document.getElementById('wiz-code-dirs').innerHTML = dirs.length ? dirs.map(d => `
+          <div class="dir-row"><label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
+            <input type="checkbox" ${wiz.codeDirs.has(d.rel_path) ? 'checked' : ''} data-change-action="wizCodeDir" data-arg="${esc(d.rel_path)}" /> ${esc(d.name)}</label></div>`).join('')
+          : '<div style="padding:12px;font-size:12px;color:var(--muted);">No folders in the workspace.</div>';
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+    function wizCodeDir(path, checked) {
+      if (checked) wiz.codeDirs.add(path); else wiz.codeDirs.delete(path);
+      document.getElementById('wiz-code-count').textContent = wiz.codeDirs.size;
+    }
+    async function wizScanCode() {
+      if (!wiz.codeDirs.size) { showBanner('Choose at least one folder to scan.', 'warn'); return; }
+      const out = document.getElementById('wiz-code-tree');
+      out.innerHTML = '<div style="font-size:12px;color:var(--muted);">Parsing...</div>';
+      try {
+        wiz.codeTree = await api('/api/onboarding/code-tree', { method: 'POST', body: JSON.stringify({
+          paths: Array.from(wiz.codeDirs), server_name: document.getElementById('wiz-code-server').value.trim() || 'tools' }) });
+        wiz.codeSel = {};
+        renderCodeTree();
+      } catch (err) {
+        out.innerHTML = '';
+        showBanner(err.message, 'error');
+      }
+    }
+    function codeKey(fi, ti, ri) { return `${fi}.${ti}.${ri}`; }
+    function renderCodeTree() {
+      const t = wiz.codeTree;
+      const out = document.getElementById('wiz-code-tree');
+      if (!t) { out.innerHTML = ''; return; }
+      const langs = Object.entries(t.languages || {}).map(([k, v]) => `${esc(k)} ${v}`).join(', ');
+      let html = `<div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${t.tool_count} tool(s) found &middot; files by language: ${langs || 'none'}${t.truncated ? ' &middot; <span style="color:var(--amber)">stopped early: too many files</span>' : ''}</div>`;
+      if (!t.polyglot_available) html += '<div class="banner warn">Only Python is parsed. For TypeScript, Go, Java, Rust, C#, shell and Terraform run <code>pip install "agent-rac[polyglot]"</code> and restart.</div>';
+      html += (t.warnings || []).map(w => `<div style="font-size:12px;color:var(--amber);">${esc(w)}</div>`).join('');
+      const resRow = (key, r) => `<div style="font-size:12px;margin-left:24px;"><label><input type="checkbox" ${wiz.codeSel[key] ? 'checked' : ''} data-change-action="wizCodeSel" data-arg="${esc(key)}" />
+          ${esc(r.action)} <code>${esc(r.resource)}</code> <span class="badge ${esc(r.risk_level)}">${esc(r.risk_level)}</span> <span style="color:var(--muted);">line ${esc(r.line ?? '?')}</span></label></div>`;
+      html += (t.files || []).map((f, fi) => {
+        const status = f.status !== 'parsed' ? ` <span class="badge medium">${esc(f.status.replace('_', ' '))}</span>` : '';
+        const tools = (f.tools || []).map((tool, ti) => {
+          const key = codeKey(fi, ti, 't');
+          const guard = tool.guarded === true ? '<span class="badge low">guarded</span>' : tool.guarded === false ? '<span class="badge high" title="No Agent RAC guard is visible on this tool">no guard</span>' : '';
+          return `<div style="margin:6px 0 2px 10px;font-size:13px;"><label><input type="checkbox" ${wiz.codeSel[key] ? 'checked' : ''} data-change-action="wizCodeSel" data-arg="${esc(key)}" />
+              tool <b>${esc(tool.name)}</b> <span style="color:var(--muted);">(${esc(tool.framework)}, lines ${tool.line_start}-${tool.line_end})</span> ${guard}
+              &rarr; ${esc(tool.suggested_grant.action)} <code>${esc(tool.suggested_grant.resource)}</code></label></div>`
+            + (tool.resources || []).map((r, ri) => resRow(codeKey(fi, ti, ri), r)).join('');
+        }).join('');
+        const mod = (f.module_resources || []).length
+          ? `<details style="margin-left:10px;"><summary style="font-size:12px;cursor:pointer;color:var(--muted);">${f.module_resources.length} resource(s) outside any tool</summary>${f.module_resources.map((r, ri) => resRow(codeKey(fi, 'm', ri), r)).join('')}</details>` : '';
+        return `<div class="card" style="margin-bottom:6px;padding:8px 12px;"><code>${esc(f.path)}</code> <span style="color:var(--muted);font-size:12px;">${esc(f.language || '')}</span>${status}${tools}${mod}</div>`;
+      }).join('');
+      if (!(t.files || []).length) html += '<div class="empty-state"><p>No tools or resources found in the selected folders.</p></div>';
+      out.innerHTML = html;
+    }
+    function codeItem(key) {
+      const [fi, ti, ri] = key.split('.');
+      const f = (wiz.codeTree.files || [])[Number(fi)];
+      if (!f) return null;
+      if (ti === 'm') {
+        const r = f.module_resources[Number(ri)];
+        return r && { action: r.action, resource: r.resource, risk_level: r.risk_level, sensitivity: r.sensitivity, evidence: `code:${r.evidence}`, reasoning: `Used in ${f.path} outside any tool` };
+      }
+      const tool = f.tools[Number(ti)];
+      if (!tool) return null;
+      if (ri === 't') {
+        return { action: tool.suggested_grant.action, resource: tool.suggested_grant.resource, risk_level: 'medium', sensitivity: 'internal', evidence: `code:${f.path}:${tool.line_start}`, reasoning: `Tool ${tool.name} (${tool.framework})` };
+      }
+      const r = tool.resources[Number(ri)];
+      return r && { action: r.action, resource: r.resource, risk_level: r.risk_level, sensitivity: r.sensitivity, evidence: `code:${r.evidence}`, reasoning: `Used by tool ${tool.name}` };
+    }
+    function wizCodeSel(key, checked) {
+      if (checked) { const it = codeItem(key); if (it) wiz.codeSel[key] = it; } else delete wiz.codeSel[key];
+    }
+
+    // ── Step 5: review ──
+    function collectWizardGrants() {
+      const groups = { mcp: [], templates: [], files: [], code: [] };
+      const byId = Object.fromEntries(wiz.servers.map(s => [s.id, s]));
+      for (const sid of Object.keys(wiz.wholeServer)) {
+        const srv = byId[sid]; if (!srv) continue;
+        groups.mcp.push({ action: 'execute', resource: `mcp/${srv.name}/*`, risk_level: 'high', sensitivity: 'confidential', evidence: `mcp-server:${srv.name}`, reasoning: `Every tool on ${srv.name}` });
+      }
+      for (const [key, action] of Object.entries(wiz.toolSel)) {
+        const [sid, t] = wizToolDef(key);
+        const srv = byId[sid];
+        if (!srv || !t || wiz.wholeServer[sid]) continue;
+        const risk = action === t.suggested_action ? t.suggested_risk : riskFor(action);
+        groups.mcp.push({ action, resource: t.resource, risk_level: risk, sensitivity: t.egress ? 'confidential' : 'internal', egress: !!t.egress, evidence: `mcp-tool:${srv.name}/${t.name}`, reasoning: (t.description || '').slice(0, 200) || `Tool ${t.name} on ${srv.name}` });
+      }
       for (const tool of catalogTools) {
         for (const fn of (tool.functions || [])) {
           if (selectedFuncKeys.has(`${tool.id}::${fn.id}`)) {
-            selectedToolIds.add(tool.id);
-            out.push({
-              action: fn.action,
-              resource: fn.resource,
-              risk_level: fn.risk_level,
-              sensitivity: fn.sensitivity,
-              evidence: `tool-catalog:${tool.id}/${fn.id}`,
-              reasoning: fn.description,
-              egress: !!fn.egress,
-            });
+            groups.templates.push({ action: fn.action, resource: fn.resource, risk_level: fn.risk_level, sensitivity: fn.sensitivity, egress: !!fn.egress, evidence: `tool-template:${tool.id}/${fn.id}`, reasoning: fn.description });
           }
         }
       }
-      for (const f of scannedFindings) {
-        out.push(f);
+      for (const g of ((wiz.filePlan || {}).grants || [])) {
+        groups.files.push({ action: g.action, resource: g.resource, risk_level: g.risk_level, sensitivity: g.sensitivity, evidence: g.evidence, reasoning: g.reasoning });
       }
-      return { grants: out, selectedTools: Array.from(selectedToolIds) };
+      groups.code = Object.values(wiz.codeSel);
+      const all = [];
+      const seen = new Set();
+      for (const g of [...groups.mcp, ...groups.templates, ...groups.files, ...groups.code]) {
+        const k = `${g.action} ${g.resource}`;
+        if (!seen.has(k)) { seen.add(k); all.push(g); }
+      }
+      return { groups, all };
     }
 
-    function updateToxicWarnings() {
-      const { grants } = collectSelectedGrants();
-      const hasSensitive = grants.some(g => g.sensitivity === 'restricted' || g.sensitivity === 'confidential' || (g.resource || '').startsWith('secret/'));
-      const hasEgress = grants.some(g => g.egress);
-      const el = document.getElementById('wiz-warnings');
-      if (hasSensitive && hasEgress) {
-        el.textContent = 'Warning: Combining confidential/secret data reads with outbound egress creates a data-exfiltration ("Lethal Trifecta") risk. Consider Draft-Only or short TTLs.';
-        el.classList.remove('hidden');
-      } else {
-        el.classList.add('hidden');
-      }
-    }
-
-    async function browseDir(relPath) {
-      try {
-        const data = await api(`/api/onboarding/browse?path=${encodeURIComponent(relPath)}`);
-        document.getElementById('wiz-cwd').textContent = data.current_path || '.';
-        const list = document.getElementById('wiz-dir-list');
-        const dirs = (data.entries || []).filter(e => e.is_dir);
-        let html = '';
-        if (data.parent_path !== null && data.parent_path !== undefined) {
-          html += `<div class="dir-row"><button class="sm" data-action="browseDir" data-arg="${esc(data.parent_path)}">← Up</button><span></span></div>`;
-        }
-        if (!dirs.length) {
-          html += `<div style="padding:14px;font-size:12px;color:var(--muted);">No subdirectories here. You can still map this folder by checking it from its parent or scanning <code>.</code>.</div>`;
-        } else {
-          html += dirs.map(d => `
-            <div class="dir-row">
-              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-                <input type="checkbox" ${selectedDirs.has(d.path) ? 'checked' : ''} data-change-action="toggleDir" data-arg="${esc(d.path)}" />
-                <span>📁 ${esc(d.name)}</span>
-              </label>
-              <button class="sm" data-action="browseDir" data-arg="${esc(d.path)}">Open</button>
-            </div>
-          `).join('');
-        }
-        list.innerHTML = html;
-      } catch (err) {
-        showBanner(err.message, 'error');
-      }
-    }
-
-    function toggleDir(path, checked) {
-      if (checked) selectedDirs.add(path);
-      else selectedDirs.delete(path);
-      document.getElementById('wiz-dir-count').textContent = selectedDirs.size;
-    }
-
-    async function scanSelectedDirs() {
-      const agentId = document.getElementById('wiz-agent-id').value.trim() || 'my-agent';
-      const paths = selectedDirs.size ? Array.from(selectedDirs) : ['.'];
-      try {
-        const res = await api('/api/onboarding/scan', {
-          method: 'POST',
-          body: JSON.stringify({ agent_id: agentId, paths }),
-        });
-        scannedFindings = res.findings || [];
-        document.getElementById('wiz-scan-results').innerHTML = `
-          <div class="banner success">Scanned ${esc(res.scanned_paths.join(', '))}: discovered ${res.finding_count} resource permission(s).</div>
-        `;
-      } catch (err) {
-        showBanner(err.message, 'error');
-      }
+    async function renderReview() {
+      try { if (Object.keys(wiz.files).length) await wizPlanFiles(); } catch (err) { showBanner(err.message, 'error'); }
+      const { groups, all } = collectWizardGrants();
+      document.getElementById('wiz-review-agent').textContent = `agent:${wizAgentSlug()}`;
+      document.getElementById('wiz-total-count').textContent = all.length;
+      const labels = { mcp: 'MCP connectors', templates: 'Templates', files: 'Files and folders', code: 'Codebases' };
+      const row = g => `<div class="grant-item" style="padding:6px 12px;"><div class="grant-title" style="font-size:13px;">
+          <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span><span>${esc(g.action)}</span><span class="mono-pill">${esc(g.resource)}</span></div></div>`;
+      const html = Object.entries(groups).filter(([, v]) => v.length).map(([k, v]) => `<h4 style="margin:10px 0 4px;">${labels[k]} (${v.length})</h4>${v.map(row).join('')}`).join('');
+      document.getElementById('wiz-review-list').innerHTML = html || '<div class="banner warn">Nothing chosen yet. Go back and pick tools, files or code.</div>';
+      const sensitive = all.some(g => ['restricted', 'confidential'].includes(g.sensitivity) || (g.resource || '').startsWith('secret/'));
+      const egress = all.some(g => g.egress || (['execute', 'write', 'delete'].includes(g.action) && /^(api|http|queue|channel)\//.test(g.resource || '')));
+      const warn = document.getElementById('wiz-warnings');
+      warn.textContent = 'Sensitive data access combined with a way to send data out lets a prompt-injected agent leak that data. Approval of such a pair is blocked by the lethal-trifecta rule; consider dropping one side.';
+      warn.classList.toggle('hidden', !(sensitive && egress));
     }
 
     function updateWizardUI() {
-      for (let i = 1; i <= 4; i++) {
+      for (let i = 1; i <= WIZ_STEPS; i++) {
         document.getElementById(`wiz-step-${i}`).classList.toggle('hidden', i !== wizStep);
         const pill = document.getElementById(`sp-${i}`);
         pill.className = 'step-pill' + (i === wizStep ? ' active' : (i < wizStep ? ' done' : ''));
       }
       document.getElementById('wiz-back').disabled = wizStep === 1;
       const done = !document.getElementById('wiz-review-done').classList.contains('hidden');
-      document.getElementById('wiz-next').classList.toggle('hidden', wizStep === 4);
-      document.getElementById('wiz-stage').classList.toggle('hidden', wizStep !== 4 || done);
+      document.getElementById('wiz-next').classList.toggle('hidden', wizStep === WIZ_STEPS);
+      document.getElementById('wiz-stage').classList.toggle('hidden', wizStep !== WIZ_STEPS || done);
       document.getElementById('wiz-finish').classList.toggle('hidden', !done);
-
+      if (wizStep === 2) {
+        if (!wiz.servers.length) wizLoadServers(); else renderServers();
+      }
       if (wizStep === 3) {
-        document.getElementById('wiz-dir-disabled').classList.toggle('hidden', scanRootConfigured);
-        document.getElementById('wiz-dir-enabled').classList.toggle('hidden', !scanRootConfigured);
-        if (scanRootConfigured) browseDir('');
+        document.getElementById('wiz-files-disabled').classList.toggle('hidden', scanRootConfigured);
+        document.getElementById('wiz-files-enabled').classList.toggle('hidden', !scanRootConfigured);
+        if (scanRootConfigured) wizBrowseFiles('');
       }
-      if (wizStep === 4 && !done) {
-        const agentId = document.getElementById('wiz-agent-id').value.trim() || 'my-agent';
-        const { grants } = collectSelectedGrants();
-        document.getElementById('wiz-review-agent').textContent = agentId;
-        document.getElementById('wiz-total-count').textContent = grants.length;
-        document.getElementById('wiz-review-list').innerHTML = grants.length
-          ? grants.map(g => `
-              <div class="grant-item" style="padding:8px 12px;">
-                <div class="grant-title" style="font-size:13px;">
-                  <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
-                  <span>${esc(g.action)}</span>
-                  <span class="mono-pill">${esc(g.resource)}</span>
-                </div>
-              </div>
-            `).join('')
-          : `<div class="banner warn">No tools or directory findings selected yet. Go back to Step 2 or 3 to select permissions.</div>`;
+      if (wizStep === 4) {
+        document.getElementById('wiz-code-disabled').classList.toggle('hidden', scanRootConfigured);
+        document.getElementById('wiz-code-enabled').classList.toggle('hidden', !scanRootConfigured);
+        if (scanRootConfigured) wizLoadCodeDirs();
       }
+      if (wizStep === WIZ_STEPS && !done) renderReview();
     }
 
-    function wizNav(delta) {
-      if (delta > 0 && wizStep === 1 && !document.getElementById('wiz-agent-id').value.trim()) {
-        document.getElementById('wiz-agent-id').value = 'my-agent';
-      }
-      wizStep = Math.max(1, Math.min(4, wizStep + delta));
+    async function wizNav(delta) {
+      if (delta > 0 && wizStep === 1 && !(await wizSaveAgent())) return;
+      wizStep = Math.max(1, Math.min(WIZ_STEPS, wizStep + delta));
       updateWizardUI();
     }
 
     async function stageOnboarding() {
-      const agentId = document.getElementById('wiz-agent-id').value.trim() || 'my-agent';
-      const { grants, selectedTools } = collectSelectedGrants();
-      if (!grants.length) {
-        showBanner('Select at least one tool function or scan a directory first.', 'warn');
-        return;
-      }
+      const slug = wizAgentSlug();
+      const { all } = collectWizardGrants();
+      if (!all.length) { showBanner('Choose at least one tool, file or code item first.', 'warn'); return; }
       try {
-        const res = await api('/api/onboarding/stage', {
-          method: 'POST',
-          body: JSON.stringify({ agent_id: agentId, grants, selected_tools: selectedTools }),
-        });
+        const res = await api('/api/onboarding/stage', { method: 'POST', body: JSON.stringify({ agent_id: `agent:${slug}`, grants: all }) });
         document.getElementById('wiz-review-before').classList.add('hidden');
         document.getElementById('wiz-review-done').classList.remove('hidden');
         document.getElementById('wiz-onboarding-agent').innerHTML =
-          `Filed by onboarding agent <code>${esc(res.onboarding_agent_id || '-')}</code>, created for this run, limited to <code>${esc(res.agent_id)}</code>, and closed now.`;
+          `Filed ${res.staged_count} request(s) by onboarding agent <code>${esc(res.onboarding_agent_id || '-')}</code>, created for this run, limited to <code>${esc(res.agent_id)}</code>, and closed now.`;
         const refused = res.refused || [];
         document.getElementById('wiz-refused').innerHTML = refused.length
-          ? `<div class="banner error">Not filed (never permitted): ${refused.map(r =>
-              `${esc(r.action)} <code>${esc(r.resource)}</code> (${esc(r.code)}, decision <code>${esc(r.decision_id || '-')}</code>)`).join('; ')}</div>`
+          ? `<div class="banner error">Not filed (never permitted): ${refused.map(r => `${esc(r.action)} <code>${esc(r.resource)}</code> (${esc(r.code)}, decision <code>${esc(r.decision_id || '-')}</code>)`).join('; ')}</div>`
           : '';
-        document.getElementById('snip-mcp').textContent = res.snippets.mcp_config_json;
-        document.getElementById('snip-cli').textContent = res.snippets.cli_shadow_to_enforce;
-        document.getElementById('snip-py').textContent = res.snippets.python_sdk;
+        const usedServers = new Set([...Object.keys(wiz.wholeServer), ...Object.keys(wiz.toolSel).map(k => k.split('::')[0])]);
+        const snip = await api('/api/onboarding/snippets', { method: 'POST', body: JSON.stringify({ agent_id: slug, runtime: wizRuntime(), server_ids: Array.from(usedServers) }) });
+        const block = (title, text) => text ? `<strong style="font-size:13px;">${esc(title)}</strong><pre class="snippet">${esc(text)}</pre>` : '';
+        const note = text => text ? `<div style="font-size:12px;color:var(--muted);margin:4px 0 8px;">${esc(text)}</div>` : '';
+        const rt = wizRuntime();
+        document.getElementById('wiz-snippets').innerHTML =
+          (rt !== 'python' ? block('MCP client config (shadow mode first)', snip.mcp_config_json) + note(snip.mcp_config_note) + note(snip.remote_servers_note) : '')
+          + (rt !== 'mcp' ? block('Python: guard your framework tools', snip.python_sdk) : '')
+          + note(snip.workspace_note);
         updateWizardUI();
         await refreshAll();
       } catch (err) {
@@ -2032,8 +2313,12 @@
       else if (act === 'closeWizard') closeWizard();
       else if (act === 'loadSampleFromWizard') loadSampleFromWizard();
       else if (act === 'applyPreset') applyPreset(arg);
-      else if (act === 'browseDir') browseDir(arg || '');
-      else if (act === 'scanSelectedDirs') scanSelectedDirs();
+      else if (act === 'wizLoadServers') wizLoadServers();
+      else if (act === 'wizConnect') wizConnect(arg);
+      else if (act === 'wizSelectTools') wizSelectTools(arg, btn.dataset.mode);
+      else if (act === 'wizBrowseFiles') wizBrowseFiles(arg || '');
+      else if (act === 'wizPreviewFiles') wizPreviewFiles();
+      else if (act === 'wizScanCode') wizScanCode();
       else if (act === 'wizNav') wizNav(Number(arg));
       else if (act === 'stageOnboarding') stageOnboarding();
       else if (act === 'closeProposeModal') closeProposeModal();
@@ -2063,7 +2348,13 @@
       if (!el) return;
       const act = el.dataset.changeAction;
       if (act === 'toggleFunc') toggleFunc(el.dataset.arg, el.checked);
-      else if (act === 'toggleDir') toggleDir(el.dataset.arg, el.checked);
+      else if (act === 'wizToolToggle') wizToolToggle(el.dataset.arg, el.checked);
+      else if (act === 'wizToolAction') wizToolAction(el.dataset.arg, el.value);
+      else if (act === 'wizWholeServer') wizWholeServer(el.dataset.arg, el.checked);
+      else if (act === 'wizFileAccess') wizFileAccess(el.dataset.arg, el.value);
+      else if (act === 'wizCodeDir') wizCodeDir(el.dataset.arg, el.checked);
+      else if (act === 'wizCodeSel') wizCodeSel(el.dataset.arg, el.checked);
+      else if (act === 'wizRuntime') renderServers();
       else if (act === 'syncPropExecMode') syncPropExecMode();
       else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
       else if (act === 'loadActivity') loadActivity();
@@ -2076,6 +2367,7 @@
       else if (act === 'renderHistory') renderHistory();
       else if (act === 'loadTree') loadTree();
       else if (act === 'syncPropScope') syncPropScope();
+      else if (act === 'wizCheckAgent') wizCheckAgent();
       else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
     });
 
