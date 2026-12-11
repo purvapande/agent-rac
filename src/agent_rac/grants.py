@@ -1107,17 +1107,16 @@ class GrantStore:
                     resource=norm_resource,
                     proposer=proposer,
                 )
-        elif onboarding_id is not None:
-            if proposer != onboarding_id:
-                self._refuse_proposal(
-                    PROPOSAL_REFUSED_PROPOSER,
-                    f"only an onboarding agent ({onboarding_id} or one started by the "
-                    f"Onboard Agent button) may file grant proposals; {proposer!r} may not",
-                    subject=norm_subject,
-                    action=norm_action_early,
-                    resource=norm_resource,
-                    proposer=proposer,
-                )
+        elif onboarding_id is not None and proposer != onboarding_id:
+            self._refuse_proposal(
+                PROPOSAL_REFUSED_PROPOSER,
+                f"only an onboarding agent ({onboarding_id} or one started by the "
+                f"Onboard Agent button) may file grant proposals; {proposer!r} may not",
+                subject=norm_subject,
+                action=norm_action_early,
+                resource=norm_resource,
+                proposer=proposer,
+            )
         if (onboarding_id is not None or session is not None) and norm_subject.startswith(
             ONBOARDING_AGENT_PREFIX
         ):
