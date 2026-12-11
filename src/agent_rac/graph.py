@@ -1555,10 +1555,6 @@ class PermissionGraph:
     def can_act(self, *args: Any, **kwargs: Any) -> bool:
         return self.grant_store.can_act(*args, **kwargs)
 
-    def scope_for(self, *args: Any, **kwargs: Any) -> Any:
-        """Row and column scope for an agent's request (see ``GrantStore.scope_for``)."""
-        return self.grant_store.scope_for(*args, **kwargs)
-
     @property
     def decision_log(self) -> Any:
         """The always-on decision log (``decision_log.DecisionLog``) for this graph."""

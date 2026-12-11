@@ -15,7 +15,6 @@ advisory: it never changes what ``evaluate_access`` decides.
 
 from __future__ import annotations
 
-import re
 from typing import Any, Literal
 
 Recommendation = Literal["review", "reject", "blocked"]
@@ -23,76 +22,6 @@ RECOMMENDATIONS: tuple[Recommendation, ...] = ("review", "reject", "blocked")
 _RANK = {r: i for i, r in enumerate(RECOMMENDATIONS)}
 
 _EGRESS_CATEGORIES = frozenset({"api", "queue"})
-
-# Names of settings that usually hold an admin ("master") database key: one that skips
-# every row rule, for example a Supabase service_role key or a superuser login.
-_ADMIN_KEY_NAME_RE = re.compile(
-    r"(SERVICE[_-]?ROLE|SUPABASE[_-]?(SERVICE|SECRET)[_-]?KEY|SUPER[_-]?USER"
-    r"|(^|_)ADMIN[_-]?(KEY|TOKEN|PASSWORD|PASS|SECRET|DATABASE[_-]?URL|DB[_-]?URL|DSN)"
-    r"|(DB|DATABASE|PG|POSTGRES)[_-]?ADMIN|POSTGRES[_-]?PASSWORD|ROOT[_-]?PASSWORD"
-    r"|MASTER[_-]?(KEY|PASSWORD))",
-    re.IGNORECASE,
-)
-ADMIN_KEY_REASON = (
-    "This is a master key that skips all row rules. Give the agent a key limited to one user."
-)
-ROW_PROTECTION_OFF_REASON = (
-    "This table does not protect rows. The agent would see every customer's rows until the "
-    "database rules are applied."
-)
-WHOLE_TABLE_SENSITIVE_REASON = "This agent will see every customer's records."
-NO_COLUMNS_REASON = (
-    "No columns are listed, so the agent would see every column and every row. List the "
-    "columns it needs; every other column stays hidden."
-)
-NO_ROW_LINK_REASON = "Choose how a row links to a person before approving."
-
-
-def is_admin_key_name(name: str) -> bool:
-    """True when a setting's name says it holds an admin database key."""
-    return bool(_ADMIN_KEY_NAME_RE.search(name or ""))
-
-
-_ADMIN_DB_USERS = frozenset({"postgres", "supabase_admin", "root", "admin", "rdsadmin", "sa"})
-_ADMIN_JWT_ROLES = frozenset({"service_role", "supabase_admin", "postgres"})
-_DB_URL_RE = re.compile(
-    r"^\s*['\"]?(?:postgres(?:ql)?|mysql|mssql|sqlserver)(?:\+\w+)?://([^:@/\s]+)[:@]",
-    re.IGNORECASE,
-)
-
-
-def is_admin_key_value(value: str) -> bool:
-    """True when a setting's value is an admin database key.
-
-    Recognises a JSON Web Token whose ``role`` is ``service_role`` (Supabase) and database
-    URLs that log in as a superuser account such as ``postgres``. The value itself is never
-    stored or shown.
-    """
-    import base64
-    import json
-
-    v = (value or "").strip().strip("'\"")
-    if not v:
-        return False
-    m = _DB_URL_RE.match(v)
-    if m:
-        return m.group(1).lower() in _ADMIN_DB_USERS
-    parts = v.split(".")
-    if len(parts) == 3 and all(parts):
-        try:
-            payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
-        except (ValueError, TypeError):
-            return False
-        if isinstance(payload, dict):
-            role = payload.get("role")
-            return isinstance(role, str) and role.lower() in _ADMIN_JWT_ROLES
-    return False
-
-
-def admin_key_resource(resource: str) -> bool:
-    """True for ``secret/<NAME>`` resources whose name marks an admin database key."""
-    res = (resource or "").strip()
-    return res.lower().startswith("secret/") and is_admin_key_name(res.split("/", 1)[1])
 
 
 def stricter(a: Recommendation, b: Recommendation) -> Recommendation:
@@ -117,13 +46,15 @@ def assess_proposal(
     existing_grants: list[Any] | None = None,
     proposer_recommendation: str | None = None,
     proposer_reasons: list[str] | None = None,
-    row_scope: Any = None,
-    table_security: dict[str, Any] | None = None,
+    data_scope: Any = None,
+    onboarding_facts: Any = None,
 ) -> tuple[Recommendation, list[str]]:
     """Return ``(recommendation, reasons)`` for one proposed grant.
 
-    *row_scope* is the grant's ``RowScope`` (or ``None``); *table_security* is what
-    onboarding read from the database catalog (``{"row_security": bool}``), if anything.
+    *data_scope* is the requested row/column scope (``DataScope`` or None).
+    *onboarding_facts* is a set of facts found while onboarding the agent's database:
+    ``admin_key`` (the agent holds a key that skips row rules) and
+    ``row_protection_off`` (the table has row-level security turned off).
     """
     from .hierarchy import (
         is_permission_system_resource,
@@ -173,9 +104,7 @@ def assess_proposal(
             flag("reject", "Admin rights: agents rarely need full control.")
         if tier == ActionTier.DELETE:
             flag("reject", "Delete rights: data loss cannot be undone.")
-        if admin_key_resource(res):
-            flag("reject", ADMIN_KEY_REASON)
-        elif category == "secret":
+        if category == "secret":
             flag("reject", "Secrets or credentials: agents should get scoped tokens, not raw secrets.")
         elif sensitivity in ("restricted", "secret"):
             flag("reject", f"Highly sensitive resource (sensitivity: {sensitivity}).")
@@ -209,25 +138,32 @@ def assess_proposal(
                     )
                     break
 
-    # Row and column scope on tables (advisory; approval rules are enforced elsewhere).
-    if not human and res.lower().startswith("table/"):
-        sensitive = sensitivity in ("confidential", "restricted", "secret")
-        if row_scope is None:
-            flag("review", NO_COLUMNS_REASON)
-            if sensitive:
-                flag("review", WHOLE_TABLE_SENSITIVE_REASON)
-        else:
-            rows = getattr(row_scope, "rows", "all")
-            if rows == "all" and sensitive:
-                flag("review", WHOLE_TABLE_SENSITIVE_REASON)
-            if rows == "person" and getattr(row_scope, "person_source", None) is None:
-                flag("review", NO_ROW_LINK_REASON)
-            if (
-                rows in ("person", "filter")
-                and isinstance(table_security, dict)
-                and table_security.get("row_security") is False
-            ):
-                flag("reject", ROW_PROTECTION_OFF_REASON)
+    # Row and column scope (onboarding warnings; a person decides).
+    facts = {str(f) for f in (onboarding_facts or ())}
+    if not human and "admin_key" in facts:
+        flag(
+            "reject",
+            "This is a master key that skips all row rules. Give the agent a key limited "
+            "to one user.",
+        )
+    if not human and category == "table":
+        rows = getattr(getattr(data_scope, "rows", None), "value", None)
+        if rows in ("person", "filter") and "row_protection_off" in facts:
+            flag(
+                "reject",
+                "This table does not protect rows. The agent would see every customer's rows "
+                "until the database rules are applied.",
+            )
+        if rows in (None, "all") and sensitivity in ("confidential", "restricted", "secret"):
+            flag("review", "This agent will see every customer's records.")
+        if data_scope is None:
+            flag(
+                "review",
+                "Whole table: every row and every column. Narrow it with a row and column "
+                "scope, or choose all columns on purpose.",
+            )
+        if data_scope is not None and data_scope.missing_link():
+            flag("review", "Choose how a row links to a person before approving.")
 
     # The proposer may only make it stricter.
     extra = normalize_recommendation(proposer_recommendation)
@@ -243,17 +179,9 @@ def assess_proposal(
 
 
 __all__ = [
-    "ADMIN_KEY_REASON",
-    "NO_COLUMNS_REASON",
-    "NO_ROW_LINK_REASON",
     "RECOMMENDATIONS",
-    "ROW_PROTECTION_OFF_REASON",
-    "WHOLE_TABLE_SENSITIVE_REASON",
     "Recommendation",
-    "admin_key_resource",
     "assess_proposal",
-    "is_admin_key_name",
-    "is_admin_key_value",
     "normalize_recommendation",
     "stricter",
 ]

@@ -192,6 +192,9 @@ class GrantSpec(BaseModel):
     # recommendation stricter: "reject" marks a resource as not to be permitted.
     recommendation: str | None = None
     recommendation_reasons: list[str] | None = None
+    # Row and column scope for a table (see data_scope.DataScope): rows, setup, link,
+    # filter, columns. Omitted = whole table.
+    data_scope: dict[str, Any] | None = None
 
     @field_validator("recommendation", mode="before")
     @classmethod
@@ -589,6 +592,7 @@ def _propose_spec(graph: PermissionGraph, grant: GrantSpec, proposer: str) -> Gr
         effective_until=grant.effective_until,
         recommendation=grant.recommendation,
         recommendation_reasons=grant.recommendation_reasons,
+        data_scope=grant.data_scope,
     )
 
 
@@ -653,6 +657,12 @@ def export_graph_to_yaml(
             entry["recommendation"] = g.recommendation
             if g.recommendation_reasons:
                 entry["recommendation_reasons"] = list(g.recommendation_reasons)
+        scope = g.data_scope or g.requested_data_scope
+        if scope is not None:
+            dumped = scope.model_dump(mode="json", exclude_none=True)
+            if not dumped.get("all_columns"):
+                dumped.pop("all_columns", None)
+            entry["data_scope"] = dumped
         grants_out.append(entry)
 
     payload["grants"] = grants_out

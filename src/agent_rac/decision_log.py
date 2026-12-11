@@ -157,8 +157,6 @@ class DecisionRecord(BaseModel):
     matched_grants: list[str] = Field(default_factory=list)
     subjects: list[SubjectDecision] = Field(default_factory=list)
     policy: dict[str, Any] = Field(default_factory=dict)
-    # Row and column scope of the grants that allowed a table request (None = unscoped).
-    scope: dict[str, Any] | None = None
 
     @property
     def codes(self) -> list[str]:

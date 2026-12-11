@@ -619,7 +619,7 @@
             <option value="delete">delete</option><option value="admin">admin</option>
           </select>
         </div>
-        <div class="field"><label>Resource</label><input id="prop-resource" placeholder="table/orders" /></div>
+        <div class="field"><label>Resource</label><input id="prop-resource" placeholder="table/orders" data-input-action="syncPropScope" /></div>
         <div class="field">
           <label>Risk Level</label>
           <select id="prop-risk" data-change-action="syncPropExecMode">
@@ -635,6 +635,7 @@
           </select>
           <div id="prop-exec-hint" style="font-size:11px;color:var(--muted);">Recommended for write/delete/high-risk: Require Human Approval.</div>
         </div>
+        <div id="prop-scope-box"></div>
         <div class="field"><label>Reasoning</label><input id="prop-reasoning" placeholder="Why does this agent need access?" /></div>
       </div>
       <div class="modal-footer">
@@ -761,7 +762,9 @@
         document.getElementById('lock-modal').classList.remove('hidden');
       }
       if (!res.ok) {
-        throw new Error(data.detail || `Request failed (${res.status})`);
+        const err = new Error(data.detail || data.error || `Request failed (${res.status})`);
+        err.code = data.code;
+        throw err;
       }
       return data;
     }
@@ -875,9 +878,9 @@
             </div>
             <div class="grant-sub">
               ${g.reasoning ? `<div>${esc(g.reasoning)}</div>` : ''}
+              ${isTableResource(g.resource) ? `<div class="scope-summary" style="margin:6px 0;padding:8px 10px;border-radius:6px;background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.4);font-size:13px;color:var(--text,inherit);"><strong>${esc(g.scope_summary || '')}</strong></div>
+              <div class="scope-form" style="margin:6px 0;">${scopeFormHtml('q-' + g.grant_id, true)}</div>` : ''}
               <div>Requested: <code>${fmtTime(g.proposed_at)}</code> (waiting ${esc(ageSince(g.proposed_at))}) · Proposed by <code>${esc(g.proposed_by)}</code> · Start: <code>${g.effective_from ? fmtTime(g.effective_from) : 'Immediate'}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
-              ${g.scope_in_words ? `<div class="grant-scope" style="margin-top:4px;"><strong>What it can see:</strong> ${esc(g.scope_in_words)}</div>` : ''}
-              ${g.scope_complete === false ? linkPicker(g) : ''}
               ${recBanner}
             </div>
           </div>
@@ -898,6 +901,7 @@
         </div>
       `;
       }).join('');
+      prefillQueueScopes();
     }
 
     function renderActive() {
@@ -925,6 +929,7 @@
               <span class="mono-pill">${esc(g.resource)}</span>
             </div>
             <div class="grant-sub">
+              ${g.data_scope ? `<div class="scope-summary" style="margin-bottom:4px;"><strong>${esc(g.scope_summary || '')}</strong></div>` : ''}
               Requested: <code>${fmtTime(g.proposed_at)}</code>
               · Approved: <code>${fmtTime(g.approved_at)}</code> by <code>${esc(g.approved_by || '-')}</code>
               · From: <code>${fmtTime(g.effective_from)}</code>
@@ -1107,42 +1112,6 @@
       renderTree();
     }
 
-    // Shown when a "rows of the person" permission does not yet say how a row links to a
-    // person. Approval is blocked until the approver picks one.
-    function linkPicker(g) {
-      const id = esc(g.grant_id);
-      return `<div class="link-picker" data-grant-id="${id}" style="margin-top:6px;padding:6px 8px;border-radius:6px;border:1px solid rgba(245,158,11,0.45);font-size:12px;">
-        <strong>Choose how a row belongs to a person</strong> (required before approving)
-        <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-          <select class="sm lp-source">
-            <option value="column">A column on this table names the person</option>
-            <option value="link_table">A separate table links rows to people</option>
-            <option value="database_users">The database already knows its users</option>
-          </select>
-          <input class="sm lp-person-column" placeholder="person column, e.g. account_owner" style="font-size:12px;">
-          <input class="sm lp-link-table" placeholder="link table" style="font-size:12px;">
-          <input class="sm lp-link-row" placeholder="link: row column" style="font-size:12px;">
-          <input class="sm lp-link-person" placeholder="link: person column" style="font-size:12px;">
-          <input class="sm lp-row-key" placeholder="this table's key (default id)" style="font-size:12px;">
-        </div></div>`;
-    }
-
-    function chosenRowScope(g) {
-      if (!g || g.scope_complete !== false || !g.row_scope) return null;
-      const box = Array.from(document.querySelectorAll('.link-picker')).find(el => el.dataset.grantId === g.grant_id);
-      if (!box) return null;
-      const val = cls => (box.querySelector(cls)?.value || '').trim();
-      const scope = Object.assign({}, g.row_scope, { person_source: val('.lp-source') });
-      if (scope.person_source === 'column') scope.person_column = val('.lp-person-column');
-      if (scope.person_source === 'link_table') {
-        scope.link_table = val('.lp-link-table');
-        scope.link_row_column = val('.lp-link-row');
-        scope.link_person_column = val('.lp-link-person');
-        scope.row_key_column = val('.lp-row-key') || 'id';
-      }
-      return scope;
-    }
-
     async function approveGrant(id) {
       const ttlEl = Array.from(document.querySelectorAll('.grant-ttl-select')).find(el => el.dataset.grantId === id);
       const execEl = Array.from(document.querySelectorAll('.grant-exec-select')).find(el => el.dataset.grantId === id);
@@ -1156,18 +1125,29 @@
         showBanner('A permanent rule refuses this grant for an agent.', 'error');
         return;
       }
-      const scope = chosenRowScope(g);
-      if (scope) body.row_scope = scope;
       if (g && g.recommendation === 'reject') {
         const why = (g.recommendation_reasons || []).map(r => '- ' + r).join('\n');
         if (!window.confirm(`This proposal is flagged as not recommended:\n\n${why}\n\nApprove it anyway? This is recorded in the decision log under your name.`)) return;
         body.acknowledge_recommendation = true;
+      }
+      if (g && isTableResource(g.resource)) {
+        try {
+          const sc = readScope('q-' + id);
+          if (sc) body.data_scope = sc;
+        } catch (err) {
+          showBanner(err.message, 'error');
+          return;
+        }
       }
       try {
         await api(`/api/grants/${id}/approve`, { method: 'POST', body: JSON.stringify(body) });
         showBanner('Grant approved and active.', 'success');
         await refreshAll();
       } catch (err) {
+        if (err.code === 'ROW_LINK_REQUIRED') {
+          const box = document.getElementById(`q-${id}-link-error`);
+          if (box) { box.textContent = err.message; box.classList.remove('hidden'); }
+        }
         showBanner(`Blocked: ${err.message}`, 'error');
       }
     }
@@ -1359,6 +1339,144 @@
       }
     }
 
+
+    // Row and column scope controls (table permissions only)
+    function isTableResource(resource) {
+      return typeof resource === 'string' && resource.startsWith('table/') && !resource.includes('*');
+    }
+
+    function scopeFormHtml(pfx, isApproval) {
+      const sty = 'display:flex;flex-direction:column;gap:6px;font-size:12px;';
+      const inp = 'padding:5px 7px;font-size:12px;';
+      return `
+      <div class="scope-box" data-scope-prefix="${esc(pfx)}" style="${sty}border:1px solid var(--border,#444);border-radius:6px;padding:8px;">
+        <div class="field"><label>Rows</label>
+          <select id="${pfx}-rows" data-change-action="scopeChanged" data-arg="${esc(pfx)}" style="${inp}">
+            <option value="person" selected>Same as the person the agent works for</option>
+            <option value="all">All rows</option>
+            <option value="filter">Fixed filter</option>
+          </select>
+        </div>
+        <div id="${pfx}-person-box">
+          <div>Does this database already know your users?</div>
+          <label><input type="radio" name="${pfx}-setup" id="${pfx}-setup-a" value="A" data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> Yes (setup A)</label>
+          <label><input type="radio" name="${pfx}-setup" id="${pfx}-setup-b" value="B" checked data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> No (setup B)</label>
+          <div id="${pfx}-link-box" style="${sty}margin-top:4px;">
+            <label><input type="radio" name="${pfx}-linkkind" id="${pfx}-link-col" value="column" checked data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> A column holds the person</label>
+            <input id="${pfx}-link-column" placeholder="column name, e.g. account_owner" style="${inp}" />
+            <label><input type="radio" name="${pfx}-linkkind" id="${pfx}-link-tbl" value="table" data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> A link table lists who works on each row</label>
+            <div id="${pfx}-link-table-box" class="hidden" style="${sty}">
+              <input id="${pfx}-link-table" placeholder="link table, e.g. account_team" style="${inp}" />
+              <input id="${pfx}-link-table-row" placeholder="row column in the link table, e.g. account_id" style="${inp}" />
+              <input id="${pfx}-link-table-person" placeholder="person column in the link table, e.g. user_id" style="${inp}" />
+              <input id="${pfx}-link-row-key" value="id" placeholder="row key in this table" style="${inp}" />
+            </div>
+            <div id="${pfx}-link-error" class="banner error hidden"></div>
+          </div>
+        </div>
+        <div id="${pfx}-filter-box" class="hidden" style="${sty}">
+          <input id="${pfx}-filter-column" placeholder="column, e.g. region" style="${inp}" />
+          <select id="${pfx}-filter-op" style="${inp}">
+            <option value="=">=</option><option value="!=">≠</option><option value="in">is one of</option>
+          </select>
+          <input id="${pfx}-filter-value" placeholder="value (comma separated for “is one of”)" style="${inp}" />
+        </div>
+        <div class="field"><label>Columns</label>
+          <input id="${pfx}-columns" placeholder="id, status, total" data-input-action="scopeChanged" data-arg="${esc(pfx)}" style="${inp}" />
+          <div style="font-size:11px;color:var(--muted);">Only these columns. Every other column stays hidden, including columns added later.</div>
+          <label style="font-size:12px;"><input type="checkbox" id="${pfx}-all-columns" data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> All columns, on purpose</label>
+          <div id="${pfx}-columns-warn" class="banner warn hidden">All columns: every column, including sensitive ones and columns added later</div>
+        </div>
+      </div>`;
+    }
+
+    function scopeChanged(pfx) {
+      const $ = (k) => document.getElementById(`${pfx}-${k}`);
+      if (!$('rows')) return;
+      const rows = $('rows').value;
+      $('person-box').classList.toggle('hidden', rows !== 'person');
+      $('filter-box').classList.toggle('hidden', rows !== 'filter');
+      const setupB = $('setup-b').checked;
+      $('link-box').classList.toggle('hidden', !setupB);
+      $('link-table-box').classList.toggle('hidden', !$('link-tbl').checked);
+      $('link-column').classList.toggle('hidden', $('link-tbl').checked);
+      $('columns-warn').classList.toggle('hidden', !$('all-columns').checked);
+      $('columns').disabled = $('all-columns').checked;
+    }
+
+    function readScope(pfx, requireColumns) {
+      const $ = (k) => document.getElementById(`${pfx}-${k}`);
+      if (!$('rows')) return null;
+      const rows = $('rows').value;
+      const cols = $('columns').value.split(',').map(c => c.trim()).filter(Boolean);
+      const allCols = $('all-columns').checked;
+      if (!allCols && !cols.length) {
+        throw new Error('List the columns this permission may use, or tick "All columns, on purpose".');
+      }
+      const scope = { rows };
+      if (allCols) scope.all_columns = true;
+      else scope.columns = cols;
+      if (rows === 'person') {
+        scope.setup = $('setup-a').checked ? 'A' : 'B';
+        if (scope.setup === 'B') {
+          if ($('link-tbl').checked) {
+            const link = {
+              table: $('link-table').value.trim(),
+              table_row_column: $('link-table-row').value.trim(),
+              table_person_column: $('link-table-person').value.trim(),
+              row_key: $('link-row-key').value.trim() || 'id',
+            };
+            if (link.table || link.table_row_column || link.table_person_column) scope.link = link;
+          } else if ($('link-column').value.trim()) {
+            scope.link = { column: $('link-column').value.trim() };
+          }
+        }
+      } else if (rows === 'filter') {
+        const op = $('filter-op').value;
+        const raw = $('filter-value').value;
+        scope.filter = {
+          column: $('filter-column').value.trim(),
+          op,
+          value: op === 'in' ? raw.split(',').map(v => v.trim()).filter(Boolean) : raw.trim(),
+        };
+      }
+      return scope;
+    }
+
+    function fillScope(pfx, scope) {
+      const $ = (k) => document.getElementById(`${pfx}-${k}`);
+      if (!$('rows')) return;
+      $('rows').value = scope ? (scope.rows || 'all') : 'all';
+      if (!scope) { scopeChanged(pfx); return; }
+      if (scope.setup === 'A') $('setup-a').checked = true; else $('setup-b').checked = true;
+      if (scope.link) {
+        if (scope.link.table) {
+          $('link-tbl').checked = true;
+          $('link-table').value = scope.link.table;
+          $('link-table-row').value = scope.link.table_row_column || '';
+          $('link-table-person').value = scope.link.table_person_column || '';
+          $('link-row-key').value = scope.link.row_key || 'id';
+        } else {
+          $('link-col').checked = true;
+          $('link-column').value = scope.link.column || '';
+        }
+      }
+      if (scope.filter) {
+        $('filter-column').value = scope.filter.column || '';
+        $('filter-op').value = scope.filter.op || '=';
+        $('filter-value').value = Array.isArray(scope.filter.value) ? scope.filter.value.join(', ') : (scope.filter.value || '');
+      }
+      $('columns').value = (scope.columns || []).join(', ');
+      $('all-columns').checked = !!scope.all_columns;
+      scopeChanged(pfx);
+    }
+
+    function prefillQueueScopes() {
+      allGrants.filter(g => g.status === 'proposed' && isTableResource(g.resource)).forEach(g => {
+        fillScope('q-' + g.grant_id, g.requested_data_scope);
+      });
+    }
+
     // Propose modal
     function syncPropExecMode() {
       const action = document.getElementById('prop-action').value;
@@ -1367,7 +1485,15 @@
       document.getElementById('prop-exec-mode').value = defaultExecModeFor(action, risk, resEl ? resEl.value : '');
     }
 
+    function syncPropScope() {
+      const box = document.getElementById('prop-scope-box');
+      const res = document.getElementById('prop-resource').value.trim();
+      if (!isTableResource(res)) { box.innerHTML = ''; return; }
+      if (!box.firstChild) { box.innerHTML = scopeFormHtml('prop', false); scopeChanged('prop'); }
+    }
+
     function openProposeModal() {
+      syncPropScope();
       const callout = document.getElementById('prop-exclusion-callout');
       callout.classList.add('hidden');
       callout.textContent = '';
@@ -1390,24 +1516,27 @@
         callout.classList.add('hidden');
       }
       syncPropExecMode();
+      syncPropScope();
       document.getElementById('propose-modal').classList.remove('hidden');
     }
 
     function closeProposeModal() { document.getElementById('propose-modal').classList.add('hidden'); }
     async function submitProposal() {
       try {
-        await api('/api/grants/propose', {
-          method: 'POST',
-          body: JSON.stringify({
+        const resource = document.getElementById('prop-resource').value.trim();
+        const scope = isTableResource(resource) ? readScope('prop', true) : null;
+        const payload = {
             subject: document.getElementById('prop-subject').value.trim(),
             action: document.getElementById('prop-action').value,
             resource: document.getElementById('prop-resource').value.trim(),
             risk_level: document.getElementById('prop-risk').value,
             execution_mode: document.getElementById('prop-exec-mode').value,
             reasoning: document.getElementById('prop-reasoning').value.trim() || null,
-          }),
-        });
+        };
+        if (scope) payload.data_scope = scope;
+        await api('/api/grants/propose', { method: 'POST', body: JSON.stringify(payload) });
         closeProposeModal();
+        document.getElementById('prop-scope-box').innerHTML = '';
         showBanner('Grant proposal staged in Approval Queue.', 'success');
         switchTab('queue');
         await refreshAll();
@@ -1708,6 +1837,7 @@
       if (act === 'toggleFunc') toggleFunc(el.dataset.arg, el.checked);
       else if (act === 'toggleDir') toggleDir(el.dataset.arg, el.checked);
       else if (act === 'syncPropExecMode') syncPropExecMode();
+      else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
     });
     document.addEventListener('input', (ev) => {
       const el = ev.target.closest('[data-input-action]');
@@ -1716,6 +1846,8 @@
       if (act === 'renderActive') renderActive();
       else if (act === 'renderHistory') renderHistory();
       else if (act === 'loadTree') loadTree();
+      else if (act === 'syncPropScope') syncPropScope();
+      else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
     });
 
     initSession();

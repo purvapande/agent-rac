@@ -16,7 +16,6 @@ from pydantic import BaseModel, Field
 from .grants import GrantNode, GrantStatus, ProposalRefusedError, RiskLevel, proposer_for
 from .graph import PermissionGraph
 from .models import BoundaryScanResult
-from .screening import ADMIN_KEY_REASON, is_admin_key_name, is_admin_key_value
 from .vocabulary import (
     VOCABULARY,
     ActionTier,
@@ -251,6 +250,9 @@ class DiscoveryReport(BaseModel):
     dynamic_flags: list[str] = Field(default_factory=list)
     lethal_trifecta_detected: bool = False
     staged_grants: list[GrantNode] = Field(default_factory=list)
+    # Settings that hold a master database key (they skip row rules); evidence only,
+    # never the key itself.
+    admin_keys: list[str] = Field(default_factory=list)
 
 
 def score_finding(
@@ -1007,7 +1009,10 @@ class MultiSurfaceScanner:
         file_path: Path,
         scope_root: Path,
         findings: list[DiscoveredResource],
+        admin_keys: list[str] | None = None,
     ) -> None:
+        from .db_checks import admin_key_reason
+
         rel_path = _clean_rel_path(file_path, scope_root)
         try:
             lines = file_path.read_text(encoding="utf-8").splitlines()
@@ -1020,19 +1025,17 @@ class MultiSurfaceScanner:
             m = _ENV_LINE_RE.match(line)
             if m:
                 key = m.group(1)
-                value = line[m.end() :]
-                admin = is_admin_key_name(key) or is_admin_key_value(value)
-                reasoning = f"Secret/environment key '{key}' declared in {rel_path}"
-                if admin:
-                    reasoning += f" [ADMIN KEY: {ADMIN_KEY_REASON}]"
+                if admin_keys is not None:
+                    why = admin_key_reason(key, line[m.end():])
+                    if why:
+                        admin_keys.append(f"{rel_path}:{idx}: {why}")
                 findings.append(
                     self._make_finding(
                         category=ResourceCategory.SECRET.value,
                         resource=f"secret/{key}",
                         action="read",
                         evidence=f"{rel_path}:{idx}",
-                        flags=["admin_key"] if admin else None,
-                        reasoning=reasoning,
+                        reasoning=f"Secret/environment key '{key}' declared in {rel_path}",
                     )
                 )
 
@@ -1152,6 +1155,7 @@ class MultiSurfaceScanner:
         scope_base = root.parent if root.is_file() else root
         raw_findings: list[DiscoveredResource] = []
         dynamic_flags: list[str] = []
+        admin_keys: list[str] = []
 
         for file_path in self._iter_files(root):
             name = file_path.name
@@ -1161,7 +1165,7 @@ class MultiSurfaceScanner:
             elif name == "mcp.json" or name == ".mcp.json" or (suffix == ".json" and "mcp" in name.lower()):
                 self._scan_mcp_json(file_path, scope_base, raw_findings)
             elif name == ".env" or name.startswith(".env."):
-                self._scan_env_file(file_path, scope_base, raw_findings)
+                self._scan_env_file(file_path, scope_base, raw_findings, admin_keys)
             elif suffix == ".sql":
                 rel_path = _clean_rel_path(file_path, scope_base)
                 try:
@@ -1189,9 +1193,10 @@ class MultiSurfaceScanner:
                             evidence=f.evidence,
                             reasoning=f.reasoning,
                             sensitivity=f.sensitivity,
-                            recommendation="reject" if "admin_key" in f.flags else None,
-                            recommendation_reasons=(
-                                [ADMIN_KEY_REASON] if "admin_key" in f.flags else None
+                            onboarding_facts=(
+                                {"admin_key"}
+                                if admin_keys and f.resource.startswith("table/")
+                                else None
                             ),
                         )
                     except ProposalRefusedError as exc:
@@ -1208,6 +1213,7 @@ class MultiSurfaceScanner:
             dynamic_flags=unique_flags,
             lethal_trifecta_detected=lethal_trifecta,
             staged_grants=staged_grants,
+            admin_keys=admin_keys,
         )
 
         if yaml_out is not None:

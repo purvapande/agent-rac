@@ -1,808 +1,1002 @@
-"""Row and column scope on table permissions (spec: row and column scope for agents).
-
-Covers the permission model, approval, screening, the request check refusals and their
-decision IDs, integrity (tampering) and signatures.
-"""
+"""Row and column scope: model, grants, screening, request check, proxy, onboarding checks."""
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pyoxigraph
 import pytest
+from pydantic import ValidationError
 
 from agent_rac import grants as G
-from agent_rac.graph import PermissionGraph
-from agent_rac.invariants import GRAPH_IRI
-from agent_rac.row_scope import (
+from agent_rac.data_scope import (
     COLUMN_NOT_ALLOWED,
+    DATA_SCOPE_INVALID,
+    ON_BEHALF_OF_MISMATCH,
     ON_BEHALF_OF_REQUIRED,
-    RowScope,
-    RowScopeError,
-    combine_scopes,
-    parse_row_scope,
+    ROW_LINK_REQUIRED,
+    DataScope,
+    RowFilter,
+    RowLink,
 )
-from agent_rac.screening import (
-    ADMIN_KEY_REASON,
-    NO_COLUMNS_REASON,
-    NO_ROW_LINK_REASON,
-    ROW_PROTECTION_OFF_REASON,
-    WHOLE_TABLE_SENSITIVE_REASON,
-    assess_proposal,
-    is_admin_key_value,
+from agent_rac.db_checks import admin_key_reason
+from agent_rac.graph import PermissionGraph
+from agent_rac.identity import PersonMapper, VerifiedLogin
+from agent_rac.invariants import GRAPH_IRI
+from agent_rac.mcp_proxy import McpPolicyProxy
+from agent_rac.policy_yaml import export_graph_to_yaml, import_yaml_as_proposals
+from agent_rac.row_scope import (
+    SQL_NOT_UNDERSTOOD,
+    check_scoped_request,
+    row_rule_name,
+    sql_columns,
+)
+from agent_rac.scanner import scan_directory
+from agent_rac.screening import assess_proposal
+from agent_rac.signing import (
+    Ed25519Signer,
+    canonical_approval_payload,
+    generate_approver_keypair,
 )
 
+AGENT = "agent:upsell"
 _GRAPH = pyoxigraph.NamedNode(GRAPH_IRI)
 
-UPSELL_SCOPE: dict[str, Any] = {
+UPSELL: dict[str, Any] = {
     "rows": "person",
-    "person_source": "column",
-    "person_column": "account_owner",
-    "columns": ["account", "amount", "renewal_date"],
+    "setup": "B",
+    "link": {"column": "account_owner"},
+    "columns": ["account", "amount", "account_owner"],
 }
-ANALYTICS_SCOPE: dict[str, Any] = {
-    "rows": "all",
-    "columns": ["amount", "date", "product", "region"],
-}
+NO_LINK: dict[str, Any] = {"rows": "person", "setup": "B", "columns": ["account", "amount"]}
 
 
-def _propose(pg: PermissionGraph, subject: str, action: str, resource: str, **kw: Any) -> Any:
-    session = pg.start_onboarding_session(subject, created_by="human:test")
-    return pg.propose_grant(subject, action, resource, proposed_by=session.agent_id, **kw)
+# ── helpers ───────────────────────────────────────────────────────────────
 
 
-def _approved(pg: PermissionGraph, subject: str, resource: str, scope: Any, **kw: Any) -> Any:
-    g = _propose(pg, subject, "read", resource, row_scope=scope)
-    return pg.approve_grant(g.grant_id, "human:approver", execution_mode="standing", **kw)
+def _propose(
+    pg: PermissionGraph,
+    resource: str,
+    scope: Any = None,
+    *,
+    subject: str = AGENT,
+    action: str = "read",
+    **kw: Any,
+) -> G.GrantNode:
+    with G.proposer_for(pg, subject, "scanner", created_by="human:test") as by:
+        return pg.propose_grant(subject, action, resource, proposed_by=by, data_scope=scope, **kw)
 
 
-# ── The permission model ──────────────────────────────────────────────────
-
-
-def test_columns_must_be_listed_and_all_is_explicit() -> None:
-    with pytest.raises(ValueError, match="columns must be listed"):
-        RowScope.model_validate({"rows": "all"})
-    with pytest.raises(ValueError, match="cannot be combined"):
-        parse_row_scope({"rows": "all", "columns": ["*", "amount"]})
-    assert RowScope.model_validate({"rows": "all", "columns": ["*"]}).all_columns
-    s = RowScope.model_validate({"rows": "all", "columns": "Amount, region"})
-    assert s.columns == ["amount", "region"]
-
-
-def test_bad_identifiers_and_wrong_fields_are_refused() -> None:
-    with pytest.raises(ValueError):
-        parse_row_scope({"rows": "all", "columns": ["amount; drop table x"]})
-    with pytest.raises(ValueError, match="does not apply"):
-        parse_row_scope({"rows": "all", "person_column": "owner", "columns": ["a"]})
-    with pytest.raises(ValueError, match="at least one value"):
-        parse_row_scope({"rows": "filter", "filter_column": "region", "columns": ["a"]})
-    with pytest.raises(ValueError):
-        parse_row_scope(
-            {"rows": "person", "person_source": "column", "person_column": "x y", "columns": ["a"]}
-        )
-
-
-def test_person_scope_without_link_is_incomplete() -> None:
-    s = parse_row_scope({"rows": "person", "columns": ["a"]})
-    assert s is not None and not s.complete
-    assert parse_row_scope(UPSELL_SCOPE).complete  # type: ignore[union-attr]
-
-
-def test_plain_words() -> None:
-    s = parse_row_scope(UPSELL_SCOPE)
-    assert s is not None
-    words = s.describe("read", "table/revenue")
-    assert words == (
-        "may read revenue, only rows of the person it works for (matched on account_owner), "
-        "columns: account, amount, renewal_date (every other column stays hidden)"
-    )
-    f = parse_row_scope(
-        {"rows": "filter", "filter_column": "region", "filter_values": ["EU"], "columns": ["*"]}
-    )
-    assert f is not None
-    assert f.describe("read", "table/revenue") == (
-        "may read revenue, only rows where region is EU, all columns"
-    )
-
-
-def test_combine_scopes() -> None:
-    a = parse_row_scope(UPSELL_SCOPE)
-    b = parse_row_scope({"rows": "all", "columns": ["margin"]})
-    assert combine_scopes([a]).requires_person
-    both = combine_scopes([a, b])
-    assert both.restricted and both.all_rows and not both.requires_person
-    assert both.columns == ["account", "amount", "margin", "renewal_date"]
-    assert not combine_scopes([a, None]).restricted  # an unscoped grant covers everything
-
-
-# ── Proposals and approval ────────────────────────────────────────────────
-
-
-def test_scope_is_stored_approved_and_shown(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    g = _propose(pg, "agent:upsell", "read", "table/revenue", row_scope=UPSELL_SCOPE)
-    assert g.requested_row_scope is not None and g.row_scope == g.requested_row_scope
-    a = pg.approve_grant(g.grant_id, "human:approver", execution_mode="standing")
-    assert not a.tampered
-    assert a.row_scope is not None and a.row_scope.person_column == "account_owner"
-    assert "only rows of the person it works for" in (a.scope_in_words() or "")
-
-
-def test_approver_can_choose_the_link(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    g = _propose(
-        pg,
-        "agent:upsell",
-        "read",
-        "table/revenue",
-        row_scope={"rows": "person", "columns": ["amount"]},
-    )
-    assert NO_ROW_LINK_REASON in g.recommendation_reasons
-    with pytest.raises(RowScopeError, match="Blocked: choose how a row links"):
-        pg.approve_grant(g.grant_id, "human:approver", execution_mode="standing")
-    a = pg.approve_grant(
-        g.grant_id,
-        "human:approver",
+def _approve(
+    pg: PermissionGraph,
+    resource: str,
+    scope: Any = None,
+    *,
+    subject: str = AGENT,
+    action: str = "read",
+    approve_scope: Any = None,
+    **kw: Any,
+) -> G.GrantNode:
+    p = _propose(pg, resource, scope, subject=subject, action=action)
+    return pg.approve_grant(
+        p.grant_id,
+        "human:alice",
         execution_mode="standing",
-        row_scope={
-            "rows": "person",
-            "person_source": "link_table",
-            "link_table": "account_team",
-            "link_row_column": "account_id",
-            "link_person_column": "member",
-            "row_key_column": "id",
-            "columns": ["amount"],
-        },
+        data_scope=approve_scope if approve_scope is not None else scope,
+        **kw,
     )
-    assert a.row_scope is not None and a.row_scope.person_source == "link_table"
-    assert a.requested_row_scope is not None and a.requested_row_scope.person_source is None
 
 
-def test_scope_only_on_tables(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    with pytest.raises(RowScopeError, match="only to table resources"):
-        _propose(pg, "agent:a", "read", "api/example.com/v1", row_scope=ANALYTICS_SCOPE)
+def _replace(pg: PermissionGraph, iri: str, pred: str, *values: str) -> None:
+    node = pyoxigraph.NamedNode(iri)
+    p = pyoxigraph.NamedNode(pred)
+    for q in list(pg.store.quads_for_pattern(node, p, None, _GRAPH)):
+        pg.store.remove(q)
+    for v in values:
+        pg.store.add(pyoxigraph.Quad(node, p, pyoxigraph.Literal(v), _GRAPH))
 
 
-def test_supersede_keeps_scope(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    a = _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    b = pg.grant_store.edit_and_supersede_grant(
-        a.grant_id, "human:approver", execution_mode="standing"
+def _add(pg: PermissionGraph, iri: str, pred: str, value: str) -> None:
+    pg.store.add(
+        pyoxigraph.Quad(
+            pyoxigraph.NamedNode(iri), pyoxigraph.NamedNode(pred), pyoxigraph.Literal(value), _GRAPH
+        )
     )
-    assert b.row_scope == a.row_scope and not b.tampered
 
 
-# ── Screening during onboarding ───────────────────────────────────────────
-
-
-def test_screening_flags() -> None:
-    rec, reasons = assess_proposal("agent:a", "read", "table/orders")
-    assert rec == "review" and NO_COLUMNS_REASON in reasons
-    rec, reasons = assess_proposal(
-        "agent:a",
-        "read",
-        "table/customers",
-        sensitivity="confidential",
-        row_scope=parse_row_scope({"rows": "all", "columns": ["name"]}),
+def _login(subject: str = "alice") -> VerifiedLogin:
+    return VerifiedLogin(
+        issuer="https://login.example.com",
+        subject=subject,
+        claims={"sub": subject},
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
     )
-    assert rec == "review" and WHOLE_TABLE_SENSITIVE_REASON in reasons
-    rec, reasons = assess_proposal(
-        "agent:a",
-        "read",
-        "table/revenue",
-        row_scope=parse_row_scope(UPSELL_SCOPE),
-        table_security={"row_security": False},
-    )
-    assert rec == "reject" and ROW_PROTECTION_OFF_REASON in reasons
-    rec, reasons = assess_proposal(
-        "agent:a",
-        "read",
-        "table/revenue",
-        row_scope=parse_row_scope(UPSELL_SCOPE),
-        table_security={"row_security": True},
-    )
-    assert rec == "review" and reasons == []
+
+
+def _fake_jwt(payload: dict[str, Any]) -> str:
+    def seg(obj: dict[str, Any]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    return f"{seg({'alg': 'HS256', 'typ': 'JWT'})}.{seg(payload)}.c2lnbmF0dXJl"
+
+
+def _log_records() -> list[dict[str, Any]]:
+    path = Path(os.environ["AGENT_RAC_DECISION_LOG_PATH"])
+    if not path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+
+    def find(obj: Any) -> None:
+        if isinstance(obj, dict):
+            if obj.get("record_type") == "data_scope_decision":
+                out.append(obj)
+                return
+            for v in obj.values():
+                find(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                find(v)
+
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            find(json.loads(line))
+    return out
+
+
+def _scope_record(decision_id: str) -> dict[str, Any]:
+    for r in _log_records():
+        if r.get("decision_id") == decision_id:
+            return r
+    raise AssertionError(f"data_scope_decision {decision_id} not in log")
+
+
+# ── DataScope model ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("bad", ["a;b", "Upper", "1abc", "a b", "x" * 64, ""])
+def test_bad_column_identifiers_refused(bad: str) -> None:
+    with pytest.raises(ValidationError):
+        DataScope(columns=[bad])
 
 
 @pytest.mark.parametrize(
-    "name",
+    "link",
     [
-        "SUPABASE_SERVICE_ROLE_KEY",
-        "SERVICE_ROLE_KEY",
-        "DB_ADMIN_PASSWORD",
-        "POSTGRES_PASSWORD",
-        "ADMIN_DATABASE_URL",
+        {"column": "Owner"},
+        {"column": "a;b"},
+        {"table": "pg_authid", "table_row_column": "a", "table_person_column": "b"},
+        {"table": "pg_catalog.x", "table_row_column": "a", "table_person_column": "b"},
+        {"table": "information_schema.t", "table_row_column": "a", "table_person_column": "b"},
+        {"table": "a.b.c", "table_row_column": "a", "table_person_column": "b"},
+        {"table": "team"},  # link table without its columns
+        {"column": "owner", "table": "team", "table_row_column": "a", "table_person_column": "b"},
+        {},  # neither
+        {"column": "owner", "table_row_column": "a"},
+        {"column": "owner", "row_key": "Id"},
     ],
 )
-def test_admin_key_names_are_not_recommended(name: str) -> None:
-    rec, reasons = assess_proposal("agent:a", "read", f"secret/{name}")
-    assert rec == "reject" and ADMIN_KEY_REASON in reasons
+def test_bad_row_links_refused(link: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        RowLink(**link)
 
 
-def test_admin_key_values() -> None:
-    import base64
-
-    def jwt(payload: dict[str, Any]) -> str:
-        body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
-        return f"eyJhbGciOiJIUzI1NiJ9.{body}.sig"
-
-    assert is_admin_key_value(jwt({"role": "service_role"}))
-    assert not is_admin_key_value(jwt({"role": "anon"}))
-    assert is_admin_key_value("postgresql://postgres:pw@db.example.com:5432/app")
-    assert not is_admin_key_value("postgresql://agent_reader:pw@db.example.com/app")
-    assert not is_admin_key_value("plain-value")
+def test_good_row_links_describe() -> None:
+    assert RowLink(column="account_owner").describe() == "account_owner holds the person"
+    lt = RowLink(table="sales.account_team", table_row_column="account_id", table_person_column="member")
+    assert lt.describe() == "sales.account_team lists the person in member for each account_id"
 
 
-def test_scanner_flags_admin_key_value_in_env_file(oxigraph_tmp_path: Path, tmp_path: Path) -> None:
-    from agent_rac.scanner import scan_directory
+@pytest.mark.parametrize(
+    "flt",
+    [
+        {"column": "region", "op": "in", "value": "EU"},  # in needs a list
+        {"column": "region", "op": "=", "value": ["EU"]},  # = needs one value
+        {"column": "region", "op": "!=", "value": ["EU", "US"]},
+        {"column": "region", "op": "in", "value": []},
+        {"column": "region", "op": "in", "value": [str(i) for i in range(65)]},
+        {"column": "region", "op": "=", "value": ""},
+        {"column": "region", "op": "=", "value": "x" * 257},
+        {"column": "region", "op": "=", "value": "EU\\"},  # backslash
+        {"column": "region", "op": "=", "value": "E\nU"},  # control char
+        {"column": "region", "op": "like", "value": "EU"},
+        {"column": "Region", "op": "=", "value": "EU"},
+    ],
+)
+def test_bad_filters_refused(flt: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        RowFilter(**flt)
 
+
+def test_good_filters() -> None:
+    assert RowFilter(column="region", value="EU").describe() == "region = EU"
+    assert RowFilter(column="region", op="!=", value="EU").describe() == "region != EU"
+    f = RowFilter(column="region", op="in", value=["EU", "UK"])
+    assert f.values() == ["EU", "UK"]
+    assert f.describe() == "region is one of EU, UK"
+    # Quotes are allowed (compiled as literals), backslashes are not.
+    assert RowFilter(column="name", value="O'Brien").values() == ["O'Brien"]
+
+
+def test_scope_structure_rules() -> None:
+    link = {"column": "account_owner"}
+    flt = {"column": "region", "value": "EU"}
+    with pytest.raises(ValidationError):
+        DataScope(all_columns=True, rows="filter")  # filter rows without a filter
+    with pytest.raises(ValidationError):
+        DataScope(all_columns=True, rows="all", filter=flt)
+    with pytest.raises(ValidationError):
+        DataScope(all_columns=True, rows="all", link=link)  # link only with person
+    with pytest.raises(ValidationError):
+        DataScope(all_columns=True, rows="filter", filter=flt, link=link)
+    with pytest.raises(ValidationError):
+        DataScope(all_columns=True, rows="person", setup="A", link=link)  # setup A with link refused
+    with pytest.raises(ValidationError):
+        DataScope(columns=[])
+    with pytest.raises(ValidationError):
+        DataScope(rows="bogus")
+    with pytest.raises(ValidationError):
+        DataScope(rows="all", extra_field=1)
+    assert DataScope(all_columns=True, rows="person", setup="B", link=link).missing_link() is False
+    assert DataScope(all_columns=True, rows="person", setup="B").missing_link() is True
+    assert DataScope(all_columns=True, rows="person", setup="A").missing_link() is False
+
+
+def test_columns_sorted_deduped_and_trimmed() -> None:
+    s = DataScope(columns=["b", " a", "b", "c", "a"])
+    assert s.columns == ["a", "b", "c"]
+    assert s.allows_column("A") and not s.allows_column("d")
+    assert DataScope(all_columns=True).allows_column("anything")
+
+
+def test_to_json_and_digest_are_stable() -> None:
+    a = DataScope.model_validate(UPSELL)
+    b = DataScope.model_validate(
+        {
+            "columns": ["amount", "account_owner", "account", "amount"],
+            "link": {"column": "account_owner"},
+            "setup": "B",
+            "rows": "person",
+        }
+    )
+    assert a.to_json() == b.to_json()
+    assert a.digest() == b.digest()
+    assert len(a.digest()) == 12
+    assert " " not in a.to_json()
+    assert json.loads(a.to_json())["columns"] == ["account", "account_owner", "amount"]
+    assert DataScope.from_json(a.to_json()) == a
+    assert DataScope(columns=["account"]).digest() != a.digest()
+
+
+def test_describe_each_rows_kind() -> None:
+    assert DataScope(all_columns=True).describe() == "all rows, all columns (chosen on purpose)"
+    flt = DataScope(rows="filter", filter={"column": "region", "value": "EU"}, columns=["id"])
+    assert flt.describe() == (
+        "only rows where region = EU, columns: id (every other column stays hidden)"
+    )
+    assert DataScope(all_columns=True, rows="person", setup="A").describe() == (
+        "only rows of the person it works for (the database's own user rules), "
+        "all columns (chosen on purpose)"
+    )
+    assert DataScope(all_columns=True, rows="person").describe() == (
+        "only rows of the person it works for (link not chosen yet), "
+        "all columns (chosen on purpose)"
+    )
+    assert DataScope.model_validate(UPSELL).describe() == (
+        "only rows of the person it works for (account_owner holds the person), "
+        "columns: account, account_owner, amount (every other column stays hidden)"
+    )
+
+
+def test_row_rule_name_shape() -> None:
+    s = DataScope.model_validate(UPSELL)
+    name = row_rule_name("8BAD56ED-61e8-4c84-8aca-b710aaaaaaaa", s)
+    assert name == f"rac_8bad56ed61e84c848acab710_{s.digest()}"
+    assert len(name) <= 63
+
+
+# ── Grants ─────────────────────────────────────────────────────────────────
+
+
+def test_propose_stores_requested_scope(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    p = _propose(pg, "table/revenue", NO_LINK)
+    assert p.data_scope is None
+    stored = pg.get_grant(p.grant_id)
+    assert stored is not None
+    assert stored.requested_data_scope == DataScope.model_validate(NO_LINK)
+    assert stored.data_scope is None
+    assert not stored.tampered
+
+
+def test_approve_without_link_raises_row_link_required(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    p = _propose(pg, "table/revenue", NO_LINK)
+    with pytest.raises(G.DataScopeError) as ei:
+        pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
+    assert ei.value.code == ROW_LINK_REQUIRED
+    assert pg.get_grant(p.grant_id).status == G.GrantStatus.PROPOSED  # type: ignore[union-attr]
+
+
+def test_approve_with_link_sets_data_scope(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    p = _propose(pg, "table/revenue", NO_LINK)
+    final = {**NO_LINK, "link": {"column": "account_owner"}}
+    g = pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing", data_scope=final)
+    assert g.data_scope == DataScope.model_validate(final)
+    stored = pg.get_grant(p.grant_id)
+    assert stored is not None and not stored.tampered
+    assert stored.data_scope == DataScope.model_validate(final)
+    assert stored.requested_data_scope == DataScope.model_validate(NO_LINK)
+
+
+def test_approver_overrides_requested_scope(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    p = _propose(pg, "table/revenue", {"rows": "all", "columns": ["account", "amount", "margin"]})
+    narrower = {"rows": "all", "columns": ["account"]}
+    g = pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing", data_scope=narrower)
+    assert g.data_scope is not None and g.data_scope.columns == ["account"]
+    assert pg.get_grant(p.grant_id).data_scope.columns == ["account"]  # type: ignore[union-attr]
+
+
+def test_requested_scope_used_when_approver_passes_none(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    g = _approve(pg, "table/revenue", {"rows": "all", "columns": ["account"]})
+    assert g.data_scope == DataScope(columns=["account"])
+
+
+@pytest.mark.parametrize(
+    "resource", ["file/reports/q4.csv", "table/*", "mcp/db/execute_sql", "table/rev*"]
+)
+def test_scope_on_non_table_or_wildcard_is_invalid(oxigraph_tmp_path: Path, resource: str) -> None:
+    pg = PermissionGraph()
+    with pytest.raises(G.DataScopeError) as ei:
+        _propose(pg, resource, {"rows": "all", "columns": ["id"]})
+    assert ei.value.code == DATA_SCOPE_INVALID
+
+
+def test_scope_on_non_table_at_approval_is_invalid(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    p = _propose(pg, "file/reports/q4.csv")
+    with pytest.raises(G.DataScopeError) as ei:
+        pg.approve_grant(
+            p.grant_id, "human:alice", execution_mode="standing", data_scope={"columns": ["id"]}
+        )
+    assert ei.value.code == DATA_SCOPE_INVALID
+
+
+def test_unscoped_grant_unchanged(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    g = _approve(pg, "table/revenue")
+    assert g.data_scope is None and g.requested_data_scope is None
+    stored = pg.get_grant(g.grant_id)
+    assert stored is not None and not stored.tampered
+    assert stored.data_scope is None
+    assert pg.can_act(AGENT, "read", "table/revenue") is True
+
+
+def _signed_graph(tmp_path: Path) -> tuple[PermissionGraph, str]:
+    priv, pub, _ = generate_approver_keypair()
+    pg = PermissionGraph(
+        trusted_approver_keys=[pub],
+        approval_signer=Ed25519Signer(priv),
+        revocation_watermark_path=tmp_path / "wm",
+    )
+    return pg, pub
+
+
+def test_signature_payload_includes_scope() -> None:
+    base: dict[str, Any] = {
+        "grant_id": "g1",
+        "subject": AGENT,
+        "action": "read",
+        "resource": "table/revenue",
+        "approved_by": "human:alice",
+        "approved_at": datetime(2026, 1, 1, tzinfo=UTC),
+        "effective_from": None,
+        "approved_effective_until": None,
+        "risk_level": "medium",
+        "sensitivity": "internal",
+        "status": "approved",
+        "execution_mode": "standing",
+    }
+    plain = canonical_approval_payload(**base)
+    a = canonical_approval_payload(**base, data_scope=DataScope(columns=["a"]).to_json())
+    b = canonical_approval_payload(**base, data_scope=DataScope(columns=["b"]).to_json())
+    assert len({plain, a, b}) == 3
+
+
+def test_signed_scoped_grant_verifies_and_tampering_breaks_it(
+    oxigraph_tmp_path: Path, tmp_path: Path
+) -> None:
+    pg, _pub = _signed_graph(tmp_path)
+    g = _approve(pg, "table/revenue", UPSELL)
+    _, trusted, _ = pg._resolve_signature_policy()
+    stored = pg.get_grant(g.grant_id)
+    assert stored is not None and stored.approval_signed is True
+    assert stored.verify_signature(trusted, store_id=pg.store_id) is True
+    assert pg.can_act(AGENT, "read", "table/revenue") is True
+
+    wider = {**UPSELL, "columns": ["account", "account_owner", "amount", "margin"]}
+    _replace(pg, g.iri, G.P_DATA_SCOPE, DataScope.model_validate(wider).to_json())
+    forged = pg.get_grant(g.grant_id)
+    assert forged is not None
+    assert forged.data_scope is not None and "margin" in forged.data_scope.columns  # type: ignore[operator]
+    assert forged.verify_signature(trusted, store_id=pg.store_id) is False
+    assert pg.can_act(AGENT, "read", "table/revenue") is False
+
+    # Removing the scope (whole table) also breaks the signature.
+    _replace(pg, g.iri, G.P_DATA_SCOPE)
+    stripped = pg.get_grant(g.grant_id)
+    assert stripped is not None and stripped.data_scope is None
+    assert stripped.verify_signature(trusted, store_id=pg.store_id) is False
+    assert pg.can_act(AGENT, "read", "table/revenue") is False
+
+
+def test_effective_scope_on_unapproved_grant_is_tampered(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    p = _propose(pg, "table/revenue", NO_LINK)
+    _add(pg, p.iri, G.P_DATA_SCOPE, DataScope(columns=["account"]).to_json())
+    g = pg.get_grant(p.grant_id)
+    assert g is not None and g.tampered
+    assert any("dataScope" in r for r in g.tamper_reasons)
+    with pytest.raises(ValueError, match="integrity"):
+        pg.approve_grant(p.grant_id, "human:alice", execution_mode="standing")
+
+
+def test_two_data_scope_values_are_tampered(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    g = _approve(pg, "table/revenue", {"columns": ["account"]})
+    _add(pg, g.iri, G.P_DATA_SCOPE, DataScope(columns=["account", "margin"]).to_json())
+    h = pg.get_grant(g.grant_id)
+    assert h is not None and h.tampered
+    assert any("multiple values for dataScope" in r for r in h.tamper_reasons)
+    assert pg.can_act(AGENT, "read", "table/revenue") is False
+
+
+def test_unreadable_data_scope_is_tampered(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    g = _approve(pg, "table/revenue", {"columns": ["account"]})
+    _replace(pg, g.iri, G.P_DATA_SCOPE, '{"columns":["a;b"]}')
+    h = pg.get_grant(g.grant_id)
+    assert h is not None and h.tampered
+    assert pg.can_act(AGENT, "read", "table/revenue") is False
+
+
+# ── Screening ──────────────────────────────────────────────────────────────
+
+
+def test_admin_key_fact_rejects_with_master_key_message() -> None:
+    rec, reasons = assess_proposal(
+        AGENT, "read", "table/revenue", sensitivity="internal", onboarding_facts={"admin_key"}
+    )
+    assert rec == "reject"
+    assert any("master key that skips all row rules" in r for r in reasons)
+
+
+def test_admin_key_fact_on_proposal_is_stored(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    p = _propose(pg, "table/revenue", onboarding_facts=["admin_key"])
+    assert p.recommendation == "reject"
+    assert any("master key" in r for r in p.recommendation_reasons)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        DataScope.model_validate(UPSELL),
+        DataScope(all_columns=True, rows="filter", filter={"column": "region", "value": "EU"}),
+    ],
+)
+def test_row_protection_off_with_person_or_filter_rejects(scope: DataScope) -> None:
+    rec, reasons = assess_proposal(
+        AGENT,
+        "read",
+        "table/revenue",
+        sensitivity="internal",
+        data_scope=scope,
+        onboarding_facts={"row_protection_off"},
+    )
+    assert rec == "reject"
+    assert any("does not protect rows" in r for r in reasons)
+
+
+def test_row_protection_off_with_all_rows_not_rejected() -> None:
+    rec, reasons = assess_proposal(
+        AGENT,
+        "read",
+        "table/revenue",
+        sensitivity="internal",
+        data_scope=DataScope(all_columns=True),
+        onboarding_facts={"row_protection_off"},
+    )
+    assert rec == "review"
+    assert not any("does not protect rows" in r for r in reasons)
+
+
+@pytest.mark.parametrize("sens", ["confidential", "restricted"])
+@pytest.mark.parametrize("scope", [None, DataScope(all_columns=True)])
+def test_all_rows_on_sensitive_table_is_flagged(sens: str, scope: DataScope | None) -> None:
+    _rec, reasons = assess_proposal(AGENT, "read", "table/revenue", sensitivity=sens, data_scope=scope)
+    assert "This agent will see every customer's records." in reasons
+
+
+def test_person_rows_on_sensitive_table_not_flagged_as_every_customer() -> None:
+    _rec, reasons = assess_proposal(
+        AGENT,
+        "read",
+        "table/revenue",
+        sensitivity="confidential",
+        data_scope=DataScope.model_validate(UPSELL),
+    )
+    assert "This agent will see every customer's records." not in reasons
+
+
+def test_missing_link_is_review_message() -> None:
+    rec, reasons = assess_proposal(
+        AGENT,
+        "read",
+        "table/revenue",
+        sensitivity="internal",
+        data_scope=DataScope.model_validate(NO_LINK),
+    )
+    assert rec == "review"
+    assert "Choose how a row links to a person before approving." in reasons
+
+
+def test_human_subjects_not_flagged() -> None:
+    rec, reasons = assess_proposal(
+        "human:bob",
+        "read",
+        "table/revenue",
+        sensitivity="confidential",
+        data_scope=DataScope.model_validate(NO_LINK),
+        onboarding_facts={"admin_key", "row_protection_off"},
+    )
+    assert rec == "review"
+    assert not any("master key" in r or "customer" in r or "links to a person" in r for r in reasons)
+
+
+# ── sql_columns / check_scoped_request ─────────────────────────────────────
+
+
+def test_sql_columns_lists_tables_aliases_and_targets() -> None:
+    c = sql_columns("SELECT r.account FROM revenue r WHERE r.amount > 1")
+    assert c.tables == {"revenue": {"revenue", "r"}}
+    assert ("r", "account") in c.refs and ("r", "amount") in c.refs
+    ins = sql_columns("INSERT INTO revenue (account, amount) VALUES ('a', 1)")
+    assert ins.targets == {"revenue": ["account", "amount"]}
+    assert sql_columns("INSERT INTO revenue VALUES ('a', 1)").targets == {"revenue": None}
+    upd = sql_columns("UPDATE revenue SET amount = 2 WHERE account = 'a'")
+    assert upd.targets == {"revenue": ["amount"]}
+
+
+@pytest.fixture
+def scoped(oxigraph_tmp_path: Path) -> tuple[PermissionGraph, G.GrantNode]:
+    pg = PermissionGraph()
+    g = _approve(pg, "table/revenue", UPSELL, action="write")
+    _approve(pg, "table/notes")  # unscoped table
+    return pg, g
+
+
+def test_no_login_is_on_behalf_of_required(scoped: tuple[PermissionGraph, G.GrantNode]) -> None:
+    pg, g = scoped
+    dec = check_scoped_request(pg, AGENT, "SELECT account FROM revenue")
+    assert not dec.allowed and dec.code == ON_BEHALF_OF_REQUIRED
+    assert dec.statements == []
+    rec = _scope_record(dec.decision_id)
+    assert rec["decision"] == "deny" and rec["code"] == ON_BEHALF_OF_REQUIRED
+    assert rec["agent_id"] == AGENT
+    assert rec["tables"][0]["grant_id"] == g.grant_id
+    assert rec["tables"][0]["rows"] == "person"
+    assert rec["tables"][0]["scope_digest"] == g.data_scope.digest()  # type: ignore[union-attr]
+
+
+def test_claimed_person_without_login_is_still_required(
+    scoped: tuple[PermissionGraph, G.GrantNode],
+) -> None:
+    pg, _ = scoped
+    dec = check_scoped_request(pg, AGENT, "SELECT account FROM revenue", claimed_person="alice")
+    assert dec.code == ON_BEHALF_OF_REQUIRED
+
+
+def test_claimed_person_differs_is_mismatch(scoped: tuple[PermissionGraph, G.GrantNode]) -> None:
+    pg, _ = scoped
+    dec = check_scoped_request(
+        pg, AGENT, "SELECT account FROM revenue", login=_login("alice"), claimed_person="bob"
+    )
+    assert not dec.allowed and dec.code == ON_BEHALF_OF_MISMATCH
+    assert _scope_record(dec.decision_id)["code"] == ON_BEHALF_OF_MISMATCH
+    same = check_scoped_request(
+        pg, AGENT, "SELECT account FROM revenue", login=_login("alice"), claimed_person="alice"
+    )
+    assert same.allowed
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM revenue",
+        "SELECT r.* FROM revenue r",
+        "SELECT revenue.* FROM revenue",
+        "SELECT margin FROM revenue",
+        "SELECT r.margin FROM revenue r",
+        "SELECT revenue FROM revenue",  # whole-row reference
+        "SELECT row_to_json(r) FROM revenue r",  # whole-row reference by alias
+        "SELECT account FROM revenue WHERE margin > 10",
+        "SELECT account FROM revenue ORDER BY margin",
+        "SELECT count(*) FROM revenue GROUP BY margin",
+        "INSERT INTO revenue VALUES ('a', 1, 'alice', 5)",
+        "INSERT INTO revenue (account, margin) VALUES ('a', 5)",
+        "UPDATE revenue SET margin = 5 WHERE account = 'a'",
+        "UPDATE revenue SET amount = 5 RETURNING margin",
+        "INSERT INTO revenue (account) VALUES ('a') RETURNING *",
+        # Unqualified column in a join with an unscoped table: 'body' belongs to notes,
+        # but the check cannot know that and fails closed (expected behaviour).
+        "SELECT account, body FROM revenue JOIN notes ON notes.id = 1",
+    ],
+)
+def test_column_not_allowed(scoped: tuple[PermissionGraph, G.GrantNode], sql: str) -> None:
+    pg, _ = scoped
+    dec = check_scoped_request(pg, AGENT, sql, login=_login())
+    assert not dec.allowed, sql
+    assert dec.code == COLUMN_NOT_ALLOWED, (sql, dec.message)
+    assert dec.statements == []
+    rec = _scope_record(dec.decision_id)
+    assert rec["decision"] == "deny" and rec["code"] == COLUMN_NOT_ALLOWED
+    assert rec["on_behalf_of"] == "alice"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT account, amount FROM revenue ORDER BY account",
+        "SELECT r.account FROM revenue r WHERE r.amount > 1",
+        "SELECT count(*) FROM revenue",
+        "INSERT INTO revenue (account, amount, account_owner) VALUES ('a', 1, 'alice')",
+        "UPDATE revenue SET amount = 2 WHERE account = 'a' RETURNING account",
+        "SELECT r.account, notes.body FROM revenue r JOIN notes ON notes.id = 1",
+    ],
+)
+def test_listed_columns_allowed_with_person_statement(
+    scoped: tuple[PermissionGraph, G.GrantNode], sql: str
+) -> None:
+    pg, g = scoped
+    dec = check_scoped_request(pg, AGENT, sql, login=_login("alice"))
+    assert dec.allowed, (sql, dec.message)
+    assert dec.person == "alice"
+    assert dec.statements == [("SELECT set_config('rac.person', %s, true)", ("alice",))]
+    rec = _scope_record(dec.decision_id)
+    assert rec["decision"] == "allow"
+    assert any(t["grant_id"] == g.grant_id for t in rec["tables"])
+
+
+def test_person_mapper_maps_login_to_db_value(
+    scoped: tuple[PermissionGraph, G.GrantNode],
+) -> None:
+    pg, _ = scoped
+    mapper = PersonMapper(mapping={"00u-alice-okta": "alice"})
+    dec = check_scoped_request(
+        pg, AGENT, "SELECT account FROM revenue", login=_login("00u-alice-okta"), mapper=mapper
+    )
+    assert dec.allowed and dec.person == "alice"
+    assert dec.statements == [("SELECT set_config('rac.person', %s, true)", ("alice",))]
+    # The agent may name either the mapped value or the login subject.
+    for claimed in ("alice", "00u-alice-okta"):
+        ok = check_scoped_request(
+            pg,
+            AGENT,
+            "SELECT account FROM revenue",
+            login=_login("00u-alice-okta"),
+            mapper=mapper,
+            claimed_person=claimed,
+        )
+        assert ok.allowed
+    unmapped = check_scoped_request(
+        pg, AGENT, "SELECT account FROM revenue", login=_login("someone-else"), mapper=mapper
+    )
+    assert unmapped.code == ON_BEHALF_OF_REQUIRED
+
+
+def test_unscoped_grant_no_statements_and_nothing_logged(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "table/notes")
+    before = len(_log_records())
+    dec = check_scoped_request(pg, AGENT, "SELECT * FROM notes", login=_login())
+    assert dec.allowed and dec.code is None
+    assert dec.statements == []
+    assert dec.tables[0].scope is None
+    assert len(_log_records()) == before
+
+
+def test_multi_statement_is_not_understood(scoped: tuple[PermissionGraph, G.GrantNode]) -> None:
+    pg, _ = scoped
+    dec = check_scoped_request(
+        pg, AGENT, "SELECT account FROM revenue; SELECT margin FROM revenue", login=_login()
+    )
+    assert not dec.allowed and dec.code == SQL_NOT_UNDERSTOOD
+    assert _scope_record(dec.decision_id)["code"] == SQL_NOT_UNDERSTOOD
+
+
+def test_columns_only_scope_needs_no_login(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "table/revenue", {"rows": "all", "columns": ["account"]})
+    dec = check_scoped_request(pg, AGENT, "SELECT account FROM revenue")
+    assert dec.allowed and dec.statements == []
+    assert check_scoped_request(pg, AGENT, "SELECT amount FROM revenue").code == COLUMN_NOT_ALLOWED
+
+
+# ── MCP proxy ──────────────────────────────────────────────────────────────
+
+
+class _Server:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, msg: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(msg)
+        return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"ok": True}}
+
+
+class _FakeVerifier:
+    def __init__(self, tokens: dict[str, VerifiedLogin]) -> None:
+        self.tokens = tokens
+
+    def verify(self, token: str) -> VerifiedLogin:
+        from agent_rac.identity import IdentityError
+
+        if token not in self.tokens:
+            raise IdentityError("LOGIN_INVALID", "unknown token")
+        return self.tokens[token]
+
+
+def _sql_call(sql: str, meta: dict[str, Any] | None = None, mid: int = 1) -> dict[str, Any]:
+    params: dict[str, Any] = {"name": "execute_sql", "arguments": {"sql": sql}}
+    if meta is not None:
+        params["_meta"] = meta
+    return {"jsonrpc": "2.0", "id": mid, "method": "tools/call", "params": params}
+
+
+@pytest.fixture
+def proxy_graph(oxigraph_tmp_path: Path) -> PermissionGraph:
+    pg = PermissionGraph()
+    _approve(pg, "table/revenue", UPSELL)
+    _approve(pg, "mcp/db/execute_sql", action="execute")
+    return pg
+
+
+def _proxy(pg: PermissionGraph, server: _Server, **kw: Any) -> McpPolicyProxy:
+    return McpPolicyProxy(
+        pg,
+        server,
+        agent_id=AGENT,
+        server_name="db",
+        login_verifier=_FakeVerifier({"tok-alice": _login("alice")}),
+        **kw,
+    )
+
+
+def test_proxy_no_login_is_refused(proxy_graph: PermissionGraph) -> None:
+    server = _Server()
+    resp = _proxy(proxy_graph, server).handle_message(_sql_call("SELECT account FROM revenue"))
+    assert "error" in resp
+    data = resp["error"]["data"]
+    assert data["code"] == ON_BEHALF_OF_REQUIRED
+    assert data["decision_id"]
+    assert server.calls == []
+    assert _scope_record(data["decision_id"])["code"] == ON_BEHALF_OF_REQUIRED
+
+
+def test_proxy_bad_login_token_is_refused(proxy_graph: PermissionGraph) -> None:
+    server = _Server()
+    resp = _proxy(proxy_graph, server).handle_message(
+        _sql_call("SELECT account FROM revenue", {"rac_login": "forged"})
+    )
+    assert resp["error"]["data"]["code"] == ON_BEHALF_OF_REQUIRED
+    assert server.calls == []
+
+
+def test_proxy_verified_login_is_forwarded(proxy_graph: PermissionGraph) -> None:
+    server = _Server()
+    resp = _proxy(proxy_graph, server).handle_message(
+        _sql_call("SELECT account, amount FROM revenue", {"rac_login": "tok-alice"})
+    )
+    assert "error" not in resp, resp
+    assert resp["result"] == {"ok": True}
+    assert len(server.calls) == 1
+
+
+def test_proxy_on_behalf_of_someone_else_is_mismatch(proxy_graph: PermissionGraph) -> None:
+    # The named person needs their own grants for the table check to pass first.
+    _approve(proxy_graph, "table/revenue", subject="user:mallory")
+    _approve(proxy_graph, "mcp/db/execute_sql", subject="user:mallory", action="execute")
+    server = _Server()
+    resp = _proxy(proxy_graph, server).handle_message(
+        _sql_call(
+            "SELECT account FROM revenue", {"rac_login": "tok-alice", "on_behalf_of": "mallory"}
+        )
+    )
+    assert resp["error"]["data"]["code"] == ON_BEHALF_OF_MISMATCH
+    assert resp["error"]["data"]["decision_id"]
+    assert server.calls == []
+
+
+def test_proxy_hidden_column_is_refused(proxy_graph: PermissionGraph) -> None:
+    server = _Server()
+    resp = _proxy(proxy_graph, server).handle_message(
+        _sql_call("SELECT account, margin FROM revenue", {"rac_login": "tok-alice"})
+    )
+    assert resp["error"]["data"]["code"] == COLUMN_NOT_ALLOWED
+    assert server.calls == []
+
+
+def test_proxy_shadow_mode_forwards(proxy_graph: PermissionGraph) -> None:
+    server = _Server()
+    proxy = _proxy(proxy_graph, server, mode="shadow")
+    resp = proxy.handle_message(_sql_call("SELECT margin FROM revenue"))
+    assert "error" not in resp
+    assert len(server.calls) == 1
+    assert proxy.shadow_denials and proxy.shadow_denials[-1].decision_id
+
+
+# ── db_checks.admin_key_reason ─────────────────────────────────────────────
+
+
+def test_admin_key_reason_service_role_jwt() -> None:
+    token = _fake_jwt({"role": "service_role", "iss": "supabase"})
+    why = admin_key_reason("SUPABASE_KEY", token)
+    assert why == "SUPABASE_KEY holds a Supabase service_role key"
+    assert token not in why
+    assert admin_key_reason("KEY", f'"{token}"') is not None  # quoted
+
+
+def test_admin_key_reason_anon_jwt_not_flagged() -> None:
+    assert admin_key_reason("SUPABASE_ANON_KEY", _fake_jwt({"role": "anon"})) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgres://postgres:pw@db.example.com:5432/app",
+        "postgresql://supabase_admin:pw@db.example.com/app",
+        "postgresql://supabase_admin.abcd:pw@db.example.com/app",
+    ],
+)
+def test_admin_key_reason_admin_db_url(url: str) -> None:
+    why = admin_key_reason("DATABASE_URL", url)
+    assert why is not None and "admin role" in why
+    assert "pw" not in why
+
+
+def test_admin_key_reason_app_user_not_flagged() -> None:
+    assert admin_key_reason("DATABASE_URL", "postgres://app_user:pw@db.example.com/app") is None
+    assert admin_key_reason("API_URL", "https://example.com") is None
+
+
+def test_admin_key_reason_by_name() -> None:
+    why = admin_key_reason("SUPABASE_SERVICE_ROLE_KEY", "opaque-value")
+    assert why == "SUPABASE_SERVICE_ROLE_KEY is named like an admin or service-role key"
+    assert admin_key_reason("SUPABASE_SERVICE_ROLE_KEY", "") is None
+
+
+# ── Scanner ────────────────────────────────────────────────────────────────
+
+
+def test_scanner_reports_admin_key_and_rejects_table_proposals(
+    oxigraph_tmp_path: Path, tmp_path: Path
+) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / ".env").write_text(
-        "SUPABASE_KEY=eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig\nAPP_NAME=x\n"
+    key = _fake_jwt({"role": "service_role", "ref": "abcd"})
+    (proj / ".env").write_text(f"SUPABASE_SERVICE_ROLE_KEY={key}\n", encoding="utf-8")
+    (proj / "report.sql").write_text("SELECT account, amount FROM revenue;\n", encoding="utf-8")
+    pg = PermissionGraph()
+    report = scan_directory(proj, AGENT, graph=pg, created_by="human:test")
+
+    assert report.admin_keys, report
+    joined = "\n".join(report.admin_keys)
+    assert ".env:1" in joined and "SUPABASE_SERVICE_ROLE_KEY" in joined
+    assert key not in joined
+    assert key.split(".")[1] not in joined
+
+    tables = [g for g in report.staged_grants if g.resource == "table/revenue"]
+    assert tables, [g.resource for g in report.staged_grants]
+    for g in tables:
+        assert g.recommendation == "reject"
+        assert any("master key that skips all row rules" in r for r in g.recommendation_reasons)
+    others = [g for g in report.staged_grants if not g.resource.startswith("table/")]
+    assert all(
+        not any("master key" in r for r in g.recommendation_reasons) for g in others
     )
-    pg = PermissionGraph()
-    report = scan_directory(proj, "agent:billing", graph=pg, created_by="human:test")
-    by_res = {f.resource: f for f in report.findings}
-    assert "admin_key" in by_res["secret/SUPABASE_KEY"].flags
-    assert "admin_key" not in by_res["secret/APP_NAME"].flags
-    staged = {g.resource: g for g in report.staged_grants}
-    g = staged["secret/SUPABASE_KEY"]
-    assert g.recommendation == "reject"
-    assert any(ADMIN_KEY_REASON in r for r in g.recommendation_reasons)
 
 
-# ── The request check ─────────────────────────────────────────────────────
+# ── YAML ───────────────────────────────────────────────────────────────────
 
 
-def test_person_scope_needs_a_person(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    r = pg.explain_access("agent:upsell", "read", "table/revenue")
-    assert r.decision == "deny" and r.rule == ON_BEHALF_OF_REQUIRED and r.decision_id
-    r = pg.explain_access("agent:upsell", "read", "table/revenue", on_behalf_of="alice")
-    assert r.decision == "allow"
-    assert r.scope is not None and r.scope["requires_person"] is True
-
-
-def test_columns_not_listed_are_refused(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    ok = pg.explain_access(
-        "agent:upsell", "read", "table/revenue", on_behalf_of="alice", columns=["amount"]
-    )
-    assert ok.decision == "allow"
-    hidden = pg.explain_access(
-        "agent:upsell", "read", "table/revenue", on_behalf_of="alice", columns=["margin"]
-    )
-    assert hidden.decision == "deny" and hidden.rule == COLUMN_NOT_ALLOWED
-    assert "margin" in (hidden.rule_detail or "")
-    star = pg.explain_access(
-        "agent:upsell", "read", "table/revenue", on_behalf_of="alice", columns=["*"]
-    )
-    assert star.decision == "deny" and star.rule == COLUMN_NOT_ALLOWED
-
-
-def test_analytics_agent_needs_no_person(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    _approved(pg, "agent:analytics", "table/revenue", ANALYTICS_SCOPE)
-    r = pg.explain_access("agent:analytics", "read", "table/revenue", columns=["amount", "region"])
-    assert r.decision == "allow"
-
-
-def test_unscoped_grants_keep_working(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    g = _propose(pg, "agent:legacy", "read", "table/revenue")
-    pg.approve_grant(g.grant_id, "human:approver", execution_mode="standing")
-    r = pg.explain_access("agent:legacy", "read", "table/revenue", columns=["*"])
-    assert r.decision == "allow" and r.scope is None
-
-
-def test_refusals_are_in_the_decision_log(
-    oxigraph_tmp_path: Path, _isolated_decision_log: Path
+def test_yaml_import_export_round_trips_data_scope(
+    oxigraph_tmp_path: Path, tmp_path: Path
 ) -> None:
+    yaml_file = tmp_path / "rac.yaml"
+    yaml_file.write_text(
+        """
+version: "0.2"
+namespace: "urn:agent-rac"
+grants:
+  - subject: upsell
+    action: read
+    resource: table/revenue
+    data_scope:
+      rows: person
+      setup: B
+      link:
+        column: account_owner
+      columns: [amount, account]
+  - subject: upsell
+    action: read
+    resource: table/deals
+    data_scope:
+      rows: filter
+      filter: {column: region, op: in, value: [EU, UK]}
+      all_columns: true
+""",
+        encoding="utf-8",
+    )
     pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    r = pg.explain_access("agent:upsell", "read", "table/revenue")
-    lines = (_isolated_decision_log / "decisions.jsonl").read_text().splitlines()
-    rec = json.loads(lines[-1])
-    assert rec["decision_id"] == r.decision_id and rec["rule"] == ON_BEHALF_OF_REQUIRED
-
-
-# ── Integrity and signatures ──────────────────────────────────────────────
-
-
-def test_deleting_the_approved_scope_is_tampering(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    a = _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    node = pyoxigraph.NamedNode(a.iri)
-    for q in list(
-        pg.store.quads_for_pattern(node, pyoxigraph.NamedNode(G.P_APPROVED_ROW_SCOPE), None, _GRAPH)
-    ):
-        pg.store.remove(q)
-    b = pg.get_grant(a.grant_id)
-    assert b is not None and b.tampered
-    r = pg.explain_access("agent:upsell", "read", "table/revenue", on_behalf_of="alice")
-    assert r.decision == "deny"
-
-
-def test_widening_the_scope_breaks_the_signature(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.signing import Ed25519Signer, generate_approver_keypair
-
-    priv_pem, pub_pem, _ = generate_approver_keypair()
-    signer = Ed25519Signer(priv_pem)
-    pg = PermissionGraph(store_path=oxigraph_tmp_path, trusted_approver_keys=pub_pem)
-    a = _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE, signer=signer)
-    assert (
-        pg.explain_access("agent:upsell", "read", "table/revenue", on_behalf_of="alice").decision
-        == "allow"
+    imported = import_yaml_as_proposals(pg, yaml_file, created_by="human:test")
+    assert len(imported) == 2
+    by_res = {g.resource: g for g in imported}
+    assert by_res["table/revenue"].requested_data_scope == DataScope.model_validate(
+        {"rows": "person", "link": {"column": "account_owner"}, "columns": ["account", "amount"]}
     )
-    node = pyoxigraph.NamedNode(a.iri)
-    pred = pyoxigraph.NamedNode(G.P_APPROVED_ROW_SCOPE)
-    for q in list(pg.store.quads_for_pattern(node, pred, None, _GRAPH)):
-        pg.store.remove(q)
-    wide = parse_row_scope({"rows": "all", "columns": ["*"]})
-    assert wide is not None
-    pg.store.add(pyoxigraph.Quad(node, pred, pyoxigraph.Literal(wide.to_json()), _GRAPH))
-    r = pg.explain_access("agent:upsell", "read", "table/revenue", on_behalf_of="alice")
-    assert r.decision == "deny"
 
+    import yaml as _yaml
 
-# ── rac compile writes the row rules ──────────────────────────────────────
-
-
-def test_compile_writes_column_grants_and_row_rules(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.compiler import compile_postgres_grants, expected_row_rules
-
-    pg = PermissionGraph()
-    a = _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    sql = compile_postgres_grants(pg, "agent:upsell", role_name="rac_upsell")
-    assert (
-        'GRANT SELECT ("account", "amount", "renewal_date") ON TABLE "public"."revenue" TO "rac_upsell";'
-        in sql
-    )
-    assert 'GRANT SELECT ON TABLE "public"."revenue"' not in sql
-    assert 'ALTER TABLE "public"."revenue" ENABLE ROW LEVEL SECURITY;' in sql
-    names = expected_row_rules(pg, "agent:upsell")["public.revenue"]
-    assert len(names) == 1 and names[0].startswith("rac_")
-    assert (
-        f'CREATE POLICY "{names[0]}" ON "public"."revenue" AS PERMISSIVE FOR SELECT TO "rac_upsell" '
-        "USING (\"account_owner\"::text = current_setting('rac.on_behalf_of', true));"
-    ) in sql
-    assert a.grant_id.replace("-", "")[:16] in names[0]
-
-
-def test_compile_link_table_filter_and_setup_a(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.compiler import compile_postgres_grants, expected_row_rules
-
-    pg = PermissionGraph()
-    _approved(
-        pg,
-        "agent:x",
-        "table/accounts",
-        {
-            "rows": "person",
-            "person_source": "link_table",
-            "link_table": "account_team",
-            "link_row_column": "account_id",
-            "link_person_column": "member",
-            "row_key_column": "id",
-            "columns": ["*"],
-        },
-    )
-    _approved(
-        pg,
-        "agent:x",
-        "table/revenue",
-        {
-            "rows": "filter",
-            "filter_column": "region",
-            "filter_values": ["EU", "O'Brien"],
-            "columns": ["amount"],
-        },
-    )
-    _approved(
-        pg,
-        "agent:x",
-        "table/tickets",
-        {"rows": "person", "person_source": "database_users", "columns": ["status"]},
-    )
-    sql = compile_postgres_grants(pg, "agent:x", role_name="rac_x")
-    assert (
-        'EXISTS (SELECT 1 FROM "account_team" rac_link WHERE rac_link."account_id" = "public"."accounts"."id"'
-        in sql
-    )
-    assert "\"region\"::text IN ('EU', 'O''Brien')" in sql
-    assert 'GRANT SELECT ON TABLE "public"."accounts" TO "rac_x";' in sql  # '*' = every column
-    assert "rows decided by the database's own per-user rules" in sql
-    assert expected_row_rules(pg, "agent:x")["public.tickets"] == []
-
-
-def test_unscoped_grant_on_a_scoped_table_keeps_all_rows(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.compiler import compile_postgres_grants
-
-    pg = PermissionGraph()
-    _approved(pg, "agent:y", "table/revenue", UPSELL_SCOPE)
-    g = _propose(pg, "agent:y", "write", "table/revenue")
-    pg.approve_grant(g.grant_id, "human:approver", execution_mode="standing")
-    sql = compile_postgres_grants(pg, "agent:y", role_name="rac_y")
-    assert 'FOR ALL TO "rac_y" USING (true) WITH CHECK (true);' in sql
-    assert 'GRANT SELECT, INSERT, UPDATE ON TABLE "public"."revenue" TO "rac_y";' in sql
-
-
-# ── The guard reads the columns of a query ────────────────────────────────
-
-
-def test_parse_sql_columns() -> None:
-    from agent_rac.guard import parse_sql_columns
-
-    assert parse_sql_columns("SELECT amount FROM revenue") == {"table/revenue": ["amount"]}
-    assert parse_sql_columns("SELECT * FROM revenue") == {"table/revenue": ["*"]}
-    assert parse_sql_columns("SELECT row_to_json(r) FROM revenue r") == {"table/revenue": ["*"]}
-    assert parse_sql_columns("INSERT INTO revenue VALUES (1)") == {"table/revenue": ["*"]}
-    assert parse_sql_columns("UPDATE revenue SET amount = 1 WHERE account = 2") == {
-        "table/revenue": ["account", "amount"]
+    exported = _yaml.safe_load(export_graph_to_yaml(pg))
+    scopes = {g["resource"]: g["data_scope"] for g in exported["grants"]}
+    assert scopes["table/revenue"] == {
+        "rows": "person",
+        "setup": "B",
+        "link": {"column": "account_owner", "row_key": "id"},
+        "columns": ["account", "amount"],
     }
-    # A renamed column is still read from the table.
-    cte = parse_sql_columns("WITH x AS (SELECT margin AS m FROM revenue) SELECT m FROM x")
-    assert "margin" in cte["table/revenue"]
-    joined = parse_sql_columns(
-        "SELECT r.amount, a.name FROM revenue r JOIN accounts a ON a.id = r.account"
-    )
-    assert joined == {"table/accounts": ["id", "name"], "table/revenue": ["account", "amount"]}
+    assert scopes["table/deals"]["filter"] == {"column": "region", "op": "in", "value": ["EU", "UK"]}
 
-
-def test_guard_refuses_hidden_columns_and_claimed_person(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.guard import AccessDeniedError, RacGuard, extract_sql_resource
-
-    pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    rac = RacGuard(pg, "agent:upsell", on_behalf_of="alice")
-
-    @rac.guard(extractor=extract_sql_resource("query"))
-    def run(query: str, on_behalf_of: str | None = None) -> str:
-        return "ran"
-
-    assert run("SELECT account, amount FROM revenue") == "ran"
-    with pytest.raises(AccessDeniedError) as e1:
-        run("SELECT margin FROM revenue")
-    assert e1.value.decision_id
-    with pytest.raises(AccessDeniedError, match="ON_BEHALF_OF_MISMATCH") as e2:
-        run("SELECT amount FROM revenue", on_behalf_of="ceo")
-    assert e2.value.decision_id
-
-    nobody = RacGuard(pg, "agent:upsell")
-
-    @nobody.guard(extractor=extract_sql_resource("query"))
-    def run2(query: str) -> str:
-        return "ran"
-
-    with pytest.raises(AccessDeniedError):
-        run2("SELECT amount FROM revenue")
-    last = pg.explain_access("agent:upsell", "read", "table/revenue")
-    assert last.rule == ON_BEHALF_OF_REQUIRED
-
-
-# ── The database session helper ───────────────────────────────────────────
-
-
-class FakeCursor:
-    """Answers the catalog queries ``prepare_session`` runs."""
-
-    def __init__(
-        self, *, superuser: bool = False, rls: bool = True, policies: list[str] | None = None
-    ) -> None:
-        self.superuser = superuser
-        self.rls = rls
-        self.policies = policies or []
-        self.executed: list[tuple[str, Any]] = []
-        self._rows: list[tuple[Any, ...]] = []
-
-    def execute(self, sql: str, params: Any = None) -> None:
-        self.executed.append((sql, params))
-        if "FROM pg_roles" in sql:
-            self._rows = [("agent_role", self.superuser)]
-        elif "relrowsecurity" in sql:
-            self._rows = [(self.rls,)]
-        elif "FROM pg_policies" in sql:
-            self._rows = [(p,) for p in self.policies]
-        else:
-            self._rows = [("",)]
-
-    def fetchone(self) -> Any:
-        return self._rows[0] if self._rows else None
-
-    def fetchall(self) -> list[Any]:
-        return list(self._rows)
-
-
-def test_session_refuses_admin_connection(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.pg_session import ScopeRefusedError, prepare_session
-    from agent_rac.row_scope import PRIVILEGED_CONNECTION
-
-    pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    with pytest.raises(ScopeRefusedError) as e:
-        prepare_session(FakeCursor(superuser=True), pg, "agent:upsell", on_behalf_of="alice")
-    assert e.value.code == PRIVILEGED_CONNECTION and e.value.decision_id
-
-
-def test_session_refuses_missing_or_stale_rules(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.compiler import expected_row_rules
-    from agent_rac.pg_session import ScopeRefusedError, prepare_session
-    from agent_rac.row_scope import ROW_SCOPE_NOT_ENFORCED
-
-    pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    names = expected_row_rules(pg, "agent:upsell")["public.revenue"]
-    with pytest.raises(ScopeRefusedError) as e1:
-        prepare_session(
-            FakeCursor(rls=False, policies=names), pg, "agent:upsell", on_behalf_of="alice"
-        )
-    assert e1.value.code == ROW_SCOPE_NOT_ENFORCED
-    with pytest.raises(ScopeRefusedError) as e2:
-        prepare_session(
-            FakeCursor(policies=["rac_old_rule"]), pg, "agent:upsell", on_behalf_of="alice"
-        )
-    assert e2.value.code == ROW_SCOPE_NOT_ENFORCED and "out of date" in str(e2.value)
-    with pytest.raises(ScopeRefusedError) as e3:
-        prepare_session(FakeCursor(policies=names), pg, "agent:upsell", on_behalf_of=None)
-    assert e3.value.code == ON_BEHALF_OF_REQUIRED
-
-
-def test_session_sets_the_person(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.compiler import expected_row_rules
-    from agent_rac.pg_session import prepare_session
-
-    pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    cur = FakeCursor(policies=expected_row_rules(pg, "agent:upsell")["public.revenue"])
-    prepare_session(cur, pg, "agent:upsell", on_behalf_of="alice", tables=["table/revenue"])
-    assert cur.executed[-1] == ("SELECT set_config(%s, %s, true)", ("rac.on_behalf_of", "alice"))
-
-
-# ── Verified company logins ───────────────────────────────────────────────
-
-
-def _hs256(claims: dict[str, Any], secret: bytes = b"s3cret", alg: str = "HS256") -> str:
-    import base64
-    import hashlib
-    import hmac
-
-    def b64(b: bytes) -> str:
-        return base64.urlsafe_b64encode(b).decode().rstrip("=")
-
-    h = b64(json.dumps({"alg": alg, "typ": "JWT"}).encode())
-    p = b64(json.dumps(claims).encode())
-    sig = b64(hmac.new(secret, f"{h}.{p}".encode(), hashlib.sha256).digest())
-    return f"{h}.{p}.{sig}"
-
-
-def _claims(**kw: Any) -> dict[str, Any]:
-    import time
-
-    base = {
-        "iss": "https://login.example.com",
-        "aud": "agent-rac",
-        "exp": int(time.time()) + 300,
-        "email": "alice@example.com",
+    # Re-import of the export gives the same scopes.
+    again = tmp_path / "again.yaml"
+    export_graph_to_yaml(pg, again)
+    pg2 = PermissionGraph(store_path=tmp_path / "store2")
+    re_imported = import_yaml_as_proposals(pg2, again, created_by="human:test")
+    assert {g.resource: g.requested_data_scope for g in re_imported} == {
+        g.resource: g.requested_data_scope for g in imported
     }
-    base.update(kw)
-    return base
+
+    # After approval the export shows the approved scope.
+    pg.approve_grant(by_res["table/revenue"].grant_id, "human:alice", execution_mode="standing")
+    exported2 = _yaml.safe_load(export_graph_to_yaml(pg))
+    rev = next(g for g in exported2["grants"] if g["resource"] == "table/revenue")
+    assert rev["status"] == "approved"
+    assert rev["data_scope"]["link"] == {"column": "account_owner", "row_key": "id"}
 
 
-def test_oidc_hs256_and_claim_checks() -> None:
-    from agent_rac.identity import LoginNotVerifiedError, OidcLoginVerifier
+def test_all_columns_must_be_chosen_on_purpose() -> None:
+    with pytest.raises(ValueError, match="choose all columns on purpose"):
+        DataScope(rows="all")
+    with pytest.raises(ValueError, match="not both"):
+        DataScope(rows="all", columns=["id"], all_columns=True)
+    assert DataScope(rows="all", all_columns=True).allows_column("anything")
 
-    v = OidcLoginVerifier(
-        issuer="https://login.example.com",
-        audience="agent-rac",
-        jwks={"keys": []},
-        hs256_secret="s3cret",
+
+def test_whole_table_proposal_is_flagged_for_review() -> None:
+    from agent_rac.screening import assess_proposal
+
+    rec, why = assess_proposal("agent:x", "read", "table/orders")
+    assert rec == "review"
+    assert any("Whole table: every row and every column" in r for r in why)
+    _rec2, why2 = assess_proposal(
+        "agent:x", "read", "table/orders", data_scope=DataScope(columns=["id"])
     )
-    assert v.person(_hs256(_claims())) == "alice@example.com"
-    for bad in (
-        _hs256(_claims(), secret=b"wrong"),
-        _hs256(_claims(iss="https://evil.example.com")),
-        _hs256(_claims(aud="other-app")),
-        _hs256(_claims(exp=1)),
-        _hs256(_claims(), alg="none"),
-        "not-a-token",
-    ):
-        with pytest.raises(LoginNotVerifiedError):
-            v.person(bad)
-    mapped = OidcLoginVerifier(
-        issuer="https://login.example.com",
-        audience="agent-rac",
-        jwks={"keys": []},
-        hs256_secret="s3cret",
-        person_map={"alice@example.com": "42"},
-    )
-    assert mapped.person(_hs256(_claims())) == "42"
-    with pytest.raises(LoginNotVerifiedError, match="no match"):
-        mapped.person(_hs256(_claims(email="bob@example.com")))
-
-
-def test_oidc_rs256_with_discovered_keys() -> None:
-    import base64
-
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.asymmetric import padding, rsa
-
-    from agent_rac.identity import LoginNotVerifiedError, OidcLoginVerifier
-
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    nums = key.public_key().public_numbers()
-
-    def b64(b: bytes) -> str:
-        return base64.urlsafe_b64encode(b).decode().rstrip("=")
-
-    def b64int(i: int) -> str:
-        return b64(i.to_bytes((i.bit_length() + 7) // 8, "big"))
-
-    jwk = {
-        "kty": "RSA",
-        "kid": "k1",
-        "alg": "RS256",
-        "use": "sig",
-        "n": b64int(nums.n),
-        "e": b64int(nums.e),
-    }
-    h = b64(json.dumps({"alg": "RS256", "kid": "k1"}).encode())
-    p = b64(json.dumps(_claims()).encode())
-    sig = b64(key.sign(f"{h}.{p}".encode(), padding.PKCS1v15(), hashes.SHA256()))
-    token = f"{h}.{p}.{sig}"
-    fetched: list[str] = []
-
-    def fetch(url: str) -> Any:
-        fetched.append(url)
-        if url.endswith("/.well-known/openid-configuration"):
-            return {
-                "issuer": "https://login.example.com",
-                "jwks_uri": "https://login.example.com/keys",
-            }
-        return {"keys": [jwk]}
-
-    v = OidcLoginVerifier(issuer="https://login.example.com", audience="agent-rac", fetch=fetch)
-    assert v.person(token) == "alice@example.com"
-    assert fetched == [
-        "https://login.example.com/.well-known/openid-configuration",
-        "https://login.example.com/keys",
-    ]
-    with pytest.raises(LoginNotVerifiedError):
-        v.person(token[:-4] + "AAAA")
-    # HS256 is refused when no shared secret is configured (no algorithm confusion).
-    with pytest.raises(LoginNotVerifiedError, match="shared secret"):
-        v.person(_hs256(_claims()))
-
-
-def test_guard_with_login_verifier(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.guard import AccessDeniedError, RacGuard, extract_sql_resource
-    from agent_rac.identity import OidcLoginVerifier
-
-    pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    v = OidcLoginVerifier(
-        issuer="https://login.example.com",
-        audience="agent-rac",
-        jwks={"keys": []},
-        hs256_secret="s3cret",
-    )
-    rac = RacGuard(pg, "agent:upsell", on_behalf_of=v.resolver("login_token"))
-
-    @rac.guard(extractor=extract_sql_resource("query"))
-    def run(query: str, login_token: str = "") -> str:
-        return "ran"
-
-    assert run("SELECT amount FROM revenue", login_token=_hs256(_claims())) == "ran"
-    with pytest.raises(AccessDeniedError, match="LOGIN_NOT_VERIFIED") as e:
-        run("SELECT amount FROM revenue", login_token=_hs256(_claims(), secret=b"forged"))
-    assert e.value.decision_id
-
-
-def test_proxy_refuses_claimed_or_unverified_person(oxigraph_tmp_path: Path) -> None:
-    from agent_rac.identity import OidcLoginVerifier
-    from agent_rac.mcp_proxy import McpPolicyProxy
-
-    pg = PermissionGraph()
-    _approved(pg, "agent:upsell", "table/revenue", UPSELL_SCOPE)
-    g = _propose(pg, "agent:upsell", "execute", "mcp/db/query")
-    pg.approve_grant(g.grant_id, "human:approver", execution_mode="standing")
-    # The existing delegation rule: the person must also be allowed to use the tool.
-    u = _propose(pg, "user:alice@example.com", "execute", "mcp/db/query")
-    pg.approve_grant(u.grant_id, "human:approver", execution_mode="standing")
-    v = OidcLoginVerifier(
-        issuer="https://login.example.com",
-        audience="agent-rac",
-        jwks={"keys": []},
-        hs256_secret="s3cret",
-    )
-    upstream = lambda msg: {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"ok": True}}
-
-    def call(proxy: McpPolicyProxy, sql: str, meta: dict[str, Any]) -> dict[str, Any]:
-        return proxy.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "query", "arguments": {"sql": sql}, "_meta": meta},
-            }
-        )
-
-    proxy = McpPolicyProxy(pg, upstream, "agent:upsell", server_name="db", login_verifier=v)
-    ok = call(proxy, "SELECT amount FROM revenue", {"rac_login": _hs256(_claims())})
-    assert "result" in ok, ok
-    hidden = call(proxy, "SELECT margin FROM revenue", {"rac_login": _hs256(_claims())})
-    assert "error" in hidden
-    mismatch = call(
-        proxy, "SELECT amount FROM revenue", {"rac_login": _hs256(_claims()), "on_behalf_of": "ceo"}
-    )
-    assert mismatch["error"]["data"]["reason"] == "ON_BEHALF_OF_MISMATCH"
-    assert mismatch["error"]["data"]["decision_id"]
-    unverified = call(proxy, "SELECT amount FROM revenue", {"on_behalf_of": "alice"})
-    assert unverified["error"]["data"]["reason"] == "LOGIN_NOT_VERIFIED"
-
-    legacy = McpPolicyProxy(pg, upstream, "agent:upsell", server_name="db")
-    claimed = call(legacy, "SELECT amount FROM revenue", {"on_behalf_of": "alice"})
-    assert "error" in claimed  # a claimed person never picks whose rows are seen
-
-
-# ── Dashboard: scope in plain words and the link picker ───────────────────
-
-
-def test_dashboard_shows_scope_and_requires_a_row_link(oxigraph_tmp_path: Path) -> None:
-    import threading
-
-    import httpx
-
-    from agent_rac.ui_server import create_ui_server
-
-    graph = PermissionGraph(store_path=oxigraph_tmp_path)
-    server = create_ui_server(graph, host="127.0.0.1", port=0, approver_id="human:alice")
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        with httpx.Client(
-            base_url=f"http://127.0.0.1:{server.server_address[1]}",
-            headers={"X-RAC-Token": server.auth_token},
-            timeout=5.0,
-        ) as client:
-            g = _propose(
-                graph,
-                "agent:upsell",
-                "read",
-                "table/revenue",
-                row_scope={"rows": "person", "columns": ["amount"]},
-            )
-            listed = [
-                x for x in client.get("/api/grants").json()["grants"] if x["grant_id"] == g.grant_id
-            ]
-            assert listed and listed[0]["scope_complete"] is False
-            assert "only rows of the person" in listed[0]["scope_in_words"]
-            blocked = client.post(
-                f"/api/grants/{g.grant_id}/approve",
-                json={"execution_mode": "standing", "acknowledge_recommendation": True},
-            )
-            assert blocked.status_code >= 400
-            ok = client.post(
-                f"/api/grants/{g.grant_id}/approve",
-                json={
-                    "execution_mode": "standing",
-                    "acknowledge_recommendation": True,
-                    "row_scope": {
-                        "rows": "person",
-                        "person_source": "column",
-                        "person_column": "account_owner",
-                        "columns": ["amount"],
-                    },
-                },
-            )
-            assert ok.status_code == 200, ok.text
-            assert "matched on account_owner" in ok.json()["scope_in_words"]
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
+    assert not any("Whole table" in r for r in why2)
