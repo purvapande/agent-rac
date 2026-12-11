@@ -996,6 +996,11 @@ def test_agent_request_on_permission_store_is_denied_and_not_queued(
     ]
     assert len(refused) == 3
     assert all(r["code"] == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM for r in refused)
+    # Each refusal has its own decision ID that a person can look up.
+    assert exc.value.decision_id and exc.value.decision_id in str(exc.value)
+    assert refused[-1]["decision_id"] == exc.value.decision_id
+    found = dl.search_records(pg.decision_log, decision_id=exc.value.decision_id)
+    assert found and found[0]["code"] == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM
 
 
 def test_proxy_auto_propose_on_permission_store_is_denied_and_not_queued(

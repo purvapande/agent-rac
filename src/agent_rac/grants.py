@@ -146,9 +146,10 @@ def resolve_proposer(graph: Any, default: str) -> str:
 class ProposalRefusedError(ValueError):
     """A proposal was refused outright and never reached the review queue."""
 
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
+    def __init__(self, code: str, message: str, decision_id: str | None = None) -> None:
+        super().__init__(f"{message} (decision {decision_id})" if decision_id else message)
         self.code = code
+        self.decision_id = decision_id
 
 
 class GrantNode(BaseModel):
@@ -1259,13 +1260,21 @@ class GrantStore:
         resource: str,
         proposer: str,
     ) -> None:
-        """Log a refused proposal and raise. Nothing is written to the review queue."""
+        """Log a refused proposal and raise. Nothing is written to the review queue.
+
+        The refusal gets its own decision ID, so a person can look it up with
+        ``rac decision <id>`` or in the dashboard.
+        """
+        from .decision_log import new_decision_id
+
+        decision_id = new_decision_id()
         log = getattr(self._graph, "decision_log", None)
         if log is not None:
             log.write(
                 {
                     "record_version": 1,
                     "record_type": "proposal",
+                    "decision_id": decision_id,
                     "timestamp": _utcnow().isoformat(),
                     "agent_id": subject,
                     "action": action,
@@ -1276,7 +1285,7 @@ class GrantStore:
                     "detail": message[:500],
                 }
             )
-        raise ProposalRefusedError(code, message)
+        raise ProposalRefusedError(code, message, decision_id=decision_id)
 
     def approve_grant(
         self,
