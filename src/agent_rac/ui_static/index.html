@@ -688,6 +688,31 @@
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
+    // Show a stored UTC time in the viewer's local time, with the zone offset.
+    // The raw stored value stays in the hover title. Returns escaped HTML.
+    function fmtTime(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return esc(iso);
+      const p = n => String(n).padStart(2, '0');
+      const off = -d.getTimezoneOffset();
+      const zone = 'UTC' + (off >= 0 ? '+' : '-') + Math.floor(Math.abs(off) / 60) + (Math.abs(off) % 60 ? ':' + p(Math.abs(off) % 60) : '');
+      const txt = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())} (${zone})`;
+      return `<span title="${esc(iso)}">${esc(txt)}</span>`;
+    }
+
+    // "3h 12m" style age since a stored UTC time, for items still waiting.
+    function ageSince(iso) {
+      const d = new Date(iso);
+      if (!iso || isNaN(d.getTime())) return '';
+      const m = Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000));
+      if (m < 1) return 'under a minute';
+      if (m < 60) return `${m}m`;
+      const h = Math.floor(m / 60);
+      if (h < 48) return `${h}h ${m % 60}m`;
+      return `${Math.floor(h / 24)}d ${h % 24}h`;
+    }
+
     // Approval form default: Require Human Approval for write and above, for every
     // execute on mcp/ or api/ (and their tool/http/endpoint aliases), for high/critical
     // risk, and for any action the UI does not recognise (fail closed).
@@ -844,7 +869,7 @@
             </div>
             <div class="grant-sub">
               ${g.reasoning ? `<div>${esc(g.reasoning)}</div>` : ''}
-              <div>Proposed by <code>${esc(g.proposed_by)}</code> · Start: <code>${esc(g.effective_from || 'Immediate')}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
+              <div>Requested: <code>${fmtTime(g.proposed_at)}</code> (waiting ${esc(ageSince(g.proposed_at))}) · Proposed by <code>${esc(g.proposed_by)}</code> · Start: <code>${g.effective_from ? fmtTime(g.effective_from) : 'Immediate'}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
               ${recBanner}
             </div>
           </div>
@@ -892,9 +917,10 @@
               <span class="mono-pill">${esc(g.resource)}</span>
             </div>
             <div class="grant-sub">
-              Approved by <code>${esc(g.approved_by || '-')}</code>
-              · From: <code>${esc(g.effective_from || '-')}</code>
-              · Until: <code>${esc(g.effective_until || 'Indefinite')}</code>
+              Requested: <code>${fmtTime(g.proposed_at)}</code>
+              · Approved: <code>${fmtTime(g.approved_at)}</code> by <code>${esc(g.approved_by || '-')}</code>
+              · From: <code>${fmtTime(g.effective_from)}</code>
+              · Until: <code>${g.effective_until ? fmtTime(g.effective_until) : 'Indefinite'}</code>
             </div>
           </div>
           <div class="grant-actions">
@@ -926,10 +952,10 @@
               <span class="mono-pill">${esc(g.resource)}</span>
             </div>
             <div class="grant-sub">
-              Proposed: <code>${esc(g.proposed_at)}</code>
-              ${g.approved_at ? ` · Approved: <code>${esc(g.approved_at)}</code>` : ''}
-              ${g.revoked_at ? ` · Revoked: <code>${esc(g.revoked_at)}</code>` : ''}
-              ${g.rejected_at ? ` · Rejected: <code>${esc(g.rejected_at)}</code>` : ''}
+              Requested: <code>${fmtTime(g.proposed_at)}</code>
+              ${g.approved_at ? ` · Approved: <code>${fmtTime(g.approved_at)}</code>` : ''}
+              ${g.revoked_at ? ` · Revoked: <code>${fmtTime(g.revoked_at)}</code>` : ''}
+              ${g.rejected_at ? ` · Rejected: <code>${fmtTime(g.rejected_at)}</code>` : ''}
             </div>
           </div>
           <div class="grant-actions">
@@ -1136,7 +1162,7 @@
                 <span class="badge ${esc(g.status)}">${esc(g.status)}</span>
                 <span class="mono-pill">${esc(g.action)} ${esc(g.resource)}</span>
               </div>
-              <div class="grant-sub">ID: <code>${esc(g.grant_id)}</code> · Proposed: <code>${esc(g.proposed_at)}</code></div>
+              <div class="grant-sub">ID: <code>${esc(g.grant_id)}</code> · Requested: <code>${fmtTime(g.proposed_at)}</code>${g.approved_at ? ` · Approved: <code>${fmtTime(g.approved_at)}</code>` : ''}</div>
             </div>
           </div>
         `).join('');
@@ -1193,7 +1219,7 @@
       const parts = [];
       parts.push(`<div><span style="color:${decisionColor(r.decision)};font-weight:700;">${esc(String(r.decision).toUpperCase())}</span>
         &nbsp;<code>${esc(r.decision_id)}</code>${r._in_spool ? ' <span style="color:var(--amber)">(still in backup file)</span>' : ''}</div>`);
-      parts.push(`<div style="font-size:13px;margin:4px 0;">${esc(r.agent_id)}${r.on_behalf_of ? ' acting for ' + esc(r.on_behalf_of) : ''} asked to <b>${esc(r.action)}</b> <code>${esc(r.resource)}</code> at ${esc(r.timestamp)}. Decided by: ${esc(r.decided_by)}.</div>`);
+      parts.push(`<div style="font-size:13px;margin:4px 0;">${esc(r.agent_id)}${r.on_behalf_of ? ' acting for ' + esc(r.on_behalf_of) : ''} asked to <b>${esc(r.action)}</b> <code>${esc(r.resource)}</code> at ${fmtTime(r.timestamp)}. Decided by: ${esc(r.decided_by)}.</div>`);
       if (r.rule) {
         parts.push(`<div style="font-size:13px;"><b>Stopped by rule ${esc(r.rule)}</b>: ${esc(decisionDescriptions[r.rule] || '')}<br><span style="color:var(--muted)">${esc(r.rule_detail || '')}</span></div>`);
       }
@@ -1233,7 +1259,7 @@
         list.innerHTML = `<table style="width:100%;font-size:12px;"><thead><tr>
             <th align="left">Time</th><th align="left">Outcome</th><th align="left">Agent</th><th align="left">Request</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
           recs.map(r => `<tr>
-            <td>${esc(r.timestamp)}</td>
+            <td>${fmtTime(r.timestamp)}</td>
             <td style="color:${decisionColor(r.decision)};font-weight:600;">${esc(r.decision)}</td>
             <td>${esc(r.agent_id)}</td>
             <td>${esc(r.action)} <code>${esc(r.resource)}</code></td>
