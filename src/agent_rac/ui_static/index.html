@@ -386,6 +386,7 @@
       <button class="tab-btn" data-tab="tree" data-action="switchTab" data-arg="tree">Resource Tree</button>
       <button class="tab-btn" data-tab="history" data-action="switchTab" data-arg="history">History &amp; Time-Travel</button>
       <button class="tab-btn" data-tab="decisions" data-action="switchTab" data-arg="decisions">Decisions</button>
+      <button class="tab-btn" data-tab="activity" data-action="switchTab" data-arg="activity">Agent Activity</button>
     </div>
 
     <!-- Approval Queue -->
@@ -492,6 +493,55 @@
         </div>
         <div id="dec-detail"></div>
         <div id="dec-list"></div>
+      </div>
+    </section>
+    <!-- Agent activity: one agent's decisions, plus the telemetry coverage scan -->
+    <section id="tab-activity" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <strong>Agent Activity</strong>
+            <div style="font-size:12px;color:var(--muted);">Everything Agent RAC decided for one agent, and a check of its traces for tool calls Agent RAC never saw.</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <select id="act-agent" data-change-action="loadActivity" style="min-width:240px;">
+              <option value="">Choose an agent...</option>
+            </select>
+            <button class="sm" data-action="loadAgents">Refresh</button>
+          </div>
+        </div>
+        <div id="act-summary" style="font-size:13px;margin-bottom:10px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <strong>Telemetry Scan</strong>
+            <div style="font-size:12px;color:var(--muted);">Upload this agent's OpenTelemetry trace export (OTLP JSON). Each tool call in it is matched to an Agent RAC decision. The file is read in memory and not stored.</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+          <input id="tel-file" type="file" accept=".json,.jsonl,application/json" />
+          <label style="font-size:12px;color:var(--muted);">Clock tolerance (s)
+            <input id="tel-skew" type="number" min="0" max="60" step="0.5" value="2" style="width:70px;" />
+          </label>
+          <button class="sm primary" data-action="runTelemetryScan">Run telemetry scan</button>
+        </div>
+        <div id="tel-result"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <strong>Activity Log</strong>
+          <select id="act-decision" data-change-action="loadActivity">
+            <option value="">All outcomes</option>
+            <option value="deny">deny</option>
+            <option value="approval_required">approval_required</option>
+            <option value="allow">allow</option>
+          </select>
+        </div>
+        <div id="act-detail"></div>
+        <div id="act-list"></div>
       </div>
     </section>
   </main>
@@ -805,7 +855,7 @@
 
     function switchTab(tab) {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-      ['queue', 'active', 'tree', 'history', 'decisions'].forEach(t => {
+      ['queue', 'active', 'tree', 'history', 'decisions', 'activity'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
       });
       if (tab === 'tree') {
@@ -813,6 +863,9 @@
       }
       if (tab === 'decisions') {
         loadDecisions();
+      }
+      if (tab === 'activity') {
+        loadAgents();
       }
     }
 
@@ -1792,6 +1845,176 @@
       }
     }
 
+    // Agent activity and telemetry scan
+    async function loadAgents() {
+      try {
+        const data = await api('/api/agents');
+        const sel = document.getElementById('act-agent');
+        const current = sel.value;
+        sel.innerHTML = '<option value="">Choose an agent...</option>' +
+          (data.agents || []).map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
+        if (current && (data.agents || []).includes(current)) sel.value = current;
+        await loadActivity();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function loadActivity() {
+      const agent = document.getElementById('act-agent').value;
+      const summary = document.getElementById('act-summary');
+      const list = document.getElementById('act-list');
+      document.getElementById('act-detail').innerHTML = '';
+      if (!agent) {
+        summary.innerHTML = '<span style="color:var(--muted)">Choose an agent to see its activity.</span>';
+        list.innerHTML = '';
+        return;
+      }
+      const outcome = document.getElementById('act-decision').value;
+      const qs = new URLSearchParams({ agent, limit: '2000' });
+      try {
+        const data = await api(`/api/decisions?${qs.toString()}`);
+        decisionDescriptions = data.descriptions || decisionDescriptions;
+        const all = data.decisions || [];
+        const counts = { allow: 0, approval_required: 0, deny: 0 };
+        all.forEach(r => { if (r.decision in counts) counts[r.decision] += 1; });
+        const grants = allGrants.filter(g => g.subject === agent);
+        const active = grants.filter(g => g.status === 'approved').length;
+        const pending = grants.filter(g => g.status === 'proposed').length;
+        summary.innerHTML = `<b>${esc(agent)}</b> &middot; ${active} active grant(s), ${pending} waiting for approval &middot; `
+          + `last ${all.length} decision(s): <span style="color:var(--green)">${counts.allow} allowed</span>, `
+          + `<span style="color:var(--amber)">${counts.approval_required} needed approval</span>, `
+          + `<span style="color:var(--red)">${counts.deny} denied</span>`
+          + (data.log_verified ? '' : ` &middot; <span style="color:var(--red)">Log integrity FAILED: ${esc(data.log_error || '')}</span>`);
+        const recs = outcome ? all.filter(r => r.decision === outcome) : all;
+        if (!recs.length) {
+          list.innerHTML = '<div class="empty-state"><p>No decisions recorded for this agent.</p></div>';
+          return;
+        }
+        list.innerHTML = `<table style="width:100%;font-size:12px;"><thead><tr>
+            <th align="left">Time</th><th align="left">Outcome</th><th align="left">Request</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
+          recs.slice(0, 500).map(r => `<tr>
+            <td>${fmtTime(r.timestamp)}</td>
+            <td style="color:${decisionColor(r.decision)};font-weight:600;">${esc(r.decision)}</td>
+            <td>${esc(r.action)} <code>${esc(r.resource)}</code></td>
+            <td><code>${esc(decisionCodes(r).join(', '))}</code></td>
+            <td><button class="sm" data-action="showActivityDecision" data-arg="${esc(r.decision_id)}">Why?</button></td></tr>`).join('')
+        }</tbody></table>`;
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function showActivityDecision(id) {
+      try {
+        const data = await api(`/api/decisions/${encodeURIComponent(id)}`);
+        decisionDescriptions = data.descriptions || decisionDescriptions;
+        const dec = (data.records || []).find(r => r.record_type === 'decision');
+        document.getElementById('act-detail').innerHTML = dec ? renderDecisionRecord(dec) : '';
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    let telemetryReport = null;
+
+    async function runTelemetryScan() {
+      const agent = document.getElementById('act-agent').value;
+      const file = document.getElementById('tel-file').files[0];
+      const out = document.getElementById('tel-result');
+      if (!agent) { showBanner('Choose an agent first.', 'warn'); return; }
+      if (!file) { showBanner('Choose a trace file to upload.', 'warn'); return; }
+      const skew = document.getElementById('tel-skew').value || '2';
+      out.innerHTML = '<span style="color:var(--muted)">Scanning...</span>';
+      try {
+        const qs = new URLSearchParams({ agent, skew });
+        telemetryReport = await api(`/api/telemetry/scan?${qs.toString()}`, { method: 'POST', body: file });
+        renderTelemetryReport();
+      } catch (err) {
+        out.innerHTML = '';
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function renderTelemetryReport() {
+      const r = telemetryReport;
+      const out = document.getElementById('tel-result');
+      if (!r) { out.innerHTML = ''; return; }
+      const s = r.summary || {};
+      const parts = [];
+      const conf = s.checked_by_confidence || {};
+      const confTxt = Object.keys(conf).length
+        ? ' (' + Object.entries(conf).map(([k, v]) => `${v} by ${esc(k)}`).join(', ') + ')'
+        : '';
+      const color = s.unguarded_calls ? 'var(--red)' : 'var(--green)';
+      parts.push(`<div style="font-size:14px;font-weight:600;color:${color};">${s.checked_calls || 0} of ${s.observed_calls || 0} observed tool call(s) were checked by Agent RAC; ${s.unguarded_calls || 0} were not.</div>`);
+      parts.push(`<div style="font-size:12px;color:var(--muted);margin:4px 0 8px;">Window ${fmtTime(s.window_start)} to ${fmtTime(s.window_end)} &middot; matched${confTxt} &middot; ${s.decisions_in_window || 0} decision(s) in window`
+        + (s.other_agent_calls ? ` &middot; ${s.other_agent_calls} call(s) from other agents ignored` : '')
+        + ` &middot; ${(r.parse || {}).spans_read || 0} span(s) read, formats: ${esc(((r.parse || {}).conventions || []).join(', ') || 'none')}</div>`);
+      const notes = [...((r.parse || {}).warnings || []), ...(r.caveats || [])];
+      if (!r.log_verified) notes.unshift(`Decision log integrity FAILED: ${r.log_error || ''}. Matches may be wrong.`);
+      if (notes.length) {
+        parts.push(`<ul style="font-size:12px;color:var(--amber);margin:0 0 10px 16px;">${notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>`);
+      }
+
+      const ung = r.unguarded || [];
+      parts.push(`<h4 style="margin:10px 0 4px;">Unguarded tool calls (${ung.length})</h4>`);
+      if (ung.length) {
+        parts.push(`<div style="font-size:12px;color:var(--muted);">These ran with no Agent RAC check. Wrap them with <code>guard_tools</code> / <code>@rac.guard</code>, or route the MCP server through <code>rac mcp-proxy</code>.</div>`);
+        parts.push(`<table style="width:100%;font-size:12px;"><thead><tr><th align="left">Tool</th><th align="left">Calls</th><th align="left">Last seen</th><th align="left">Resources seen in arguments</th><th align="left">Example trace</th></tr></thead><tbody>${
+          ung.map(u => `<tr><td><code>${esc(u.tool_name)}</code></td><td>${u.calls}</td><td>${fmtTime(u.last_seen)}</td>
+            <td>${(u.observed_resources || []).map(x => `<code>${esc(x)}</code>`).join(' ') || '-'}</td>
+            <td><code>${esc((u.example_trace_ids || [])[0] || '-')}</code></td></tr>`).join('')
+        }</tbody></table>`);
+        if (r.snippets) {
+          const snip = r.snippets.python_sdk || '';
+          const cli = r.snippets.cli_shadow_to_enforce || '';
+          parts.push(`<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:12px;">How to plug these in</summary>
+            <pre style="font-size:11px;white-space:pre-wrap;">${esc(snip)}</pre><pre style="font-size:11px;white-space:pre-wrap;">${esc(cli)}</pre></details>`);
+        }
+      } else {
+        parts.push('<div style="font-size:12px;color:var(--muted);">None.</div>');
+      }
+
+      const den = r.denied || [];
+      parts.push(`<h4 style="margin:12px 0 4px;">Checked and denied (${den.length})</h4>`);
+      if (den.length) {
+        parts.push(`<div style="font-size:12px;color:var(--muted);">Agent RAC saw these and refused them. If the agent should be allowed, propose a grant; it goes to the Approval Queue like any other.</div>`);
+        parts.push(`<table style="width:100%;font-size:12px;"><thead><tr><th align="left">Request</th><th align="left">Calls</th><th align="left">Tools</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
+          den.map((d, i) => `<tr><td>${esc(d.action)} <code>${esc(d.resource)}</code></td><td>${d.calls}</td>
+            <td>${(d.tool_names || []).map(t => `<code>${esc(t)}</code>`).join(' ')}</td>
+            <td><code>${esc((d.codes || []).join(', '))}</code></td>
+            <td><button class="sm" data-action="proposeFromTelemetry" data-arg="${i}">Propose grant</button></td></tr>`).join('')
+        }</tbody></table>`);
+      } else {
+        parts.push('<div style="font-size:12px;color:var(--muted);">None.</div>');
+      }
+
+      const unused = r.unused_grants || [];
+      parts.push(`<h4 style="margin:12px 0 4px;">Active grants not used in this window (${unused.length})</h4>`);
+      if (unused.length) {
+        parts.push(`<div style="font-size:12px;color:var(--muted);">Candidates for revocation. Only trust this if the trace file is complete for the whole window.</div>`);
+        parts.push(`<table style="width:100%;font-size:12px;"><thead><tr><th align="left">Grant</th><th align="left">Covers</th><th align="left">Mode</th><th></th></tr></thead><tbody>${
+          unused.map(g => `<tr><td><code>${esc(g.grant_id)}</code></td><td>${esc(g.action)} <code>${esc(g.resource)}</code></td><td>${esc(g.execution_mode || '-')}</td>
+            <td><button class="danger sm" data-action="revokeGrant" data-arg="${esc(g.grant_id)}">Revoke</button></td></tr>`).join('')
+        }</tbody></table>`);
+      } else {
+        parts.push('<div style="font-size:12px;color:var(--muted);">None.</div>');
+      }
+      out.innerHTML = parts.join('');
+    }
+
+    function proposeFromTelemetry(idx) {
+      const d = ((telemetryReport || {}).denied || [])[Number(idx)];
+      if (!d) return;
+      document.getElementById('prop-subject').value = (telemetryReport.summary || {}).agent_id || '';
+      const actSel = document.getElementById('prop-action');
+      if ([...actSel.options].some(o => o.value === d.action)) actSel.value = d.action;
+      document.getElementById('prop-resource').value = d.resource;
+      document.getElementById('prop-reasoning').value = `Seen ${d.calls} time(s) in traces and denied (${(d.codes || []).join(', ')}).`;
+      openProposeModal();
+    }
+
 
     // Delegated event listeners (zero inline onclick/onchange/oninput handlers for strict CSP / B7)
     document.addEventListener('click', (ev) => {
@@ -1828,6 +2051,10 @@
       else if (act === 'loadDecisions') loadDecisions();
       else if (act === 'showDecision') showDecision(arg);
       else if (act === 'lookupDecision') lookupDecision();
+      else if (act === 'loadAgents') loadAgents();
+      else if (act === 'showActivityDecision') showActivityDecision(arg);
+      else if (act === 'runTelemetryScan') runTelemetryScan();
+      else if (act === 'proposeFromTelemetry') proposeFromTelemetry(arg);
       else if (act === 'openProposeForResource') openProposeForResource(arg, btn.dataset.excluded || '', btn.dataset.stdcount || '0');
     });
     document.addEventListener('change', (ev) => {
@@ -1838,6 +2065,7 @@
       else if (act === 'toggleDir') toggleDir(el.dataset.arg, el.checked);
       else if (act === 'syncPropExecMode') syncPropExecMode();
       else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
+      else if (act === 'loadActivity') loadActivity();
     });
     document.addEventListener('input', (ev) => {
       const el = ev.target.closest('[data-input-action]');

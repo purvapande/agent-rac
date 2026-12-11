@@ -232,7 +232,7 @@ Point your MCP client at `rac mcp-proxy` instead of the raw server:
 
 | Command | Purpose |
 | --- | --- |
-| `rac ui [--port 8787] [--scan-root <dir>] [--signing-key <pem>]` | Launch the zero-dependency embedded Local UI (**Guided Onboarding Wizard**, Approval Queue, Active Grants, and History & Time-Travel Simulator). |
+| `rac ui [--port 8787] [--scan-root <dir>] [--signing-key <pem>]` | Launch the zero-dependency embedded Local UI (**Guided Onboarding Wizard**, Approval Queue, Active Grants, History & Time-Travel Simulator, and **Agent Activity** with a telemetry scan that finds tool calls Agent RAC never checked). |
 | `rac keygen [--encrypt] [--out-private <pem>] [--out-public <pem>]` | Generate an Ed25519 approver keypair (mode `0600`) for cryptographically signed approvals and signed revocation lists. |
 | `rac init [scope] [--agent <id>]` | Zero-to-policy initialization: scans a mapped directory, stages `proposed` grants, exports `rac.yaml`, and prints Shadow Mode proxy commands. |
 | `rac scan <scope> --agent <id>` | Scan Python, SQL, MCP configs, and secrets; stage `proposed` grants; optionally write `rac.yaml` and `rac-risk-report.md`. |

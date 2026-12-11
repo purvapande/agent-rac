@@ -54,6 +54,8 @@ _INDEX_HTML = _STATIC_DIR / "index.html"
 _DECISION_RE = re.compile(r"^/api/decisions/(dec_[A-Za-z0-9]{1,64})$")
 _GRANT_ACTION_RE = re.compile(r"^/api/grants/([^/]+)/(approve|reject|revoke|supersede|lineage)$")
 _SESSION_COOKIE = "rac_session"
+_MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
+_TELEMETRY_SCAN_PATH = "/api/telemetry/scan"
 _DEFAULT_SESSION_TTL_SECONDS = 8 * 3600
 _DEFAULT_MAX_SESSIONS = 64
 
@@ -103,6 +105,21 @@ def _scope_from_body(body: dict[str, Any]) -> DataScope | None:
             except (IndexError, TypeError, KeyError):
                 msg = str(exc)
         raise DataScopeError(DATA_SCOPE_INVALID, msg) from exc
+
+
+def _list_agents(graph: PermissionGraph) -> list[str]:
+    """Every agent the dashboard knows of: grant subjects and agents in the decision log."""
+    from .decision_log import search_records
+
+    seen: set[str] = set()
+    for g in graph.list_grants():
+        if isinstance(g.subject, str) and g.subject.startswith("agent:"):
+            seen.add(g.subject)
+    for r in search_records(graph.decision_log, record_type="decision"):
+        aid = r.get("agent_id")
+        if isinstance(aid, str) and aid.startswith("agent:"):
+            seen.add(aid)
+    return sorted(seen)
 
 
 def _validate_server_approver(approver_id: str) -> str:
@@ -306,14 +323,19 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(rendered)
 
-        def _read_json_body(self) -> dict[str, Any]:
-            length_raw = self.headers.get("Content-Length", "0")
+        def _content_length(self) -> int:
             try:
-                length = int(length_raw)
+                return max(0, int(self.headers.get("Content-Length", "0")))
             except ValueError:
-                length = 0
+                return 0
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = self._content_length()
             if length <= 0:
                 return {}
+            if length > _MAX_JSON_BODY_BYTES:
+                msg = f"Request body is larger than {_MAX_JSON_BODY_BYTES // (1024 * 1024)} MiB"
+                raise ValueError(msg)
             raw = self.rfile.read(length)
             if not raw:
                 return {}
@@ -339,6 +361,62 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 effective_until=_parse_iso_dt(body.get("effective_until")),
                 data_scope=_scope_from_body(body),
             )
+
+        def _telemetry_scan(self, qs: dict[str, list[str]]) -> None:
+            """Match an uploaded OTLP JSON trace file against one agent's decisions.
+
+            The trace file is read in memory and dropped; it is never stored.
+            """
+            from .decision_log import search_records
+            from .grants import _normalize_subject
+            from .trace_coverage import MAX_TRACE_BYTES, TraceParseError, scan_traces
+
+            raw_agent = (qs.get("agent") or [""])[0]
+            if not raw_agent.strip():
+                msg = "agent is required"
+                raise ValueError(msg)
+            agent_id = _normalize_subject(raw_agent)
+            try:
+                skew = float((qs.get("skew") or ["2"])[0])
+            except ValueError:
+                skew = 2.0
+            skew = min(max(skew, 0.0), 60.0)
+
+            length = self._content_length()
+            if length <= 0:
+                self._send_json({"detail": "Upload a trace file"}, HTTPStatus.BAD_REQUEST)
+                return
+            if length > MAX_TRACE_BYTES:
+                self._send_json(
+                    {"detail": f"Trace file is larger than {MAX_TRACE_BYTES // (1024 * 1024)} MiB"},
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
+                return
+            raw = self.rfile.read(length)
+
+            log = state.graph.decision_log
+            ok_chain, _, chain_err = log.verify()
+            decisions = search_records(log, agent_id=agent_id, record_type="decision")
+            grants = state.graph.list_grants(status="approved", subject=agent_id)
+            try:
+                report = scan_traces(
+                    raw, decisions, agent_id=agent_id, approved_grants=grants, skew_seconds=skew
+                )
+            except (TraceParseError, UnicodeDecodeError) as exc:
+                self._send_json(
+                    {"detail": f"Could not read the trace file: {exc}", "code": "bad_trace_file"},
+                    HTTPStatus.BAD_REQUEST,
+                )
+                return
+            out = report.model_dump(mode="json")
+            out["log_verified"] = ok_chain
+            out["log_error"] = chain_err
+            out["snippets"] = (
+                generate_integration_snippets(agent_id.split(":", 1)[-1])
+                if report.unguarded
+                else None
+            )
+            self._send_json(out)
 
         def _effective_scan_root(self) -> Path | None:
             return state.scan_root or get_scan_root()
@@ -458,6 +536,10 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     )
                     return
 
+                if path == "/api/agents":
+                    self._send_json({"agents": _list_agents(state.graph)})
+                    return
+
                 if path == "/api/grants":
                     status_filter = (qs.get("status") or [None])[0]
                     subject_filter = (qs.get("subject") or [None])[0]
@@ -532,7 +614,9 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
             path = parsed.path
 
             try:
-                body = self._read_json_body()
+                # The telemetry scan takes the raw trace file as its body; read it later,
+                # after authentication, with its own size limit.
+                body = {} if path == _TELEMETRY_SCAN_PATH else self._read_json_body()
 
                 if path == "/api/auth/unlock":
                     provided = str(body.get("token") or "").strip()
@@ -580,6 +664,10 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     ) as proposer:
                         node = self._propose_from_form(body, proposer)
                     self._send_json(_serialize_grant(node), HTTPStatus.CREATED)
+                    return
+
+                if path == _TELEMETRY_SCAN_PATH:
+                    self._telemetry_scan(parse_qs(parsed.query))
                     return
 
                 if path == "/api/simulate":

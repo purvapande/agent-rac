@@ -208,4 +208,21 @@ AGENT_RAC_AUDIT_JSONL_PATH=./rac-audit.jsonl \
   rac mcp-proxy --agent billing-bot --server postgres -- npx -y @modelcontextprotocol/server-postgres "$DATABASE_URL"
 ```
 
+## 8. Check Trace Coverage (Telemetry Scan)
+
+Find tool calls that ran without an Agent RAC check:
+
+1. Export the agent's traces as OTLP JSON (for example with the OpenTelemetry Collector `file` exporter).
+2. In `rac ui`, open **Agent Activity**, choose the agent, upload the file and click **Run telemetry scan**.
+
+The report has three sections:
+
+| Section | Meaning | Fix |
+| --- | --- | --- |
+| Unguarded tool calls | The trace shows the call; no decision matches it. | Wrap the tool with `guard_tools` / `@rac.guard`, or route its MCP server through `rac mcp-proxy`. |
+| Checked and denied | Agent RAC saw the call and refused it. | **Propose grant** if the agent should have it; it goes to the Approval Queue. |
+| Active grants not used | No decision in the trace window used the grant. | **Revoke** if it is not needed. Only trust this when the trace file is complete (not sampled). |
+
+Limits: the scan counts only tool calls the trace recorded, so a call that skips both the agent's tracing and Agent RAC is invisible to it. Matches labelled `time` rest on timing alone; check them if the agent runs tools in parallel. The trace file is read in memory and never stored.
+
 See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for internals and [`SECURITY.md`](../SECURITY.md) for the full threat model.
