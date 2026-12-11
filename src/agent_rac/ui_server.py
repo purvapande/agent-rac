@@ -520,7 +520,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         str(body["subject"]),
                         str(body["action"]),
                         str(body["resource"]),
-                        proposed_by=_UI_PROPOSER_ID,
+                        proposed_by=state.graph.proposer_id(_UI_PROPOSER_ID),
                         risk_level=str(body.get("risk_level") or "medium"),
                         sensitivity=body.get("sensitivity"),
                         evidence=body.get("evidence"),
@@ -593,7 +593,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             agent_id,
                             str(item["action"]),
                             str(item["resource"]),
-                            proposed_by="onboarding-wizard",
+                            proposed_by=state.graph.proposer_id("onboarding-wizard"),
                             risk_level=str(item.get("risk_level") or "medium"),
                             sensitivity=item.get("sensitivity"),
                             evidence=item.get("evidence") or "onboarding-wizard",
@@ -617,7 +617,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/onboarding/sample":
-                    staged = load_sample_billing_agent(state.graph, proposed_by="onboarding-demo")
+                    staged = load_sample_billing_agent(state.graph, proposed_by=state.graph.proposer_id("onboarding-demo"))
                     snippets = generate_integration_snippets(
                         "billing-bot",
                         selected_tool_ids=["payments", "database"],
@@ -778,6 +778,7 @@ def create_ui_server(
 
     # Agents may never browse or call the dashboard (browser automation included).
     register_permission_system_host(host)
+    graph.ensure_onboarding_agent()
     server = LocalUiServer((host, port), handler_cls)
     server.auth_token = state.auth_token
     return server
@@ -807,6 +808,7 @@ def serve_ui(
     print(f"Agent RAC Local UI (Open Source) running at {base_url}")
     print(f"  Session unlock token: {server.auth_token}")
     print(f"  Approver identity: {approver_id}")
+    print(f"  Onboarding agent (only proposer): {graph.onboarding_agent_id}")
     if approval_signer is not None:
         print(f"  Approval signing key: {approval_signer.key_id}")
     if scan_root or get_scan_root():

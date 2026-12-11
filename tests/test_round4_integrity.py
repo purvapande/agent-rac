@@ -278,7 +278,7 @@ def test_e14_ui_approve_requires_execution_mode(oxigraph_tmp_path: Path) -> None
             )
             assert r.status_code == 201
             gid = r.json()["grant_id"]
-            assert r.json()["proposed_by"] == "rac-ui"
+            assert r.json()["proposed_by"] == graph.onboarding_agent_id
             for body in ({}, {"execution_mode": ""}, {"execution_mode": None}):
                 bad = c.post(f"/api/grants/{gid}/approve", json=body)
                 assert bad.status_code == 400
@@ -587,6 +587,7 @@ def test_b12_require_signed_without_watermark_location_refuses(tmp_path: Path) -
     ],
 )
 @pytest.mark.parametrize("action", ["write", "delete", "admin"])
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_b14_audit_tampering_broad_names(
     oxigraph_tmp_path: Path, resource: str, action: str
 ) -> None:
@@ -614,6 +615,7 @@ def test_b14_audit_tampering_broad_names(
         "table/sign*",
     ],
 )
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_b14_self_escalation_control_tables(oxigraph_tmp_path: Path, resource: str) -> None:
     pg = PermissionGraph()
     p = pg.propose_grant("agent:bot", "write", resource, proposed_by="scanner")
@@ -622,6 +624,7 @@ def test_b14_self_escalation_control_tables(oxigraph_tmp_path: Path, resource: s
 
 
 @pytest.mark.parametrize("subject", ["role:auditor", "group:ops", "svc:etl", "human:etl-bot"])
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_b14_non_human_subjects_roles_groups_blocked(oxigraph_tmp_path: Path, subject: str) -> None:
     pg = PermissionGraph()
     p = pg.propose_grant(subject, "write", "table/audit_trail", proposed_by="scanner")
@@ -754,6 +757,7 @@ def test_b26_expired_revoked_rejected_superseded_do_not_count(oxigraph_tmp_path:
     assert ("agent:d", "table/orders") in active
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_b26_future_grants_count_only_in_their_window(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     now = datetime.now(UTC)

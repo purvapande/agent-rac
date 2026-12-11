@@ -32,7 +32,7 @@ def _grant_approved(
     *,
     approver: str = "human:alice",
 ) -> str:
-    g = pg.propose_grant(agent_id, action, resource, proposed_by="test-setup")
+    g = pg.propose_grant(agent_id, action, resource, proposed_by=pg.proposer_id("test-setup"))
     pg.approve_grant(g.grant_id, approver, execution_mode="standing")
     return g.grant_id
 
@@ -486,7 +486,7 @@ def test_auto_propose_stages_and_deduplicates_grants_in_oxigraph(
     assert len(proposed) == 1
     assert proposed[0].action == "execute"
     assert proposed[0].resource == "mcp/github/create_pr"
-    assert proposed[0].proposed_by == "mcp-proxy"
+    assert proposed[0].proposed_by == pg.onboarding_agent_id
     # The proposal names the refusal that caused it, so the log can be joined to the graph.
     assert proposed[0].evidence.startswith("mcp:create_pr decision:dec_")
     assert proposed[0].evidence.endswith(r1["error"]["data"]["decision_id"])

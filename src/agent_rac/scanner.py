@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, Field
 
-from .grants import GrantNode, GrantStatus, RiskLevel
+from .grants import GrantNode, GrantStatus, ProposalRefusedError, RiskLevel, resolve_proposer
 from .graph import PermissionGraph
 from .models import BoundaryScanResult
 from .vocabulary import (
@@ -32,6 +33,8 @@ _SQL_RE = re.compile(r".*\b(session\.query|session\.execute|db\.query)\b")
 _HTTP_RE = re.compile(r".*(requests\.|httpx\.|aiohttp\.)")
 _OPEN_DYN_RE = re.compile(r"\bopen\s*\(\s*[a-zA-Z_]")
 _DB_CONCAT_RE = re.compile(r"(session\.query|session\.execute)\([^)]*\+[^)]*\)")
+
+logger = logging.getLogger(__name__)
 
 
 def scan_source_for_resources(source_code: str) -> set[str]:
@@ -1167,16 +1170,22 @@ class MultiSurfaceScanner:
         if stage_proposals:
             pg = graph or PermissionGraph()
             for f in findings:
-                grant = pg.propose_grant(
-                    agent_id,
-                    f.action,
-                    f.resource,
-                    proposed_by=proposed_by,
-                    risk_level=f.risk_level,
-                    evidence=f.evidence,
-                    reasoning=f.reasoning,
-                    sensitivity=f.sensitivity,
-                )
+                try:
+                    grant = pg.propose_grant(
+                        agent_id,
+                        f.action,
+                        f.resource,
+                        proposed_by=resolve_proposer(pg, proposed_by),
+                        risk_level=f.risk_level,
+                        evidence=f.evidence,
+                        reasoning=f.reasoning,
+                        sensitivity=f.sensitivity,
+                    )
+                except ProposalRefusedError as exc:
+                    # Never permitted (permission system or protected table): not staged for
+                    # review. The finding stays in the report under "should not be permitted".
+                    logger.info("Not staged %s %s: %s", f.action, f.resource, exc)
+                    continue
                 staged_grants.append(grant)
 
         report = DiscoveryReport(

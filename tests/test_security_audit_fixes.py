@@ -42,7 +42,7 @@ def _grant_approved(
     *,
     approver: str = "human:alice",
 ) -> Any:
-    p = pg.propose_grant(subject, action, resource, proposed_by="scanner")
+    p = pg.propose_grant(subject, action, resource, proposed_by=pg.proposer_id("scanner"))
     return pg.approve_grant(p.grant_id, approver, execution_mode="standing")
 
 
@@ -77,6 +77,7 @@ def test_a1_rejects_non_human_and_whitespace_approvers(oxigraph_tmp_path: Path) 
 # ── A2: Non-agent subjects (svc:bot, bot:x) governed by all safety rules ───
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_a2_non_agent_subject_governed_by_all_invariants(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
 
@@ -186,6 +187,7 @@ def test_a5_server_derived_sensitivity_and_signed_metadata(oxigraph_tmp_path: Pa
 # ── A6: Wildcard grants expanded against protected resources ───────────────
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_a6_wildcard_grants_blocked_by_invariants(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     for act, res in (

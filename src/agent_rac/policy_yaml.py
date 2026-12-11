@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .grants import GrantNode, GrantStatus, RiskLevel
+from .grants import GrantNode, GrantStatus, RiskLevel, resolve_proposer
 from .vocabulary import (
     DEFAULT_IRI_BASE,
     VOCABULARY,
@@ -562,7 +562,7 @@ def import_yaml_as_proposals(
             grant.subject,
             grant.action,
             grant.resource,
-            proposed_by=proposed_by,
+            proposed_by=resolve_proposer(graph, proposed_by),
             risk_level=grant.risk_level,
             evidence=grant.evidence,
             reasoning=grant.reasoning,

@@ -109,6 +109,48 @@ class ExecutionMode(StrEnum):
     REQUIRE_HUMAN_APPROVAL = "require_human_approval"
 
 
+# Onboarding agent: the only agent identity allowed to file grant proposals once a
+# store has one registered. Its ID is generated at startup and kept in the store's
+# config graph so every process on the same store sees the same ID.
+CONFIG_GRAPH_IRI = f"{_BASE}/config"
+P_ONBOARDING_AGENT = f"{_BASE}/config/onboardingAgent"
+_CONFIG_NODE = f"{_BASE}/config/system"
+ONBOARDING_AGENT_PREFIX = "agent:rac-onboarding-"
+
+# Proposal refusal codes (also written to the decision log).
+PROPOSAL_REFUSED_PERMISSION_SYSTEM = "PERMISSION_SYSTEM_REFUSED"
+PROPOSAL_REFUSED_PROPOSER = "PROPOSER_NOT_ALLOWED"
+PROPOSAL_REFUSED_SELF_GRANT = "ONBOARDING_AGENT_SELF_GRANT"
+
+
+def _propose_gate_mark(
+    subject: str, action: str, resource: str, sensitivity: str | None
+) -> tuple[str, list[str]]:
+    """Screen a proposal before it is stored. ``blocked`` means refuse it outright."""
+    from .screening import assess_proposal
+
+    return assess_proposal(subject, action, resource, sensitivity=sensitivity)
+
+
+def resolve_proposer(graph: Any, default: str) -> str:
+    """File proposals as the registered onboarding agent when there is one."""
+    fn = getattr(graph, "proposer_id", None)
+    if callable(fn):
+        try:
+            return str(fn(default))
+        except Exception:  # noqa: BLE001 - duck-typed graphs fall back to the default
+            return default
+    return default
+
+
+class ProposalRefusedError(ValueError):
+    """A proposal was refused outright and never reached the review queue."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 class GrantNode(BaseModel):
     """Pydantic representation of a reified temporal RDF Grant Node."""
 
@@ -1008,6 +1050,41 @@ class GrantStore:
             msg = f"resource hierarchy depth exceeds maximum ({MAX_HIERARCHY_DEPTH} segments)"
             raise ValueError(msg)
         proposer = _normalize_proposer(proposed_by)
+        norm_action_early = normalize_action(action).value
+        onboarding_id = self.onboarding_agent_id()
+        if onboarding_id is not None:
+            if proposer != onboarding_id:
+                self._refuse_proposal(
+                    PROPOSAL_REFUSED_PROPOSER,
+                    f"only the onboarding agent {onboarding_id} may file grant proposals; "
+                    f"{proposer!r} may not",
+                    subject=norm_subject,
+                    action=norm_action_early,
+                    resource=norm_resource,
+                    proposer=proposer,
+                )
+            if norm_subject == onboarding_id:
+                self._refuse_proposal(
+                    PROPOSAL_REFUSED_SELF_GRANT,
+                    "the onboarding agent cannot propose grants for itself",
+                    subject=norm_subject,
+                    action=norm_action_early,
+                    resource=norm_resource,
+                    proposer=proposer,
+                )
+        early_mark, early_reasons = _propose_gate_mark(
+            norm_subject, norm_action_early, norm_resource, _derive_sensitivity(norm_resource, sensitivity)
+        )
+        if early_mark == "blocked":
+            self._refuse_proposal(
+                PROPOSAL_REFUSED_PERMISSION_SYSTEM,
+                "denied: agents may not change or use the permission system "
+                f"({'; '.join(early_reasons) or 'permission system resource'})",
+                subject=norm_subject,
+                action=norm_action_early,
+                resource=norm_resource,
+                proposer=proposer,
+            )
         self._enforce_proposal_limits(norm_subject, evidence=evidence, reasoning=reasoning)
 
         # E14: these are only the proposer's *requested* values; approval never inherits them.
@@ -1124,6 +1201,82 @@ class GrantStore:
         node = self.get_grant(grant_id)
         assert node is not None
         return node
+
+    def onboarding_agent_id(self) -> str | None:
+        """Return the registered onboarding agent ID, or None if none is registered."""
+        q = (
+            f"SELECT ?id WHERE {{ GRAPH <{CONFIG_GRAPH_IRI}> "
+            f"{{ <{_CONFIG_NODE}> <{P_ONBOARDING_AGENT}> ?id }} }}"
+        )
+        try:
+            rows = list(self._store.query(q))
+        except Exception:  # noqa: BLE001 - a store without the graph has no registration
+            return None
+        if not rows:
+            return None
+        return _term_str(rows[0]["id"])
+
+    def ensure_onboarding_agent(self, *, rotate: bool = False) -> str:
+        """Generate and register the onboarding agent ID if missing (or *rotate*).
+
+        Called at startup. The ID is random (``agent:rac-onboarding-<16 hex>``) and is
+        kept in the store, so every process on this store files proposals as the same
+        agent. After registration only this ID may file grant proposals.
+        """
+        import secrets
+
+        current = self.onboarding_agent_id()
+        if current is not None and not rotate:
+            return current
+        new_id = f"{ONBOARDING_AGENT_PREFIX}{secrets.token_hex(8)}"
+        cfg = pyoxigraph.NamedNode(CONFIG_GRAPH_IRI)
+        node = pyoxigraph.NamedNode(_CONFIG_NODE)
+        pred = pyoxigraph.NamedNode(P_ONBOARDING_AGENT)
+        old = list(self._store.quads_for_pattern(node, pred, None, cfg))
+        for q in old:
+            self._store.remove(q)
+        self._store.add(pyoxigraph.Quad(node, pred, _lit(new_id), cfg))
+        log = getattr(self._graph, "decision_log", None)
+        if log is not None:
+            log.write(
+                {
+                    "record_version": 1,
+                    "record_type": "onboarding_agent_registered",
+                    "timestamp": _utcnow().isoformat(),
+                    "agent_id": new_id,
+                    "replaced": current,
+                }
+            )
+        return new_id
+
+    def _refuse_proposal(
+        self,
+        code: str,
+        message: str,
+        *,
+        subject: str,
+        action: str,
+        resource: str,
+        proposer: str,
+    ) -> None:
+        """Log a refused proposal and raise. Nothing is written to the review queue."""
+        log = getattr(self._graph, "decision_log", None)
+        if log is not None:
+            log.write(
+                {
+                    "record_version": 1,
+                    "record_type": "proposal",
+                    "timestamp": _utcnow().isoformat(),
+                    "agent_id": subject,
+                    "action": action,
+                    "resource": resource,
+                    "status": "refused",
+                    "code": code,
+                    "proposed_by": proposer,
+                    "detail": message[:500],
+                }
+            )
+        raise ProposalRefusedError(code, message)
 
     def approve_grant(
         self,

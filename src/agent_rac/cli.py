@@ -35,8 +35,13 @@ def _open_graph(
         kwargs["revocation_watermark_path"] = revocation_watermark
     if store:
         PermissionGraph._store = None
-        return PermissionGraph(store_path=store, **kwargs)
-    return PermissionGraph(**kwargs)
+        graph = PermissionGraph(store_path=store, **kwargs)
+    else:
+        graph = PermissionGraph(**kwargs)
+    # Startup: generate and register the onboarding agent ID if this store has none.
+    # After this only that ID may file grant proposals; a person still approves each one.
+    graph.ensure_onboarding_agent()
+    return graph
 
 
 def _parse_iso_datetime(raw: str | None, *, flag_name: str) -> datetime | None:
@@ -184,7 +189,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         staged = import_yaml_as_proposals(
             graph,
             args.yaml_path,
-            proposed_by=args.proposed_by,
+            proposed_by=graph.proposer_id(args.proposed_by),
         )
     except (FileNotFoundError, PolicyValidationError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -269,7 +274,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         agent_id=agent_id,
         graph=graph,
         stage_proposals=True,
-        proposed_by="rac-init",
+        proposed_by=graph.proposer_id("rac-init"),
     )
 
     yaml_out = Path(args.yaml_out)

@@ -54,6 +54,7 @@ def _quad_count(pg: PermissionGraph) -> int:
 # ── 1. no-self-escalation ─────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_no_self_escalation_blocks_agent_writing_permissions_with_rollback(
     oxigraph_tmp_path: Path,
 ) -> None:
@@ -72,6 +73,7 @@ def test_no_self_escalation_blocks_agent_writing_permissions_with_rollback(
     assert pg.can_act("rogue-bot", "write", "permissions/policy") is False
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_no_self_escalation_blocks_every_action_on_permissions(
     oxigraph_tmp_path: Path,
 ) -> None:
@@ -148,6 +150,7 @@ def test_edit_and_supersede_atomic_rollback_on_escalation(oxigraph_tmp_path: Pat
 # ── 2. no-audit-tampering ─────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_no_audit_tampering_blocks_agent_and_role_on_audit_log(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
 
@@ -172,6 +175,7 @@ def test_no_audit_tampering_blocks_agent_and_role_on_audit_log(oxigraph_tmp_path
         assert reloaded.status == GrantStatus.PROPOSED
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_no_audit_tampering_blocks_control_plane_audit_resource(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     g = pg.propose_grant(

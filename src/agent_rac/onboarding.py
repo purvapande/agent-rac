@@ -21,7 +21,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from .grants import GrantNode, RiskLevel
+from .grants import GrantNode, RiskLevel, resolve_proposer
 from .graph import PermissionGraph
 from .scanner import scan_directory
 
@@ -897,7 +897,7 @@ def load_sample_billing_agent(
             "agent:billing-bot",
             spec["action"],
             spec["resource"],
-            proposed_by=proposed_by,
+            proposed_by=resolve_proposer(graph, proposed_by),
             risk_level=spec["risk_level"],
             sensitivity=spec["sensitivity"],
             evidence=spec["evidence"],

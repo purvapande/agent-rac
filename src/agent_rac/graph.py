@@ -1517,6 +1517,19 @@ class PermissionGraph:
     def approve_grant(self, *args: Any, **kwargs: Any) -> Any:
         return self.grant_store.approve_grant(*args, **kwargs)
 
+    @property
+    def onboarding_agent_id(self) -> str | None:
+        """The registered onboarding agent ID, the only agent allowed to file proposals."""
+        return self.grant_store.onboarding_agent_id()
+
+    def ensure_onboarding_agent(self, *, rotate: bool = False) -> str:
+        """Generate and register the onboarding agent ID if missing. Run at startup."""
+        return self.grant_store.ensure_onboarding_agent(rotate=rotate)
+
+    def proposer_id(self, default: str) -> str:
+        """Identity to file proposals as: the onboarding agent if registered, else *default*."""
+        return self.onboarding_agent_id or default
+
     def reject_grant(self, *args: Any, **kwargs: Any) -> Any:
         return self.grant_store.reject_grant(*args, **kwargs)
 

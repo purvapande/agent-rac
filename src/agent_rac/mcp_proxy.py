@@ -45,6 +45,7 @@ from pydantic import BaseModel, Field
 
 from . import decision_log as _dl
 from .decision_log import DecisionLogUnavailableError, ProposalRecord
+from .grants import ProposalRefusedError, resolve_proposer
 from .guard import (
     extract_file_resource,
     extract_http_resource,
@@ -925,6 +926,10 @@ class McpPolicyProxy:
             raise ValueError(msg)
 
         self._graph = graph
+        _ensure = getattr(graph, "ensure_onboarding_agent", None)
+        if callable(_ensure):
+            # Startup: generate and register the onboarding agent ID if this store has none.
+            _ensure()
         self._transport: McpTransport = (
             transport if isinstance(transport, McpTransport) else InMemoryMcpTransport(transport)
         )
@@ -1213,12 +1218,16 @@ class McpPolicyProxy:
                 self.agent_id,
                 norm_action,
                 norm_resource,
-                proposed_by="mcp-proxy",
+                proposed_by=resolve_proposer(self._graph, "mcp-proxy"),
                 risk_level=risk_level,
                 execution_mode=execution_mode,
                 evidence=self._sanitize_proposal_text(evidence),
                 reasoning=self._sanitize_proposal_text(reasoning),
             )
+        except ProposalRefusedError as exc:
+            # Refused outright (permission system, or not the onboarding agent): no queue item.
+            logger.info("RAC MCP auto-propose refused: %s", exc)
+            return None, "skipped", exc.code, f"{type(exc).__name__}: {exc}"[:500]
         except ValueError as exc:
             # E11: pending-proposal limit reached (or invalid proposal). Logged, never silent.
             logger.info("RAC MCP auto-propose skipped: %s", exc)

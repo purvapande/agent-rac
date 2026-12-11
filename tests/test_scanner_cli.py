@@ -157,7 +157,10 @@ def test_multi_surface_scanner_full_discovery_and_artifacts(
     assert by_key[("write", "api/api.stripe.com")].risk_level == RiskLevel.CRITICAL
 
     # Staged grants in Oxigraph are all PROPOSED (never auto-approved)
-    assert len(report.staged_grants) == len(report.findings)
+    # Except writes to protected system tables (audit_events): refused, never queued.
+    staged_keys = {(g.action, g.resource) for g in report.staged_grants}
+    assert ("write", "table/audit_events") not in staged_keys
+    assert len(report.staged_grants) == len(report.findings) - 1
     assert all(g.status == GrantStatus.PROPOSED for g in report.staged_grants)
     assert all(g.evidence is not None for g in report.staged_grants)
     assert pg.can_act("billing_agent", "read", "table/orders") is False

@@ -34,3 +34,15 @@ def oxigraph_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     PermissionGraph._store = None
     yield store_dir
     PermissionGraph._store = previous
+
+
+@pytest.fixture
+def legacy_propose_gate_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a blocked proposal be stored, so a test can check the approval-time invariants.
+
+    In normal use such a proposal is refused before it reaches the store. Invariants are
+    the second line of defence (for example against a store written by other means).
+    """
+    import agent_rac.grants as _grants
+
+    monkeypatch.setattr(_grants, "_propose_gate_mark", lambda *a, **k: ("review", []))

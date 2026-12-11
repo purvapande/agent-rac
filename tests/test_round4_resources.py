@@ -448,6 +448,7 @@ _PROTECTED_TABLES = [
 
 
 @pytest.mark.parametrize("tbl", _PROTECTED_TABLES)
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_e8_protected_control_plane_tables(oxigraph_tmp_path: Path, tbl: str) -> None:
     res = f"table/{tbl}"
     assert is_protected_control_plane(res) is True

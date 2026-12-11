@@ -160,6 +160,10 @@
       display: flex; justify-content: space-between; align-items: center;
       gap: 10px; margin-bottom: 12px; flex-wrap: wrap;
     }
+    tr.dec-row { cursor: pointer; }
+    tr.dec-row:hover td { background: rgba(99, 102, 241, 0.08); }
+    tr.dec-row.dec-selected td { background: rgba(99, 102, 241, 0.22); }
+    tr.dec-row.dec-selected td:first-child { box-shadow: inset 3px 0 0 #6366f1; }
     .grant-item {
       border: 1px solid var(--border);
       background: rgba(15, 23, 42, 0.65);
@@ -1258,7 +1262,7 @@
         }
         list.innerHTML = `<table style="width:100%;font-size:12px;"><thead><tr>
             <th align="left">Time</th><th align="left">Outcome</th><th align="left">Agent</th><th align="left">Request</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
-          recs.map(r => `<tr>
+          recs.map(r => `<tr class="dec-row${r.decision_id === selectedDecisionId ? ' dec-selected' : ''}" data-dec-id="${esc(r.decision_id)}" data-action="showDecision" data-arg="${esc(r.decision_id)}" aria-selected="${r.decision_id === selectedDecisionId}">
             <td>${fmtTime(r.timestamp)}</td>
             <td style="color:${decisionColor(r.decision)};font-weight:600;">${esc(r.decision)}</td>
             <td>${esc(r.agent_id)}</td>
@@ -1271,8 +1275,20 @@
       }
     }
 
+    let selectedDecisionId = null;
+
+    function highlightDecisionRow(id) {
+      selectedDecisionId = id;
+      document.querySelectorAll('tr.dec-row').forEach(tr => {
+        const on = tr.dataset.decId === id;
+        tr.classList.toggle('dec-selected', on);
+        tr.setAttribute('aria-selected', String(on));
+      });
+    }
+
     async function showDecision(id) {
       if (!id) return;
+      highlightDecisionRow(id);
       try {
         const data = await api(`/api/decisions/${encodeURIComponent(id)}`);
         decisionDescriptions = data.descriptions || decisionDescriptions;

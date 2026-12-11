@@ -31,7 +31,7 @@ _GRAPH = pyoxigraph.NamedNode(GRAPH_IRI)
 
 
 def _propose(pg: PermissionGraph, subject: str, action: str, resource: str, **kw: Any) -> Any:
-    return pg.propose_grant(subject, action, resource, proposed_by="scanner", **kw)
+    return pg.propose_grant(subject, action, resource, proposed_by=pg.proposer_id("scanner"), **kw)
 
 
 # ── What the system marks on its own ─────────────────────────────────────────
@@ -55,6 +55,15 @@ def _propose(pg: PermissionGraph, subject: str, action: str, resource: str, **kw
 )
 def test_system_marks(oxigraph_tmp_path: Path, action: str, resource: str, expected: str) -> None:
     pg = PermissionGraph()
+    if expected == "blocked":
+        # Never permitted: refused before it is stored, so it never reaches the queue.
+        rec, reasons = assess_proposal("agent:a", action, resource)
+        assert rec == "blocked" and reasons
+        with pytest.raises(G.ProposalRefusedError) as exc:
+            _propose(pg, "agent:a", action, resource)
+        assert exc.value.code == G.PROPOSAL_REFUSED_PERMISSION_SYSTEM
+        assert pg.list_grants(subject="agent:a") == []
+        return
     g = _propose(pg, "agent:a", action, resource)
     assert g.recommendation == expected
     if expected != "review":
@@ -95,8 +104,8 @@ def test_proposer_cannot_loosen(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     g = _propose(pg, "agent:a", "read", "secret/X", recommendation="review")
     assert g.recommendation == "reject"
-    g2 = _propose(pg, "agent:a", "read", "table/rac_grants", recommendation="review")
-    assert g2.recommendation == "blocked"
+    with pytest.raises(G.ProposalRefusedError):
+        _propose(pg, "agent:a", "read", "table/rac_grants", recommendation="review")
 
 
 def test_proposer_cannot_invent_a_permanent_block(oxigraph_tmp_path: Path) -> None:
@@ -134,6 +143,7 @@ def test_reject_mark_can_be_approved_by_a_person_and_is_logged(oxigraph_tmp_path
     assert overrides[0]["reasons"]
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_blocked_mark_cannot_be_approved(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     g = _propose(pg, "agent:a", "read", "table/rac_grants")
@@ -243,6 +253,7 @@ def test_dashboard_requires_confirmation_for_reject_mark(ui: Any) -> None:
     assert overrides and overrides[0]["acknowledged"] is True
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_dashboard_refuses_blocked_mark(ui: Any) -> None:
     client, graph = ui
     g = _propose(graph, "agent:a", "read", "table/rac_grants")

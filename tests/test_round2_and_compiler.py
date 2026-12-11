@@ -42,7 +42,7 @@ def _grant_approved(
     resource: str,
     **approve_kwargs: Any,
 ) -> Any:
-    p = pg.propose_grant(subject, action, resource, proposed_by="scanner")
+    p = pg.propose_grant(subject, action, resource, proposed_by=pg.proposer_id("scanner"))
     approve_kwargs.setdefault("execution_mode", "standing")
     return pg.approve_grant(p.grant_id, "human:alice", **approve_kwargs)
 
@@ -303,6 +303,7 @@ def test_b12_b13_b15_b19_store_isolation_watermark_and_start_time(tmp_path: Path
     assert (approved.effective_from - datetime.now(UTC)).total_seconds() < 60
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_b14_b26_invariants_and_expired_grants(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
 
