@@ -5,9 +5,14 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-11
 
-### Security (Round 4: fail closed on unrecognised input)
+### Added
+- **Policy-to-Executor Compiler (`rac compile`)**: compile verified standing grants into native least-privilege PostgreSQL role DDL (`--target postgres`), outbound egress allowlist JSON (`--target egress`), and safe Docker bind mounts (`--target docker-mounts`).
+- **Resource Hierarchy & Sensitivity-Guarded Inheritance (`agent_rac.hierarchy`)**: `perm:parent` containment edges across all 10 resource categories, SPARQL `perm:parent*` inheritance with sensitivity guards, MCP `perm:toolMode` scoping, and collapsible **Resource Tree** view in `rac ui` (`GET /api/resources/tree`).
+- **Per-Grant Human Approval Mode (`ExecutionMode.REQUIRE_HUMAN_APPROVAL`)**: Stop List mode persisted and Ed25519-signed on grants, failing closed in `can_act()` and `rac compile`, returning JSON-RPC `-32004` (`APPROVAL_REQUIRED_ERROR_CODE`) in `McpPolicyProxy`, and configurable directly in `rac ui`.
+
+### Security (Rounds 1–4: fail closed on unrecognised input)
 - **SQL (`guard`)**: SQL is parsed with PostgreSQL's own parser (`pglast`, new dependency). Unparseable input, unknown statement types, dollar-quoted strings, MySQL executable comments, and dangerous functions (`pg_*`, `lo_*`, `dblink*`, `EXEC`, `OPENQUERY`, ...) are denied. CTE shadowing, multi-table `TRUNCATE`, and `DELETE ... USING ... RETURNING` report every table (F1, F3, B1, B2, B3).
 - **MCP proxy (`mcp_proxy`)**: candidate resources combine most-restrictive, so `approval_required` is never overridden by a broader grant (E1). One bad message yields a JSON-RPC error instead of killing `run_stdio` (E4). Deep JSON, transport timeouts, and non-ASCII tokens fail closed (B21).
 - **Tool modes (`hierarchy`, `grants`)**: only an exact read-verb allowlist with no compound names classifies as read, and tool modes come only from approved (signed, when required) grants (E3).

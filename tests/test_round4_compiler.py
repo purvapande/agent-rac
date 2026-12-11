@@ -62,7 +62,7 @@ def test_e2_bad_table_names_never_compiled(monkeypatch: pytest.MonkeyPatch, name
     assert "information_schema" not in "".join(grants)
 
 
-def test_e2_three_part_via_real_graph() -> None:
+def test_e2_three_part_via_real_graph(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     _approve(pg, "agent:x", "read", "table/mydb.pg_catalog.pg_authid")
     _approve(pg, "agent:x", "read", "table/sales.orders")
@@ -71,7 +71,7 @@ def test_e2_three_part_via_real_graph() -> None:
     assert '"sales"."orders"' in ddl
 
 
-def test_e2_ddl_starts_with_on_error_stop() -> None:
+def test_e2_ddl_starts_with_on_error_stop(oxigraph_tmp_path: Path) -> None:
     ddl = compile_postgres_grants(PermissionGraph(), "agent:x")
     assert ddl.splitlines()[0] == "\\set ON_ERROR_STOP on"
 
@@ -206,14 +206,14 @@ def test_e6_good_nested(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
 # ── E7: revoke loop text ──────────────────────────────────────────────────
 
 
-def test_e7_revoke_loop_does_not_use_like_wildcard() -> None:
+def test_e7_revoke_loop_does_not_use_like_wildcard(oxigraph_tmp_path: Path) -> None:
     ddl = compile_postgres_grants(PermissionGraph(), "agent:x")
     assert "NOT LIKE 'pg_%'" not in ddl
     assert "left(nspname, 3) <> 'pg_'" in ddl
     assert "nspname <> 'information_schema'" in ddl
 
 
-def test_e7_revokes_schema_sequences_routines_and_columns() -> None:
+def test_e7_revokes_schema_sequences_routines_and_columns(oxigraph_tmp_path: Path) -> None:
     ddl = compile_postgres_grants(PermissionGraph(), "agent:x")
     assert "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA" in ddl
     assert "REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA" in ddl
@@ -249,7 +249,7 @@ def test_e10_long_ids_stay_within_63_bytes() -> None:
     assert comp._default_pg_role("agent:" + "x" * 100 + "a") != comp._default_pg_role("agent:" + "x" * 100 + "b")
 
 
-def test_e10_generated_ddl_accepts_default_role() -> None:
+def test_e10_generated_ddl_accepts_default_role(oxigraph_tmp_path: Path) -> None:
     ddl = compile_postgres_grants(PermissionGraph(), "agent:" + "y" * 100)
     role = ddl.split("CREATE ROLE ")[1].split(" ")[0].strip('"')
     assert len(role) <= 63 and re.search(r"_[0-9a-f]{16}$", role)
