@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ from agent_rac import grants as G
 from agent_rac.compiler import compile_postgres_grants
 from agent_rac.data_scope import DataScope
 from agent_rac.graph import PermissionGraph
-from agent_rac.row_scope import row_rule_name
+from agent_rac.scope_merge import table_base_rule_name, table_rule_name
 
 ROLE = "rac_upsell"
 AGENT = "agent:upsell"
@@ -57,9 +58,44 @@ def _ddl(pg: PermissionGraph) -> str:
     return compile_postgres_grants(pg, AGENT, role_name=ROLE)
 
 
-def _rule(g: G.GrantNode) -> str:
-    assert g.data_scope is not None
-    return row_rule_name(g.grant_id, g.data_scope)
+def _scope(raw: dict[str, Any] | None) -> DataScope | None:
+    return None if raw is None else DataScope.model_validate(raw)
+
+
+def _rule(cmd: str, *scopes: dict[str, Any] | None) -> str:
+    """Name of the restrictive rule for *cmd* covering grants with *scopes*."""
+    return table_rule_name(AGENT, cmd, [_scope(s) for s in scopes])
+
+
+def _base(cmd: str) -> str:
+    return table_base_rule_name(AGENT, cmd)
+
+
+def _pair(tbl: str, cmd: str, expr: str, *scopes: dict[str, Any] | None) -> list[str]:
+    """The four lines of one command's restrictive rule and permissive companion."""
+    using = f"USING ({expr})" if cmd != "INSERT" else ""
+    check = f"WITH CHECK ({expr})" if cmd in ("INSERT", "UPDATE") else ""
+    clauses = " ".join(c for c in (using, check) if c)
+    b_using = "USING (true)" if cmd != "INSERT" else ""
+    b_check = "WITH CHECK (true)" if cmd in ("INSERT", "UPDATE") else ""
+    b_clauses = " ".join(c for c in (b_using, b_check) if c)
+    name, base = _rule(cmd, *scopes), _base(cmd)
+    return [
+        f'DROP POLICY IF EXISTS "{name}" ON {tbl};',
+        f'CREATE POLICY "{name}" ON {tbl} AS RESTRICTIVE FOR {cmd} TO "rac_upsell" {clauses};',
+        f'DROP POLICY IF EXISTS "{base}" ON {tbl};',
+        f'CREATE POLICY "{base}" ON {tbl} AS PERMISSIVE FOR {cmd} TO "rac_upsell" {b_clauses};',
+    ]
+
+
+def _has_lines(ddl: str, block: list[str]) -> bool:
+    lines = ddl.splitlines()
+    i = lines.index(block[0]) if block[0] in lines else -1
+    return i >= 0 and lines[i : i + len(block)] == block
+
+
+_OWNER_EXPR = "(\"account_owner\")::text = NULLIF(current_setting('rac.person', true), '')"
+_REV = '"public"."revenue"'
 
 
 # ── column scope ───────────────────────────────────────────────────────────
@@ -76,20 +112,20 @@ def test_column_scope_gives_column_privileges(oxigraph_tmp_path: Path) -> None:
     assert 'GRANT SELECT ON TABLE "public"."revenue"' not in ddl
 
 
-def test_write_tier_columns_and_for_all_with_check(oxigraph_tmp_path: Path) -> None:
+def test_write_tier_columns_and_one_rule_per_command(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    g = _approve(pg, "write", "table/revenue", UPSELL)
+    _approve(pg, "write", "table/revenue", UPSELL)
     ddl = _ddl(pg)
     assert (
         'GRANT SELECT ("account", "account_owner", "amount"), '
         'INSERT ("account", "account_owner", "amount"), '
         'UPDATE ("account", "account_owner", "amount") ON TABLE "public"."revenue" TO "rac_upsell";'
     ) in ddl
-    expr = "(\"account_owner\")::text = NULLIF(current_setting('rac.person', true), '')"
-    assert (
-        f'CREATE POLICY "{_rule(g)}" ON "public"."revenue" AS PERMISSIVE FOR ALL '
-        f'TO "rac_upsell" USING ({expr}) WITH CHECK ({expr});'
-    ) in ddl
+    for cmd in ("SELECT", "INSERT", "UPDATE"):
+        assert _has_lines(ddl, _pair(_REV, cmd, _OWNER_EXPR, UPSELL)), cmd
+    assert "FOR ALL" not in ddl
+    assert "FOR DELETE" not in ddl
+    assert "AS PERMISSIVE FOR SELECT TO \"rac_upsell\" USING (true);" in ddl
 
 
 def test_delete_tier_stays_table_level(oxigraph_tmp_path: Path) -> None:
@@ -101,6 +137,7 @@ def test_delete_tier_stays_table_level(oxigraph_tmp_path: Path) -> None:
         'GRANT SELECT ("account"), INSERT ("account"), UPDATE ("account") '
         'ON TABLE "public"."revenue"'
     ) in ddl
+    assert _has_lines(ddl, _pair(_REV, "DELETE", "true", {"columns": ["account"]}))
 
 
 def test_unscoped_grant_wins_over_column_scope(oxigraph_tmp_path: Path) -> None:
@@ -113,45 +150,90 @@ def test_unscoped_grant_wins_over_column_scope(oxigraph_tmp_path: Path) -> None:
     assert 'SELECT ("amount")' not in ddl
 
 
+def test_same_rows_merge_columns(oxigraph_tmp_path: Path) -> None:
+    # (d) A: all rows, id; C: all rows, id + total -> one rectangle: id, total.
+    pg = PermissionGraph()
+    _approve(pg, "read", "table/orders", {"columns": ["id"]})
+    _approve(pg, "read", "table/orders", {"columns": ["id", "total"]})
+    ddl = _ddl(pg)
+    assert 'GRANT SELECT ("id", "total") ON TABLE "public"."orders" TO "rac_upsell";' in ddl
+    assert "REFUSED" not in ddl
+
+
+def test_different_columns_on_different_rows_refused(oxigraph_tmp_path: Path) -> None:
+    # (c) A: all rows, id; B: region = EU, id + ssn -> ssn would show on every row.
+    pg = PermissionGraph()
+    _approve(pg, "read", "table/people", {"columns": ["id"]})
+    _approve(
+        pg,
+        "read",
+        "table/people",
+        {"rows": "filter", "filter": {"column": "region", "value": "EU"}, "columns": ["id", "ssn"]},
+    )
+    _approve(pg, "read", "table/orders")
+    ddl = _ddl(pg)
+    assert "-- REFUSED: people: These permissions give different columns on different rows." in ddl
+    assert '"public"."people" TO' not in ddl
+    assert 'ON "public"."people"' not in ddl
+    assert "ENABLE ROW LEVEL SECURITY" not in ddl
+    assert 'GRANT SELECT ON TABLE "public"."orders" TO "rac_upsell";' in ddl
+
+
+def test_refusal_checks_write_commands_too(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    _approve(pg, "write", "table/people", {"columns": ["id"]})
+    _approve(
+        pg,
+        "write",
+        "table/people",
+        {"rows": "filter", "filter": {"column": "region", "value": "EU"}, "columns": ["id", "ssn"]},
+    )
+    ddl = _ddl(pg)
+    assert "-- REFUSED: people:" in ddl
+    assert "GRANT SELECT" not in ddl and "GRANT INSERT" not in ddl
+
+
 # ── row scope ──────────────────────────────────────────────────────────────
 
 
 def test_person_link_column_policy(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    g = _approve(pg, "read", "table/revenue", UPSELL)
+    _approve(pg, "read", "table/revenue", UPSELL)
     ddl = _ddl(pg)
-    name = _rule(g)
-    assert name == row_rule_name(g.grant_id, DataScope.model_validate(UPSELL))
     lines = ddl.splitlines()
     enable = lines.index('ALTER TABLE "public"."revenue" ENABLE ROW LEVEL SECURITY;')
     assert lines[enable - 4].startswith('-- WARNING: enabling row security on "public"."revenue"')
     assert "app's own roles first" in "\n".join(lines[enable - 4 : enable])
-    assert lines[enable + 1] == f'DROP POLICY IF EXISTS "{name}" ON "public"."revenue";'
-    assert lines[enable + 2] == (
-        f'CREATE POLICY "{name}" ON "public"."revenue" AS PERMISSIVE FOR SELECT TO "rac_upsell" '
-        "USING ((\"account_owner\")::text = NULLIF(current_setting('rac.person', true), ''));"
-    )
+    assert lines[enable + 1 : enable + 5] == _pair(_REV, "SELECT", _OWNER_EXPR, UPSELL)
     assert "person is NULL" in ddl  # comment: no person setting -> no rows
     assert "FORCE ROW LEVEL SECURITY" not in ddl
+    assert "AS PERMISSIVE FOR SELECT TO \"rac_upsell\" USING (\"" not in ddl
 
 
-def test_person_link_table_exists_and_column_limited_link_grant(
-    oxigraph_tmp_path: Path,
-) -> None:
+def test_person_link_table_uses_definer_function(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    g = _approve(pg, "read", "table/deals", LINK_TABLE)
+    _approve(pg, "read", "table/deals", LINK_TABLE)
     ddl = _ddl(pg)
+    fns = re.findall(r'"public"\."(rac_link_[0-9a-f]{16})"\(\)', ddl)
+    assert fns, ddl
+    fn = f'"public"."{fns[0]}"'
     assert (
-        f'CREATE POLICY "{_rule(g)}" ON "public"."deals" AS PERMISSIVE FOR SELECT TO "rac_upsell" '
-        'USING (EXISTS (SELECT 1 FROM "public"."account_team" l '
-        'WHERE l."account_id" = "public"."deals"."id" AND '
-        "(l.\"member\")::text = NULLIF(current_setting('rac.person', true), '')));"
+        f"CREATE OR REPLACE FUNCTION {fn}() "
+        'RETURNS SETOF "public"."account_team"."account_id"%TYPE '
+        "LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp "
+        'AS $f$ SELECT l."account_id" FROM "public"."account_team" l '
+        "WHERE (l.\"member\")::text = NULLIF(current_setting('rac.person', true), '') $f$;"
     ) in ddl
-    assert (
-        'GRANT SELECT ("account_id", "member") ON TABLE "public"."account_team" TO "rac_upsell";'
-    ) in ddl
-    assert 'GRANT SELECT ON TABLE "public"."account_team"' not in ddl
-    assert "with the rights of" in ddl
+    assert f"REVOKE ALL ON FUNCTION {fn}() FROM PUBLIC;" in ddl
+    assert f'GRANT EXECUTE ON FUNCTION {fn}() TO "rac_upsell";' in ddl
+    expr = f'"public"."deals"."id" IN (SELECT {fn}())'
+    assert _has_lines(ddl, _pair('"public"."deals"', "SELECT", expr, LINK_TABLE))
+    assert "ON TABLE \"public\".\"account_team\"" not in ddl
+    assert "with the rights of whoever applies this script" in ddl
+    # Order: after the routines revoke, before the rules that call it.
+    revoke = ddl.index("REVOKE ALL PRIVILEGES ON ALL ROUTINES")
+    assert revoke < ddl.index("CREATE OR REPLACE FUNCTION") < ddl.index("CREATE POLICY")
+    assert ddl.index("CREATE OR REPLACE FUNCTION") < ddl.index("GRANT EXECUTE ON FUNCTION")
 
 
 @pytest.mark.parametrize(
@@ -167,42 +249,53 @@ def test_person_link_table_exists_and_column_limited_link_grant(
 )
 def test_filter_policies(oxigraph_tmp_path: Path, flt: dict[str, Any], expr: str) -> None:
     pg = PermissionGraph()
-    g = _approve(pg, "read", "table/revenue", {"rows": "filter", "all_columns": True, "filter": flt})
+    scope = {"rows": "filter", "all_columns": True, "filter": flt}
+    _approve(pg, "read", "table/revenue", scope)
     ddl = _ddl(pg)
     assert 'ALTER TABLE "public"."revenue" ENABLE ROW LEVEL SECURITY;' in ddl
-    assert (
-        f'CREATE POLICY "{_rule(g)}" ON "public"."revenue" AS PERMISSIVE FOR SELECT '
-        f'TO "rac_upsell" USING ({expr});'
-    ) in ddl
+    assert _has_lines(ddl, _pair(_REV, "SELECT", expr, scope))
     assert 'GRANT SELECT ON TABLE "public"."revenue" TO "rac_upsell";' in ddl
 
 
 def test_filter_compiled_for_setup_a_too(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     scope = {"rows": "filter", "all_columns": True, "setup": "A", "filter": {"column": "region", "value": "EU"}}
-    g = _approve(pg, "read", "table/revenue", scope)
-    assert f'CREATE POLICY "{_rule(g)}"' in _ddl(pg)
+    _approve(pg, "read", "table/revenue", scope)
+    assert f'CREATE POLICY "{_rule("SELECT", scope)}"' in _ddl(pg)
 
 
 def test_rows_all_gets_using_true_and_no_enable(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    g = _approve(pg, "read", "table/revenue", {"rows": "all", "columns": ["amount"]})
+    scope = {"rows": "all", "columns": ["amount"]}
+    _approve(pg, "read", "table/revenue", scope)
     ddl = _ddl(pg)
-    assert (
-        f'CREATE POLICY "{_rule(g)}" ON "public"."revenue" AS PERMISSIVE FOR SELECT '
-        'TO "rac_upsell" USING (true);'
-    ) in ddl
+    assert _has_lines(ddl, _pair(_REV, "SELECT", "true", scope))
     assert "ENABLE ROW LEVEL SECURITY" not in ddl
 
 
 def test_unscoped_grant_on_rls_table_keeps_all_rows(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    whole = _approve(pg, "read", "table/revenue")
+    _approve(pg, "read", "table/revenue")
     _approve(pg, "write", "table/revenue", UPSELL)
     ddl = _ddl(pg)
-    name = row_rule_name(whole.grant_id, DataScope(all_columns=True))
-    assert f'CREATE POLICY "{name}" ON "public"."revenue" AS PERMISSIVE FOR SELECT' in ddl
-    assert f'"{name}" ON "public"."revenue" AS PERMISSIVE FOR SELECT TO "rac_upsell" USING (true);' in ddl
+    # SELECT is covered by the whole-table grant too: every row.
+    assert _has_lines(ddl, _pair(_REV, "SELECT", "true", None, UPSELL))
+    # Writes only by the person-scoped grant.
+    assert _has_lines(ddl, _pair(_REV, "UPDATE", _OWNER_EXPR, UPSELL))
+    assert _has_lines(ddl, _pair(_REV, "INSERT", _OWNER_EXPR, UPSELL))
+
+
+def test_read_and_write_rows_combine_per_command(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    eu = {"rows": "filter", "filter": {"column": "region", "value": "EU"}, "all_columns": True}
+    us = {"rows": "filter", "filter": {"column": "region", "value": "US"}, "all_columns": True}
+    _approve(pg, "read", "table/revenue", eu)
+    _approve(pg, "write", "table/revenue", us)
+    ddl = _ddl(pg)
+    both = "((\"region\")::text = 'EU') OR ((\"region\")::text = 'US')"
+    assert _has_lines(ddl, _pair(_REV, "SELECT", both, eu, us))
+    assert _has_lines(ddl, _pair(_REV, "UPDATE", "(\"region\")::text = 'US'", us))
+    assert _rule("SELECT", eu, us) != _rule("UPDATE", us)
 
 
 def test_setup_a_person_comment_no_policy(oxigraph_tmp_path: Path) -> None:
@@ -213,6 +306,21 @@ def test_setup_a_person_comment_no_policy(oxigraph_tmp_path: Path) -> None:
     assert "CREATE POLICY" not in ddl
     assert "ENABLE ROW LEVEL SECURITY" not in ddl
     assert 'GRANT SELECT ("amount") ON TABLE "public"."revenue"' in ddl
+
+
+def test_setup_a_shares_command_with_filter_warns(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    setup_a = {"rows": "person", "setup": "A", "columns": ["amount"]}
+    eu = {"rows": "filter", "filter": {"column": "region", "value": "EU"}, "columns": ["amount"]}
+    _approve(pg, "read", "table/revenue", setup_a)
+    _approve(pg, "write", "table/revenue", eu)
+    ddl = _ddl(pg)
+    assert "(setup A); no rac row rule is created" in ddl
+    assert '-- WARNING: "public"."revenue" SELECT: a setup A permission covers this command' in ddl
+    assert "FOR SELECT" not in ddl
+    eu_expr = "(\"region\")::text = 'EU'"
+    assert _has_lines(ddl, _pair(_REV, "UPDATE", eu_expr, eu))
+    assert _has_lines(ddl, _pair(_REV, "INSERT", eu_expr, eu))
 
 
 def test_no_policy_for_audit_or_system_tables(oxigraph_tmp_path: Path) -> None:
@@ -226,12 +334,14 @@ def test_no_policy_for_audit_or_system_tables(oxigraph_tmp_path: Path) -> None:
 
 def test_stale_policy_drop_block_precedes_policies(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
-    g = _approve(pg, "read", "table/revenue", UPSELL)
+    _approve(pg, "read", "table/revenue", UPSELL)
     ddl = _ddl(pg)
+    keys = sorted([f"public.revenue.{_rule('SELECT', UPSELL)}", f"public.revenue.{_base('SELECT')}"])
     head = (
         "  FOR p IN SELECT schemaname, tablename, policyname FROM pg_policies "
         "WHERE left(policyname, 4) = 'rac_' AND 'rac_upsell' = ANY(roles) "
-        f"AND policyname <> ALL (ARRAY['{_rule(g)}']::name[]) LOOP"
+        "AND concat_ws('.', schemaname, tablename, policyname) <> ALL "
+        f"(ARRAY['{keys[0]}', '{keys[1]}']::text[]) LOOP"
     )
     assert head in ddl
     assert "EXECUTE format('DROP POLICY %I ON %I.%I', p.policyname, p.schemaname, p.tablename);" in ddl
@@ -242,15 +352,15 @@ def test_stale_policy_drop_block_precedes_policies(oxigraph_tmp_path: Path) -> N
 def test_policies_sorted_and_deterministic(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     _approve(pg, "read", "table/revenue", UPSELL)
-    _approve(pg, "read", "table/revenue", {"rows": "filter", "all_columns": True, "filter": {"column": "r", "value": "x"}})
+    _approve(pg, "read", "table/revenue", {"rows": "filter", "columns": UPSELL["columns"], "filter": {"column": "r", "value": "x"}})
     _approve(pg, "read", "table/deals", LINK_TABLE)
     ddl = _ddl(pg)
     assert ddl == _ddl(pg)
     creates = [ln for ln in ddl.splitlines() if ln.startswith("CREATE POLICY")]
-    assert len(creates) == 3
+    assert len(creates) == 4  # one restrictive + one permissive per table
     assert creates[0].split(" ON ")[1].startswith('"public"."deals"')
-    rev = [ln.split('"')[1] for ln in creates[1:]]
-    assert rev == sorted(rev)
+    assert creates[2].split(" ON ")[1].startswith('"public"."revenue"')
+    assert "OR" in creates[2]
 
 
 # ── unscoped output unchanged ──────────────────────────────────────────────
@@ -428,3 +538,162 @@ def test_real_postgres_alice_sees_only_her_rows(oxigraph_tmp_path: Path) -> None
         assert r.stdout.strip() == "0"
     finally:
         cluster.stop()
+
+
+# ── real PostgreSQL: merged per-command rules ──────────────────────────────
+
+_pg_only = pytest.mark.skipif(_pg_bindir() is None, reason="PostgreSQL server binaries not installed")
+
+_EU = {"rows": "filter", "filter": {"column": "region", "value": "EU"}, "all_columns": True}
+_US = {"rows": "filter", "filter": {"column": "region", "value": "US"}, "all_columns": True}
+
+_REGION_SQL = """
+CREATE TABLE sales (id int, region text, amount int);
+INSERT INTO sales VALUES (1, 'EU', 10), (2, 'US', 20), (3, 'APAC', 30), (4, 'EU', 40);
+"""
+
+
+def _out(r: subprocess.CompletedProcess[str]) -> list[str]:
+    assert r.returncode == 0, r.stderr
+    # set_config() prints the person; drop it.
+    return [ln for ln in r.stdout.splitlines() if ln and ln not in ("alice", "bob")]
+
+
+@pytest.fixture
+def cluster() -> Any:
+    bindir = _pg_bindir()
+    assert bindir is not None
+    c = _Cluster(bindir)
+    c.start()
+    try:
+        yield c
+    finally:
+        c.stop()
+
+
+@_pg_only
+def test_real_customer_permissive_policy_does_not_widen_filter(
+    oxigraph_tmp_path: Path, cluster: _Cluster
+) -> None:
+    # (a) A customer rule for everyone (TO public USING (true)) used to OR with ours.
+    setup = _REGION_SQL + (
+        "ALTER TABLE sales ENABLE ROW LEVEL SECURITY;\n"
+        "CREATE POLICY customer_all ON sales TO public USING (true) WITH CHECK (true);\n"
+    )
+    assert cluster.psql(setup).returncode == 0
+    pg = PermissionGraph()
+    _approve(pg, "read", "table/sales", _EU)
+    r = cluster.psql(_ddl(pg))
+    assert r.returncode == 0, r.stderr
+    q = "SELECT id FROM sales ORDER BY id;"
+    assert _out(cluster.psql(_as_agent(q, None))) == ["1", "4"]
+
+
+@_pg_only
+def test_real_read_and_write_grants_on_different_rows(
+    oxigraph_tmp_path: Path, cluster: _Cluster
+) -> None:
+    # (b) read EU + write US: SELECT sees both, UPDATE/INSERT only US.
+    assert cluster.psql(_REGION_SQL).returncode == 0
+    pg = PermissionGraph()
+    _approve(pg, "read", "table/sales", _EU)
+    _approve(pg, "write", "table/sales", _US)
+    r = cluster.psql(_ddl(pg))
+    assert r.returncode == 0, r.stderr
+    assert _out(cluster.psql(_as_agent("SELECT id FROM sales ORDER BY id;", None))) == ["1", "2", "4"]
+    upd = "UPDATE sales SET amount = amount + 1 RETURNING id;"
+    assert _out(cluster.psql(_as_agent(upd, None))) == ["2"]
+    bad = cluster.psql(_as_agent("INSERT INTO sales VALUES (5, 'EU', 1);", None))
+    assert bad.returncode != 0 and "row-level security" in bad.stderr
+    ok = cluster.psql(_as_agent("INSERT INTO sales VALUES (6, 'US', 1);", None))
+    assert ok.returncode == 0, ok.stderr
+    # Moving a US row to EU fails the write check.
+    bad = cluster.psql(_as_agent("UPDATE sales SET region = 'EU' WHERE id = 2;", None))
+    assert bad.returncode != 0 and "row-level security" in bad.stderr
+    # No delete right at all.
+    bad = cluster.psql(_as_agent("DELETE FROM sales;", None))
+    assert bad.returncode != 0 and "permission denied" in bad.stderr
+
+
+@_pg_only
+def test_real_refused_table_gets_nothing(oxigraph_tmp_path: Path, cluster: _Cluster) -> None:
+    # (c) on a real database: the refused table stays unreadable.
+    assert cluster.psql(_REGION_SQL).returncode == 0
+    pg = PermissionGraph()
+    _approve(pg, "read", "table/sales", {"columns": ["id"]})
+    _approve(
+        pg,
+        "read",
+        "table/sales",
+        {"rows": "filter", "filter": {"column": "region", "value": "EU"}, "columns": ["id", "amount"]},
+    )
+    ddl = _ddl(pg)
+    assert "-- REFUSED: sales:" in ddl
+    r = cluster.psql(ddl)
+    assert r.returncode == 0, r.stderr
+    bad = cluster.psql(_as_agent("SELECT id FROM sales;", None))
+    assert bad.returncode != 0 and "permission denied" in bad.stderr
+
+
+@_pg_only
+def test_real_same_rows_columns_merge(oxigraph_tmp_path: Path, cluster: _Cluster) -> None:
+    # (d) A (all rows, id) + C (all rows, id, amount): id and amount on every row.
+    assert cluster.psql(_REGION_SQL).returncode == 0
+    pg = PermissionGraph()
+    _approve(pg, "read", "table/sales", {"columns": ["id"]})
+    _approve(pg, "read", "table/sales", {"columns": ["amount", "id"]})
+    r = cluster.psql(_ddl(pg))
+    assert r.returncode == 0, r.stderr
+    got = _out(cluster.psql(_as_agent("SELECT id, amount FROM sales ORDER BY id;", None)))
+    assert got == ["1|10", "2|20", "3|30", "4|40"]
+    bad = cluster.psql(_as_agent("SELECT region FROM sales;", None))
+    assert bad.returncode != 0 and "permission denied" in bad.stderr
+
+
+@_pg_only
+def test_real_link_table_hidden_behind_function(oxigraph_tmp_path: Path, cluster: _Cluster) -> None:
+    # (e) the agent cannot read the link table, only its own linked rows.
+    assert cluster.psql(_SETUP_SQL).returncode == 0
+    pg = PermissionGraph()
+    _approve(pg, "read", "table/deals", LINK_TABLE)
+    r = cluster.psql(_ddl(pg))
+    assert r.returncode == 0, r.stderr
+    for q in ("SELECT * FROM account_team;", "SELECT account_id, member FROM account_team;"):
+        bad = cluster.psql(_as_agent(q, "bob"))
+        assert bad.returncode != 0 and "permission denied" in bad.stderr
+    q = "SELECT name FROM deals ORDER BY name;"
+    assert _out(cluster.psql(_as_agent(q, "bob"))) == ["d-globex"]
+    assert _out(cluster.psql(_as_agent(q, "alice"))) == ["d-acme"]
+    assert _out(cluster.psql(_as_agent(q, None))) == []
+    # Other roles cannot call the function.
+    fn = re.findall(r'"public"\."(rac_link_[0-9a-f]{16})"', _ddl(pg))[0]
+    r = cluster.psql(f"SELECT has_function_privilege('public', 'public.{fn}()', 'EXECUTE');")
+    assert r.stdout.strip() == "f"
+
+
+@_pg_only
+def test_real_recompile_drops_stale_rule(oxigraph_tmp_path: Path, cluster: _Cluster) -> None:
+    # (f) a changed grant set changes the rule name; the old rule is dropped.
+    assert cluster.psql(_REGION_SQL).returncode == 0
+    pg = PermissionGraph()
+    eu = _approve(pg, "read", "table/sales", _EU)
+    r = cluster.psql(_ddl(pg))
+    assert r.returncode == 0, r.stderr
+    old = _rule("SELECT", _EU)
+    pol = "SELECT policyname FROM pg_policies WHERE 'rac_upsell' = ANY(roles) ORDER BY 1;"
+    assert cluster.psql(pol).stdout.split() == sorted([old, _base("SELECT")])
+
+    _approve(pg, "read", "table/sales", _US)
+    r = cluster.psql(_ddl(pg))
+    assert r.returncode == 0, r.stderr
+    new = _rule("SELECT", _EU, _US)
+    assert new != old
+    assert cluster.psql(pol).stdout.split() == sorted([new, _base("SELECT")])
+    q = "SELECT id FROM sales ORDER BY id;"
+    assert _out(cluster.psql(_as_agent(q, None))) == ["1", "2", "4"]
+
+    pg.revoke_grant(eu.grant_id, "human:alice")
+    r = cluster.psql(_ddl(pg))
+    assert r.returncode == 0, r.stderr
+    assert cluster.psql(pol).stdout.split() == sorted([_rule("SELECT", _US), _base("SELECT")])
+    assert _out(cluster.psql(_as_agent(q, None))) == ["2"]
