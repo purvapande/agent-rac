@@ -114,43 +114,32 @@ def _active_verified_grants(
     *,
     at: datetime | None = None,
 ) -> list[GrantNode]:
-    """Return active, signature- and revocation-verified *standing* grants for *agent_id* (C1)."""
+    """Return active, signature- and revocation-verified *standing* grants for *agent_id* (C1).
+
+    Uses the same per-grant checks as the access decision (``grant_filter``). Any grant of
+    the agent that fails its integrity check compiles nothing at all (fail closed, C13).
+    """
+    from .grant_filter import grant_refusal, resolve_grant_policy
+
     t = _ensure_utc(at or datetime.now(UTC))
     norm_subj = _normalize_subject(agent_id)
-    gs = graph.grant_store
-    require_signed, trusted_keys, max_ttl = graph._resolve_signature_policy()
-    revoked_map: dict[str, datetime | None] = {}
-    store_id: str | None = None
-
-    if require_signed:
-        if not trusted_keys:
-            return []
-        store_id = graph.store_id
-        srl_ok, revoked_map = gs._verified_revoked_grant_map(trusted_keys)
-        if not srl_ok:
-            return []
+    policy = resolve_grant_policy(graph)
+    if policy.stop is not None:
+        return []
 
     out: list[GrantNode] = []
-    for g in gs._hydrate_grants():
+    for g in graph.grant_store._hydrate_grants():
+        if g.subject != norm_subj and norm_subj not in (g.all_subjects or []):
+            continue
+        if g.tampered:
+            return []
         if g.subject != norm_subj:
             continue
         # C1: Never compile require_human_approval grants into standing executor privileges
         if g.execution_mode != ExecutionMode.STANDING:
             continue
-        if g.grant_id in revoked_map:
-            rev_at = revoked_map[g.grant_id]
-            if rev_at is None or t >= _ensure_utc(rev_at):
-                continue
-        if not g.is_active_at(t):
+        if grant_refusal(g, policy, t) is not None:
             continue
-        if require_signed and not g.verify_signature(trusted_keys, store_id=store_id):
-            continue
-        if max_ttl is not None:
-            if g.approved_effective_until is None or g.effective_from is None:
-                continue
-            dur = (_ensure_utc(g.approved_effective_until) - _ensure_utc(g.effective_from)).total_seconds()
-            if dur > max_ttl:
-                continue
         out.append(g)
     return out
 

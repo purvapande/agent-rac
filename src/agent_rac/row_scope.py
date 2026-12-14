@@ -31,6 +31,7 @@ from .data_scope import (
     PERSON_SETTING,
     PRIVILEGED_CONNECTION,
     ROW_SCOPE_NOT_ENFORCED,
+    SCOPES_CONFLICT,
     DataScope,
     RowScope,
 )
@@ -66,7 +67,28 @@ class TableScope(BaseModel):
 
     table: str
     grant_id: str | None
-    scope: DataScope | None  # None = whole table (no row or column limits)
+    # The one scope that applies, or None when the whole table applies or several
+    # scopes were combined (see *scopes*).
+    scope: DataScope | None
+    action: str = "read"
+    grant_ids: list[str] = Field(default_factory=list)
+    # The scopes left after combining every matched grant (scope_merge); None entries
+    # mean the whole table. Empty when no grant matched.
+    scopes: list[DataScope | None] = Field(default_factory=list)
+    # Every grant's scope that covers this table and action, for the database row-rule
+    # name (the compiler names its rule from the same set).
+    rule_scopes: list[DataScope | None] = Field(default_factory=list)
+    columns: list[str] | None = None  # None = every column
+    needs_person: bool = False
+
+    @property
+    def scoped(self) -> bool:
+        """True when a row or column limit applies."""
+        return any(s is not None for s in self.scopes)
+
+    @property
+    def all_rows(self) -> bool:
+        return all(s is None or s.rows == RowScope.ALL for s in self.scopes)
 
 
 class ScopeDecision(BaseModel):
@@ -177,11 +199,11 @@ def sql_columns(raw: str) -> SqlColumns:
     return SqlColumns(tables=tables, refs=refs, targets=targets)
 
 
-def _column_problem(cols: SqlColumns, table: str, scope: DataScope) -> str | None:
+def _column_problem(cols: SqlColumns, table: str, columns: list[str] | None) -> str | None:
     """Return a reason when the statement uses a column the permission does not list."""
-    if scope.columns is None:
+    if columns is None:
         return None
-    allowed = set(scope.columns)
+    allowed = set(columns)
     names = cols.tables.get(table, {table})
     every_name = set().union(*cols.tables.values()) if cols.tables else set()
     for qual, col in cols.refs:
@@ -214,40 +236,47 @@ def _column_problem(cols: SqlColumns, table: str, scope: DataScope) -> str | Non
 # ── Grant lookup ───────────────────────────────────────────────────────────
 
 
-def _table_scope(graph: Any, agent_id: str, action: str, table: str, at: datetime) -> TableScope:
-    """Pick the scope for *table*: an unscoped active grant means the whole table."""
-    from .grants import _normalize_subject, _resource_matches
-    from .vocabulary import action_satisfies
+ACCESS_DENIED = "ACCESS_DENIED"
+APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
 
-    resource = f"table/{table}"
-    subject = _normalize_subject(agent_id)
-    require_signed, trusted_keys, _ = graph._resolve_signature_policy()
-    store_id = graph.store_id if require_signed else None
-    scoped: list[TableScope] = []
-    for g in graph.grant_store._hydrate_grants():
-        if g.subject != subject or not g.is_active_at(at):
-            continue
-        if not _resource_matches(g.resource, resource):
-            continue
-        if not action_satisfies(g.action, action):
-            continue
-        if require_signed and not g.verify_signature(trusted_keys, store_id=store_id):
-            continue
-        if g.data_scope is None:
-            return TableScope(table=table, grant_id=g.grant_id, scope=None)
-        scoped.append(TableScope(table=table, grant_id=g.grant_id, scope=g.data_scope))
-    if not scoped:
-        # No grant here: the table check decides (it denies); nothing to scope.
-        return TableScope(table=table, grant_id=None, scope=None)
-    # Several scoped grants: prefer the widest rows, then the most columns.
-    order = {RowScope.ALL: 0, RowScope.FILTER: 1, RowScope.PERSON: 2}
-    scoped.sort(
-        key=lambda t: (
-            order[t.scope.rows],  # type: ignore[union-attr]
-            -(len(t.scope.columns) if t.scope and t.scope.columns else 10_000),
-        )
+
+def _table_scope(
+    graph: Any, table: str, action: str, record: Any
+) -> tuple[TableScope, str | None]:
+    """The scope for *table* from the grants the table decision *record* matched.
+
+    The scope is read from the same evaluation that allowed the table, never from a
+    second search, so both checks always agree on which grants count (grant_filter).
+    Returns the scope and, when the matched scopes cannot be combined, the reason.
+    """
+    from .grants import ExecutionMode
+    from .scope_merge import merge_scopes
+
+    subjects = getattr(record, "subjects", None) or []
+    # The agent's own grants define the scope; a person's grants only narrow the decision.
+    matched = subjects[0].matched_grants if subjects else list(record.matched_grants or [])
+    grants = []
+    for gid in dict.fromkeys(matched):
+        g = graph.grant_store.get_grant(gid)
+        if g is not None and g.execution_mode == ExecutionMode.STANDING:
+            grants.append(g)
+    if not grants:
+        return TableScope(table=table, grant_id=None, scope=None, action=action), None
+    scopes = [g.data_scope for g in grants]
+    merged = merge_scopes(scopes)
+    exact_resource = f"table/{table}"
+    ts = TableScope(
+        table=table,
+        grant_id=grants[0].grant_id,
+        scope=merged.scopes[0] if len(merged.scopes) == 1 else None,
+        action=action,
+        grant_ids=[g.grant_id for g in grants],
+        scopes=list(merged.scopes),
+        rule_scopes=[g.data_scope for g in grants if g.resource.strip() == exact_resource],
+        columns=sorted(merged.columns) if merged.columns is not None else None,
+        needs_person=merged.needs_person,
     )
-    return scoped[0]
+    return ts, (None if merged.exact else merged.reason)
 
 
 # ── The check ──────────────────────────────────────────────────────────────
@@ -277,10 +306,15 @@ def check_scoped_request(
     claimed_person: str | None = None,
     database: DatabaseKind | None = None,
     at: datetime | None = None,
+    table_check: bool = True,
 ) -> ScopeDecision:
     """Check one SQL request against row/column scopes; log and return the decision.
 
-    The ordinary table check must have allowed every table already. This adds:
+    Runs the ordinary table check (``explain_access``) for every table first and takes
+    the scope from the grants it matched: ``ACCESS_DENIED`` / ``APPROVAL_REQUIRED`` when a
+    table is not allowed (skipped with *table_check* False, for callers that check the
+    tables themselves and only want the scope), ``SCOPES_CONFLICT`` when the matched
+    scopes give different columns on different rows. Then
     ``ON_BEHALF_OF_REQUIRED``, ``ON_BEHALF_OF_MISMATCH`` and ``COLUMN_NOT_ALLOWED``.
     (``ROW_SCOPE_NOT_ENFORCED`` and ``PRIVILEGED_CONNECTION`` need the database and are
     checked by ``ScopedSession``.)
@@ -309,7 +343,7 @@ def check_scoped_request(
             statements=statements or [],
         )
         # Log every refusal, and every allow that a row/column scope applied to.
-        if not allowed or any(ts.scope is not None for ts in tables):
+        if not allowed or any(ts.scoped for ts in tables):
             _log_decision(graph, agent_id, dec, t)
         return dec
 
@@ -320,14 +354,24 @@ def check_scoped_request(
         return done(False, SQL_NOT_UNDERSTOOD, f"The query could not be checked: {exc}", None, [])
 
     tables: list[TableScope] = []
-    seen: set[str] = set()
-    for action, res in pairs:
+    for action, res in dict.fromkeys(pairs):
         name = res.removeprefix("table/")
-        key = f"{action}:{name}"
-        if key in seen:
-            continue
-        seen.add(key)
-        tables.append(_table_scope(graph, agent_id, action, name, t))
+        # No on_behalf_of: the person limits rows through the scope; people hold no
+        # table grants of their own here.
+        record = graph.explain_access(agent_id, action, res, at=t)
+        if table_check and record.decision != "allow":
+            code = APPROVAL_REQUIRED if record.decision == "approval_required" else ACCESS_DENIED
+            return done(
+                False,
+                code,
+                f"{action} on {res} is not allowed (decision {record.decision_id})",
+                None,
+                tables,
+            )
+        ts, conflict = _table_scope(graph, name, action, record)
+        tables.append(ts)
+        if conflict:
+            return done(False, SCOPES_CONFLICT, f"{res}: {conflict}", None, tables)
 
     # Who the agent works for: only a verified login counts.
     person: str | None = None
@@ -346,7 +390,7 @@ def check_scoped_request(
                 tables,
             )
 
-    needs_person = any(ts.scope is not None and ts.scope.needs_person for ts in tables)
+    needs_person = any(ts.needs_person for ts in tables)
     if needs_person and person is None:
         return done(
             False,
@@ -358,14 +402,14 @@ def check_scoped_request(
         )
 
     for ts in tables:
-        if ts.scope is None:
+        if not ts.scoped:
             continue
-        problem = _column_problem(cols, ts.table, ts.scope)
+        problem = _column_problem(cols, ts.table, ts.columns)
         if problem:
             return done(False, COLUMN_NOT_ALLOWED, f"Refused: {problem}.", person, tables)
 
     statements: list[Statement] = []
-    if person is not None and any(ts.scope is not None for ts in tables):
+    if person is not None and any(ts.scoped for ts in tables):
         statements = person_statements(person, db)
     return done(True, None, None, person, tables, statements)
 
@@ -399,10 +443,13 @@ def _log_decision(graph: Any, agent_id: str, dec: ScopeDecision, at: datetime) -
         "tables": [
             {
                 "table": ts.table,
+                "action": ts.action,
                 "grant_id": ts.grant_id,
-                "rows": ts.scope.rows.value if ts.scope else "all",
-                "columns": ts.scope.columns if ts.scope else None,
+                "grant_ids": ts.grant_ids,
+                "rows": ts.scope.rows.value if ts.scope else ("merged" if ts.scoped else "all"),
+                "columns": ts.columns,
                 "scope_digest": ts.scope.digest() if ts.scope else None,
+                "scope_digests": [s.digest() for s in ts.scopes if s is not None],
             }
             for ts in dec.tables
         ],
@@ -418,6 +465,9 @@ def row_rule_name(grant_id: str, scope: DataScope) -> str:
     clean = "".join(ch for ch in grant_id.lower() if ch.isalnum())[:24]
     return f"rac_{clean}_{scope.digest()}"
 
+
+# The compiled row rule checked for each request action (compiler: one rule per command).
+_RULE_COMMAND = {"read": "SELECT", "write": "UPDATE", "delete": "DELETE"}
 
 _PRIVILEGED_SQL = (
     "SELECT r.rolsuper OR r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user"
@@ -472,11 +522,15 @@ class ScopedSession:
             )
         if self.database.kind != "setup_b":
             return  # setup A: the customer's own row rules apply
+        from .scope_merge import table_rule_name
+
         for ts in dec.tables:
-            if ts.scope is None or ts.scope.rows == RowScope.ALL or ts.grant_id is None:
+            if not ts.scoped or ts.all_rows or ts.grant_id is None:
                 continue
             schema, _, table = ts.table.rpartition(".")
-            cur.execute(_RULE_SQL, (row_rule_name(ts.grant_id, ts.scope), schema or self.schema, table))
+            command = _RULE_COMMAND.get(ts.action, "SELECT")
+            name = table_rule_name(self.agent_id, command, ts.rule_scopes)
+            cur.execute(_RULE_SQL, (name, schema or self.schema, table))
             got = cur.fetchone()
             if got is None or not got[0] or not got[1]:
                 raise self._refuse(
@@ -493,23 +547,8 @@ class ScopedSession:
         *,
         claimed_person: str | None = None,
     ) -> list[tuple[Any, ...]]:
-        # The table check first: a row/column scope only narrows a grant that allows
-        # the table. Without this, a table with no grant at all had no scope to check.
-        from .guard import parse_sql_resources
-
-        try:
-            pairs = parse_sql_resources(sql)
-        except ValueError:
-            pairs = []  # check_scoped_request refuses and logs SQL_NOT_UNDERSTOOD
-        for action, resource in dict.fromkeys(pairs):
-            record = self.graph.explain_access(
-                self.agent_id, action, resource, on_behalf_of=claimed_person
-            )
-            if record.decision != "allow":
-                code = "APPROVAL_REQUIRED" if record.decision == "approval_required" else "ACCESS_DENIED"
-                raise ScopeRefusedError(
-                    code, f"{action} on {resource} is not allowed", record.decision_id
-                )
+        # check_scoped_request runs the table check first and takes the scope from the
+        # grants it matched: a scope only narrows a grant that allows the table.
         dec = check_scoped_request(
             self.graph,
             self.agent_id,
@@ -542,6 +581,9 @@ def decision_summary(dec: ScopeDecision) -> str:
 
 
 __all__ = [
+    "ACCESS_DENIED",
+    "APPROVAL_REQUIRED",
+    "SCOPES_CONFLICT",
     "SQL_NOT_UNDERSTOOD",
     "DatabaseKind",
     "ScopeDecision",

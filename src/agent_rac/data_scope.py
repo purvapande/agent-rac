@@ -32,6 +32,8 @@ ROW_SCOPE_NOT_ENFORCED = "ROW_SCOPE_NOT_ENFORCED"
 PRIVILEGED_CONNECTION = "PRIVILEGED_CONNECTION"
 ROW_LINK_REQUIRED = "ROW_LINK_REQUIRED"
 DATA_SCOPE_INVALID = "DATA_SCOPE_INVALID"
+# Two permissions on one table give different columns on different rows (scope_merge).
+SCOPES_CONFLICT = "SCOPES_CONFLICT"
 
 # Postgres session setting that carries the person for setup B row rules.
 PERSON_SETTING = "rac.person"
@@ -276,6 +278,7 @@ __all__ = [
     "PRIVILEGED_CONNECTION",
     "ROW_LINK_REQUIRED",
     "ROW_SCOPE_NOT_ENFORCED",
+    "SCOPES_CONFLICT",
     "DataScope",
     "RowFilter",
     "RowLink",

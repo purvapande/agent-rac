@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from .data_scope import (
     DATA_SCOPE_INVALID,
     ROW_LINK_REQUIRED,
+    SCOPES_CONFLICT,
     DataScope,
     coerce_data_scope,
 )
@@ -1547,6 +1548,61 @@ class GrantStore:
             )
         raise ProposalRefusedError(code, message, decision_id=decision_id)
 
+    def _check_scope_combination(
+        self,
+        new: GrantNode,
+        new_scope: DataScope | None,
+        eff_from: datetime,
+        eff_until: datetime | None,
+    ) -> None:
+        """Refuse a standing table grant whose scope cannot combine with the agent's others.
+
+        The database applies column rights to every row its row rules let through, so two
+        grants with different columns on different rows would compile to the wider
+        columns on all of those rows (scope_merge). Grants that combine cleanly (one
+        contains the other, or they share rows, or they share columns) are accepted.
+        """
+        from .scope_merge import merge_scopes
+
+        resource = new.resource.strip()
+        if not resource.startswith("table/") or "*" in resource:
+            return
+        tier = normalize_action(new.action)
+        others: list[GrantNode] = []
+        for g in self._hydrate_grants():
+            if (
+                g.grant_id == new.grant_id
+                or g.grant_id == new.supersedes
+                or g.subject != new.subject
+                or g.resource.strip() != resource
+                or g.status != GrantStatus.APPROVED
+                or g.revoked_at is not None
+                or g.execution_mode != ExecutionMode.STANDING
+            ):
+                continue
+            g_from = _ensure_utc(g.effective_from) if g.effective_from else None
+            g_until = _ensure_utc(g.effective_until) if g.effective_until else None
+            if g_until is not None and g_until <= eff_from:
+                continue  # ended before the new grant starts
+            if eff_until is not None and g_from is not None and g_from >= eff_until:
+                continue  # starts after the new grant ends
+            others.append(g)
+        groups = [("read", [g for g in others if normalize_action(g.action).rank >= ActionTier.READ.rank])]
+        if tier.rank >= ActionTier.WRITE.rank:
+            groups.append(
+                ("write", [g for g in others if normalize_action(g.action).rank >= ActionTier.WRITE.rank])
+            )
+        for label, group in groups:
+            if not group:
+                continue
+            merged = merge_scopes([new_scope, *(g.data_scope for g in group)])
+            if not merged.exact:
+                ids = ", ".join(sorted(g.grant_id for g in group))
+                raise DataScopeError(
+                    SCOPES_CONFLICT,
+                    f"{merged.reason} ({label} on {resource}; existing grants: {ids})",
+                )
+
     def approve_grant(
         self,
         grant_id: str,
@@ -1654,6 +1710,9 @@ class GrantStore:
                 "Choose how a row links to a person before approving "
                 "(a column such as account_owner, or a link table such as account_team)",
             )
+
+        if eff_exec_mode == ExecutionMode.STANDING:
+            self._check_scope_combination(existing, eff_scope, eff_from, eff_until)
 
         eff_sens = _derive_sensitivity(existing.resource, existing.sensitivity)
         eff_risk = (
@@ -2498,21 +2557,11 @@ class GrantStore:
                 dl.RULE_CONTROL_PLANE_PROTECTED,
                 f"Agents cannot {action.value} protected control-plane resource {clean_res}",
             )
-        require_signed, trusted_keys, max_ttl = self._graph._resolve_signature_policy()
-        revoked_map: dict[str, datetime | None] = {}
-        store_id: str | None = None
-        if require_signed:
-            if not trusted_keys:
-                return stop(
-                    dl.RULE_NO_TRUSTED_KEYS, "Signed approvals required but no trusted keys"
-                )
-            store_id = self._graph.store_id
-            srl_ok, revoked_map = self._verified_revoked_grant_map(trusted_keys)
-            if not srl_ok:
-                return stop(
-                    dl.RULE_REVOCATION_LIST_UNVERIFIED,
-                    "Signed revocation list or its watermark could not be verified",
-                )
+        from .grant_filter import grant_refusal, resolve_grant_policy
+
+        policy = resolve_grant_policy(self._graph)
+        if policy.stop is not None:
+            return stop(*policy.stop)
 
         ancestors = set(ancestors_for_resource(self._store, clean_res))
         declared_tool_mode = get_declared_tool_mode(self._store, clean_res)
@@ -2541,48 +2590,10 @@ class GrantStore:
             if g.subject != norm_subject:
                 refuse(g, dl.CAND_SUBJECT_MISMATCH, f"Grant subject is {g.subject}")
                 continue
-            if g.grant_id in revoked_map:
-                signed_revoked_at = revoked_map[g.grant_id]
-                if signed_revoked_at is None or t >= _ensure_utc(signed_revoked_at):
-                    refuse(
-                        g,
-                        dl.CAND_REVOKED,
-                        "In signed revocation list"
-                        + (f" since {signed_revoked_at.isoformat()}" if signed_revoked_at else ""),
-                    )
-                    continue
-            if not g.is_active_at(t):
-                refuse(
-                    g,
-                    dl.CAND_OUTSIDE_WINDOW,
-                    f"status={g.status.value} from={_iso_opt(g.effective_from)} "
-                    f"until={_iso_opt(g.effective_until)} revoked_at={_iso_opt(g.revoked_at)}",
-                )
+            refusal = grant_refusal(g, policy, t)
+            if refusal is not None:
+                refuse(g, *refusal)
                 continue
-            if require_signed and (
-                g.approval_signed is False
-                or not g.verify_signature(trusted_keys, store_id=store_id)
-            ):
-                refuse(
-                    g,
-                    dl.CAND_SIGNATURE_INVALID,
-                    "Approval unsigned" if g.approval_signed is False else "Signature did not verify",
-                )
-                continue
-            if max_ttl is not None:
-                if g.approved_effective_until is None or g.effective_from is None:
-                    refuse(g, dl.CAND_TTL_EXCEEDED, "Grant has no signed start or end date")
-                    continue
-                signed_duration = (
-                    _ensure_utc(g.approved_effective_until) - _ensure_utc(g.effective_from)
-                ).total_seconds()
-                if signed_duration > max_ttl:
-                    refuse(
-                        g,
-                        dl.CAND_TTL_EXCEEDED,
-                        f"Signed duration {int(signed_duration)}s exceeds max {max_ttl}s",
-                    )
-                    continue
 
             g_res = g.resource.strip()
             direct_or_wild = _resource_matches(g_res, clean_res)

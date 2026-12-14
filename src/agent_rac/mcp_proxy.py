@@ -1740,6 +1740,7 @@ class McpPolicyProxy:
                 login=login,
                 mapper=self._person_mapper,
                 claimed_person=obo,
+                table_check=self._check_derived_resources,
             )
             if dec.allowed:
                 continue
