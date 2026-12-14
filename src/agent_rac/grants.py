@@ -1562,11 +1562,13 @@ class GrantStore:
         columns on all of those rows (scope_merge). Grants that combine cleanly (one
         contains the other, or they share rows, or they share columns) are accepted.
         """
-        from .scope_merge import merge_scopes
+        from .scope_merge import canonical_table, merge_scopes
 
         resource = new.resource.strip()
         if not resource.startswith("table/") or "*" in resource:
             return
+        # "table/orders" and "table/public.orders" are one table in the database.
+        table = canonical_table(resource)
         tier = normalize_action(new.action)
         others: list[GrantNode] = []
         for g in self._hydrate_grants():
@@ -1574,7 +1576,8 @@ class GrantStore:
                 g.grant_id == new.grant_id
                 or g.grant_id == new.supersedes
                 or g.subject != new.subject
-                or g.resource.strip() != resource
+                or not g.resource.strip().startswith("table/")
+                or canonical_table(g.resource) != table
                 or g.status != GrantStatus.APPROVED
                 or g.revoked_at is not None
                 or g.execution_mode != ExecutionMode.STANDING
@@ -2000,6 +2003,7 @@ class GrantStore:
         reasoning: str | None = None,
         sensitivity: SensitivityLevel | str | None = None,
         execution_mode: ExecutionMode | str | None = None,
+        data_scope: DataScope | dict[str, Any] | str | None = None,
         at: datetime | None = None,
         signer: Any = None,
     ) -> GrantNode:
@@ -2011,6 +2015,10 @@ class GrantStore:
         E14: like ``approve_grant``, the approver must pass ``execution_mode``
         explicitly, and ``risk_level`` is the approver's value or recomputed from the
         action and sensitivity (never copied from the superseded grant or proposal).
+
+        Row and column scope: *data_scope* when given, else the scope the superseded
+        grant carries (its approved scope, or for a proposal the requested one, under
+        the same rules as ``approve_grant``). A replacement never loses the scope.
         """
         new_exec_mode = _coerce_execution_mode(execution_mode, what="edit_and_supersede_grant")
         existing = self.get_grant(grant_id)
@@ -2078,7 +2086,42 @@ class GrantStore:
                 msg = f"Approval TTL exceeds max_approval_ttl_seconds={max_ttl}s"
                 raise ValueError(msg)
 
+        # Row and column scope carries over unless the approver passes a new one.
+        if data_scope is not None:
+            carried = coerce_data_scope(data_scope)
+        elif existing.status == GrantStatus.APPROVED:
+            carried = existing.data_scope
+        else:
+            carried = existing.requested_data_scope
+            if carried is not None and carried.all_columns:
+                raise DataScopeError(
+                    DATA_SCOPE_INVALID,
+                    "The request asks for all columns. Pass data_scope to approve it, "
+                    "with all_columns=True only if every column is meant.",
+                )
+        new_scope = _validate_scope_for(new_resource, carried)
+        if new_scope is not None and new_scope.missing_link():
+            raise DataScopeError(
+                ROW_LINK_REQUIRED,
+                "Choose how a row links to a person before approving "
+                "(a column such as account_owner, or a link table such as account_team)",
+            )
+
         new_id = str(uuid.uuid4())
+        if new_exec_mode == ExecutionMode.STANDING:
+            self._check_scope_combination(
+                existing.model_copy(
+                    update={
+                        "grant_id": new_id,
+                        "action": new_action,
+                        "resource": new_resource,
+                        "supersedes": existing.grant_id,
+                    }
+                ),
+                new_scope,
+                eff_from,
+                eff_until,
+            )
         new_iri = _grant_iri(new_id)
         old_node = pyoxigraph.NamedNode(existing.iri)
         new_node = pyoxigraph.NamedNode(new_iri)
@@ -2220,6 +2263,15 @@ class GrantStore:
                     new_node, pyoxigraph.NamedNode(P_SENSITIVITY), _lit(new_sens), graph_node
                 )
             )
+        if new_scope is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    new_node,
+                    pyoxigraph.NamedNode(P_DATA_SCOPE),
+                    _lit(new_scope.to_json()),
+                    graph_node,
+                )
+            )
         quads.append(
             pyoxigraph.Quad(
                 new_node,
@@ -2253,6 +2305,7 @@ class GrantStore:
                 status=GrantStatus.APPROVED.value,
                 store_id=self._graph.store_id,
                 execution_mode=new_exec_mode.value,
+                data_scope=new_scope.to_json() if new_scope is not None else None,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(

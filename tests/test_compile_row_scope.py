@@ -180,7 +180,7 @@ def test_different_columns_on_different_rows_refused(
     )
     _approve(pg, "read", "table/orders")
     ddl = _ddl(pg)
-    assert "-- REFUSED: people: These permissions give different columns on different rows." in ddl
+    assert "-- REFUSED: public.people: These permissions give different columns on different rows." in ddl
     assert '"public"."people" TO' not in ddl
     assert 'ON "public"."people"' not in ddl
     assert "ENABLE ROW LEVEL SECURITY" not in ddl
@@ -200,7 +200,7 @@ def test_refusal_checks_write_commands_too(
         {"rows": "filter", "filter": {"column": "region", "value": "EU"}, "columns": ["id", "ssn"]},
     )
     ddl = _ddl(pg)
-    assert "-- REFUSED: people:" in ddl
+    assert "-- REFUSED: public.people:" in ddl
     assert "GRANT SELECT" not in ddl and "GRANT INSERT" not in ddl
 
 
@@ -642,7 +642,7 @@ def test_real_refused_table_gets_nothing(
         {"rows": "filter", "filter": {"column": "region", "value": "EU"}, "columns": ["id", "amount"]},
     )
     ddl = _ddl(pg)
-    assert "-- REFUSED: sales:" in ddl
+    assert "-- REFUSED: public.sales:" in ddl
     r = cluster.psql(ddl)
     assert r.returncode == 0, r.stderr
     bad = cluster.psql(_as_agent("SELECT id FROM sales;", None))

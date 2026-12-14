@@ -164,3 +164,23 @@ __all__ = [
     "table_base_rule_name",
     "table_rule_name",
 ]
+
+
+def canonical_table(name: str, schema: str = "public") -> str:
+    """``schema.table`` for a table resource name; ``orders`` and ``public.orders`` match.
+
+    Unqualified names take *schema* (the database default, ``public``). Names are
+    compared as Postgres folds unquoted identifiers: in lower case.
+    """
+    n = name.strip().removeprefix("table/").strip().lower()
+    return n if "." in n else f"{schema.lower()}.{n}"
+
+
+def table_names(name: str, schema: str = "public") -> list[str]:
+    """Every resource spelling of one table: ``schema.table`` and, in *schema*, ``table``."""
+    full = canonical_table(name, schema)
+    sch, _, rel = full.rpartition(".")
+    out = [full]
+    if sch == schema.lower():
+        out.append(rel)
+    return out

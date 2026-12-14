@@ -106,16 +106,31 @@ def _is_local_http(url: str) -> bool:
 def _is_private_ip_literal(host: str) -> bool:
     """True for an IP-literal host that is not a public address (metadata, private, loopback).
 
-    Host names are allowed (on-premises providers often use internal names); only raw
-    addresses such as 169.254.169.254 or 10.0.0.5 are refused for https URLs.
+    Covers canonical IPv4/IPv6 literals and non-canonical IPv4 forms that resolvers accept
+    (decimal ``2852039166``, hex ``0xa9fea9fe``, octal ``012.0.0.1``, short ``127.1``); a
+    malformed numeric host is refused. Ordinary host names are allowed (on-premises
+    providers often use internal names).
     """
     import ipaddress
 
+    from agent_rac.netsafety import (
+        UnsafeHostError,
+        _looks_numeric_ipv4,
+        is_global_ip,
+        parse_inet_aton,
+    )
+
+    candidate = host.strip("[]")
     try:
-        ip = ipaddress.ip_address(host.strip("[]"))
+        return not is_global_ip(ipaddress.ip_address(candidate))
     except ValueError:
+        pass
+    if not _looks_numeric_ipv4(candidate):
         return False
-    return not ip.is_global
+    try:
+        return not is_global_ip(parse_inet_aton(candidate))
+    except UnsafeHostError:
+        return True
 
 
 def _is_allowed_url(url: str) -> bool:

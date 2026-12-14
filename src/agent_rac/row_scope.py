@@ -110,6 +110,12 @@ class SqlColumns(BaseModel):
     tables: dict[str, set[str]]  # table name -> names it is known by (name, alias)
     refs: list[tuple[str | None, str]]  # (qualifier or None, column or '*')
     targets: dict[str, list[str] | None]  # written table -> columns (None = all columns)
+    # Names of subqueries, functions and joins in FROM (and ON CONFLICT's "excluded"):
+    # qualifiers that are not tables.
+    other_names: set[str] = set()
+
+
+_NAMED_FROM_ITEMS = ("RangeSubselect", "RangeFunction", "RangeTableFunc", "JoinExpr")
 
 
 def sql_columns(raw: str) -> SqlColumns:
@@ -128,6 +134,7 @@ def sql_columns(raw: str) -> SqlColumns:
     tables: dict[str, set[str]] = {}
     refs: list[tuple[str | None, str]] = []
     targets: dict[str, list[str] | None] = {}
+    other_names: set[str] = {"excluded"}
 
     def rv_name(rv: dict[str, Any]) -> str:
         parts = [rv.get("schemaname"), rv.get("relname")]
@@ -169,6 +176,11 @@ def sql_columns(raw: str) -> SqlColumns:
                 walk({k: v for k, v in val.items() if k not in ("relname", "schemaname")})
             elif key == "ColumnRef" and isinstance(val, dict):
                 column_ref(val)
+            elif key in _NAMED_FROM_ITEMS and isinstance(val, dict):
+                alias = val.get("alias")
+                if isinstance(alias, dict) and alias.get("aliasname"):
+                    other_names.add(str(alias["aliasname"]).lower())
+                walk(val)
             elif key in ("InsertStmt", "UpdateStmt") and isinstance(val, dict):
                 rel = val.get("relation")
                 if isinstance(rel, dict):
@@ -196,7 +208,7 @@ def sql_columns(raw: str) -> SqlColumns:
                 walk(val)
 
     walk(tree.get("stmts"))
-    return SqlColumns(tables=tables, refs=refs, targets=targets)
+    return SqlColumns(tables=tables, refs=refs, targets=targets, other_names=other_names)
 
 
 def _column_problem(cols: SqlColumns, table: str, columns: list[str] | None) -> str | None:
@@ -206,20 +218,23 @@ def _column_problem(cols: SqlColumns, table: str, columns: list[str] | None) -> 
     allowed = set(columns)
     names = cols.tables.get(table, {table})
     every_name = set().union(*cols.tables.values()) if cols.tables else set()
+    known = every_name | cols.other_names
     for qual, col in cols.refs:
         # "public.orders.ssn" and "db.public.orders.ssn" name the same column as
         # "orders.ssn": compare the qualifier's trailing parts with the table's names.
         q_parts = qual.split(".") if qual else []
         tails = {".".join(q_parts[i:]) for i in range(len(q_parts))}
+        # "orders", "public.orders" and "(public.orders).*" name the whole row: the
+        # table's name where a column belongs, behind nothing or a schema qualifier.
+        if col in names and (qual is None or not (tails & known)):
+            return f"a whole-row reference to {table} would return hidden columns"
         mine = qual is None or bool(tails & names)
-        if not mine and len(q_parts) > 1 and not (tails & every_name):
+        if not mine and not (tails & known):
             return f"the qualified reference {qual}.{col} could not be matched to a table"
         if not mine:
             continue
         if col == "*":
             return f"'*' would return columns of {table} the permission does not list"
-        if qual is None and col in names:
-            return f"a whole-row reference to {table} would return hidden columns"
         if col not in allowed:
             # Unqualified names are checked against every scoped table (fails closed).
             return f"column {col!r} of {table} is not listed in the permission"
@@ -241,20 +256,23 @@ APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
 
 
 def _table_scope(
-    graph: Any, table: str, action: str, record: Any
+    graph: Any, table: str, action: str, records: list[Any], schema: str = "public"
 ) -> tuple[TableScope, str | None]:
-    """The scope for *table* from the grants the table decision *record* matched.
+    """The scope for *table* from the grants the table decisions *records* matched.
 
-    The scope is read from the same evaluation that allowed the table, never from a
-    second search, so both checks always agree on which grants count (grant_filter).
-    Returns the scope and, when the matched scopes cannot be combined, the reason.
+    The scope is read from the same evaluations that allowed the table (one per
+    spelling of its name), never from a second search, so both checks always agree on
+    which grants count (grant_filter). Returns the scope and, when the matched scopes
+    cannot be combined, the reason.
     """
     from .grants import ExecutionMode
-    from .scope_merge import merge_scopes
+    from .scope_merge import canonical_table, merge_scopes
 
-    subjects = getattr(record, "subjects", None) or []
-    # The agent's own grants define the scope; a person's grants only narrow the decision.
-    matched = subjects[0].matched_grants if subjects else list(record.matched_grants or [])
+    matched: list[str] = []
+    for record in records:
+        subjects = getattr(record, "subjects", None) or []
+        # The agent's own grants define the scope; a person's grants only narrow it.
+        matched += subjects[0].matched_grants if subjects else list(record.matched_grants or [])
     grants = []
     for gid in dict.fromkeys(matched):
         g = graph.grant_store.get_grant(gid)
@@ -264,7 +282,12 @@ def _table_scope(
         return TableScope(table=table, grant_id=None, scope=None, action=action), None
     scopes = [g.data_scope for g in grants]
     merged = merge_scopes(scopes)
-    exact_resource = f"table/{table}"
+    full = canonical_table(table, schema)
+
+    def same_table(resource: str) -> bool:
+        res = resource.strip()
+        return res.startswith("table/") and "*" not in res and canonical_table(res, schema) == full
+
     ts = TableScope(
         table=table,
         grant_id=grants[0].grant_id,
@@ -272,7 +295,7 @@ def _table_scope(
         action=action,
         grant_ids=[g.grant_id for g in grants],
         scopes=list(merged.scopes),
-        rule_scopes=[g.data_scope for g in grants if g.resource.strip() == exact_resource],
+        rule_scopes=[g.data_scope for g in grants if same_table(g.resource)],
         columns=sorted(merged.columns) if merged.columns is not None else None,
         needs_person=merged.needs_person,
     )
@@ -307,6 +330,7 @@ def check_scoped_request(
     database: DatabaseKind | None = None,
     at: datetime | None = None,
     table_check: bool = True,
+    schema: str = "public",
 ) -> ScopeDecision:
     """Check one SQL request against row/column scopes; log and return the decision.
 
@@ -318,8 +342,12 @@ def check_scoped_request(
     ``ON_BEHALF_OF_REQUIRED``, ``ON_BEHALF_OF_MISMATCH`` and ``COLUMN_NOT_ALLOWED``.
     (``ROW_SCOPE_NOT_ENFORCED`` and ``PRIVILEGED_CONNECTION`` need the database and are
     checked by ``ScopedSession``.)
+
+    ``orders`` and ``<schema>.orders`` name one table: grants on either spelling are
+    combined for the scope (the table check itself is not widened).
     """
     from .guard import parse_sql_resources
+    from .scope_merge import table_names
 
     t = at or datetime.now(UTC)
     db = database or DatabaseKind()
@@ -368,7 +396,13 @@ def check_scoped_request(
                 None,
                 tables,
             )
-        ts, conflict = _table_scope(graph, name, action, record)
+        records = [record]
+        for alias in table_names(name, schema):
+            if alias != name:
+                other = graph.explain_access(agent_id, action, f"table/{alias}", at=t)
+                if other.decision == "allow":
+                    records.append(other)
+        ts, conflict = _table_scope(graph, name, action, records, schema)
         tables.append(ts)
         if conflict:
             return done(False, SCOPES_CONFLICT, f"{res}: {conflict}", None, tables)
@@ -466,8 +500,9 @@ def row_rule_name(grant_id: str, scope: DataScope) -> str:
     return f"rac_{clean}_{scope.digest()}"
 
 
-# The compiled row rule checked for each request action (compiler: one rule per command).
-_RULE_COMMAND = {"read": "SELECT", "write": "UPDATE", "delete": "DELETE"}
+# The compiled row rules checked for each request action (compiler: one rule per
+# command; a write may be an INSERT or an UPDATE, so both are checked).
+_RULE_COMMANDS = {"read": ("SELECT",), "write": ("INSERT", "UPDATE"), "delete": ("DELETE",)}
 
 _PRIVILEGED_SQL = (
     "SELECT r.rolsuper OR r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user"
@@ -520,25 +555,35 @@ class ScopedSession:
                 PRIVILEGED_CONNECTION,
                 "The agent's connection runs as a role that skips row rules.",
             )
-        if self.database.kind != "setup_b":
-            return  # setup A: the customer's own row rules apply
         from .scope_merge import table_rule_name
 
+        # Setup A: the customer's own row rules limit the rows, so row security must be
+        # on for the table. Setup B: rac's compiled rules must also be in place.
+        own_rules = self.database.kind != "setup_b"
         for ts in dec.tables:
             if not ts.scoped or ts.all_rows or ts.grant_id is None:
                 continue
             schema, _, table = ts.table.rpartition(".")
-            command = _RULE_COMMAND.get(ts.action, "SELECT")
-            name = table_rule_name(self.agent_id, command, ts.rule_scopes)
-            cur.execute(_RULE_SQL, (name, schema or self.schema, table))
-            got = cur.fetchone()
-            if got is None or not got[0] or not got[1]:
-                raise self._refuse(
-                    dec,
-                    ROW_SCOPE_NOT_ENFORCED,
-                    f"The database rules for {ts.table} are missing or older than the "
-                    "permission. Apply the output of 'rac compile --target postgres'.",
-                )
+            names = (
+                [None]
+                if own_rules
+                else [
+                    table_rule_name(self.agent_id, cmd, ts.rule_scopes)
+                    for cmd in _RULE_COMMANDS.get(ts.action, ("SELECT",))
+                ]
+            )
+            for name in names:
+                cur.execute(_RULE_SQL, (name or "", schema or self.schema, table))
+                got = cur.fetchone()
+                if got is None or not got[0] or (name is not None and not got[1]):
+                    raise self._refuse(
+                        dec,
+                        ROW_SCOPE_NOT_ENFORCED,
+                        f"Row security is off for {ts.table}, so its row limit would not apply."
+                        if own_rules and got is not None
+                        else f"The database rules for {ts.table} are missing or older than "
+                        "the permission. Apply the output of 'rac compile --target postgres'.",
+                    )
 
     def run(
         self,
@@ -557,6 +602,7 @@ class ScopedSession:
             mapper=self.mapper,
             claimed_person=claimed_person,
             database=self.database,
+            schema=self.schema,
         )
         if not dec.allowed:
             raise ScopeRefusedError(dec.code or "DENIED", dec.message or "Refused", dec.decision_id)

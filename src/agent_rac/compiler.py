@@ -359,15 +359,18 @@ def compile_postgres_grants(
         if parsed is None:
             continue
         scope: DataScope | None = getattr(g, "data_scope", None)
-        q_tbl = _quote_pg_ident(table_name if "." in table_name else f"{schema}.{table_name}")
+        # One key per database table: "orders" and "public.orders" are the same table,
+        # and unquoted SQL names fold to lower case.
+        key = f"{parsed[0] or schema}.{parsed[1]}".lower()
+        q_tbl = _quote_pg_ident(key)
         row = _row_predicate(scope, q_tbl, schema)
         if row is None:
             continue  # fail closed: a row scope that cannot be compiled grants nothing
         pred, fn = row
-        by_table.setdefault(table_name, []).append(
+        by_table.setdefault(key, []).append(
             _TableGrant(normalize_action(g.action), scope, pred, fn)
         )
-        parsed_tables[table_name] = (parsed[0] or schema, parsed[1])
+        parsed_tables[key] = ((parsed[0] or schema).lower(), parsed[1].lower())
 
     schemas_used: set[str] = {schema}
     refused: list[str] = []
