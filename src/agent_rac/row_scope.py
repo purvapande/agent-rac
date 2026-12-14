@@ -113,6 +113,8 @@ class SqlColumns(BaseModel):
     # Names of subqueries, functions and joins in FROM (and ON CONFLICT's "excluded"):
     # qualifiers that are not tables.
     other_names: set[str] = set()
+    # Constructs that use columns without naming them (NATURAL JOIN, ON CONSTRAINT).
+    implicit: list[str] = []
 
 
 _NAMED_FROM_ITEMS = ("RangeSubselect", "RangeFunction", "RangeTableFunc", "JoinExpr")
@@ -135,6 +137,7 @@ def sql_columns(raw: str) -> SqlColumns:
     refs: list[tuple[str | None, str]] = []
     targets: dict[str, list[str] | None] = {}
     other_names: set[str] = {"excluded"}
+    implicit: list[str] = []
 
     def rv_name(rv: dict[str, Any]) -> str:
         parts = [rv.get("schemaname"), rv.get("relname")]
@@ -180,6 +183,21 @@ def sql_columns(raw: str) -> SqlColumns:
                 alias = val.get("alias")
                 if isinstance(alias, dict) and alias.get("aliasname"):
                     other_names.add(str(alias["aliasname"]).lower())
+                if key == "JoinExpr":
+                    if val.get("isNatural"):
+                        implicit.append("a NATURAL JOIN compares every column the tables share")
+                    # JOIN ... USING (col) compares that column of both sides.
+                    for item in val.get("usingClause") or []:
+                        refs.append((None, str(item.get("String", {}).get("sval", "")).lower()))
+                walk(val)
+            elif key == "IndexElem" and isinstance(val, dict):
+                # ON CONFLICT (col): the conflict test reads that column.
+                if val.get("name"):
+                    refs.append((None, str(val["name"]).lower()))
+                walk(val)
+            elif key == "infer" and isinstance(val, dict):
+                if val.get("conname"):
+                    implicit.append("ON CONFLICT ON CONSTRAINT tests the constraint's columns")
                 walk(val)
             elif key in ("InsertStmt", "UpdateStmt") and isinstance(val, dict):
                 rel = val.get("relation")
@@ -208,7 +226,9 @@ def sql_columns(raw: str) -> SqlColumns:
                 walk(val)
 
     walk(tree.get("stmts"))
-    return SqlColumns(tables=tables, refs=refs, targets=targets, other_names=other_names)
+    return SqlColumns(
+        tables=tables, refs=refs, targets=targets, other_names=other_names, implicit=implicit
+    )
 
 
 def _column_problem(cols: SqlColumns, table: str, columns: list[str] | None) -> str | None:
@@ -219,6 +239,8 @@ def _column_problem(cols: SqlColumns, table: str, columns: list[str] | None) -> 
     names = cols.tables.get(table, {table})
     every_name = set().union(*cols.tables.values()) if cols.tables else set()
     known = every_name | cols.other_names
+    if cols.implicit:
+        return f"{cols.implicit[0]}, including columns of {table} the permission does not list"
     for qual, col in cols.refs:
         # "public.orders.ssn" and "db.public.orders.ssn" name the same column as
         # "orders.ssn": compare the qualifier's trailing parts with the table's names.
@@ -226,7 +248,9 @@ def _column_problem(cols: SqlColumns, table: str, columns: list[str] | None) -> 
         tails = {".".join(q_parts[i:]) for i in range(len(q_parts))}
         # "orders", "public.orders" and "(public.orders).*" name the whole row: the
         # table's name where a column belongs, behind nothing or a schema qualifier.
-        if col in names and (qual is None or not (tails & known)):
+        # Only a real table name counts as a qualifier here: a subquery named "public"
+        # must not turn public.orders into a column reference.
+        if col in names and (qual is None or not (tails & every_name)):
             return f"a whole-row reference to {table} would return hidden columns"
         mine = qual is None or bool(tails & names)
         if not mine and not (tails & known):

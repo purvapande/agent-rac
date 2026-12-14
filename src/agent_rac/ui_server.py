@@ -331,6 +331,33 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
 
             return True, HTTPStatus.OK, ""
 
+        def _refuse_flagged(self, pending: Any, acknowledged: bool) -> bool:
+            """Send 409 for a proposal screening blocked, or flagged and not acknowledged."""
+            if pending is None or pending.status.value != "proposed":
+                return False
+            if pending.recommendation == "blocked":
+                self._send_json(
+                    {
+                        "detail": "A permanent rule refuses this grant for an agent.",
+                        "code": "blocked_by_rule",
+                        "reasons": pending.recommendation_reasons,
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return True
+            if pending.recommendation == "reject" and not acknowledged:
+                # The human decides, but must confirm they saw why it was flagged.
+                self._send_json(
+                    {
+                        "detail": "Flagged as not recommended. Confirm to approve.",
+                        "code": "acknowledge_required",
+                        "reasons": pending.recommendation_reasons,
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return True
+            return False
+
         def _send_json(
             self,
             payload: Any,
@@ -996,32 +1023,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     approver = state.approver_id
                     if op == "approve":
                         ttl = body.get("ttl_seconds")
-                        pending = state.graph.get_grant(grant_id)
-                        if pending is not None and pending.recommendation == "blocked":
-                            self._send_json(
-                                {
-                                    "detail": "A permanent rule refuses this grant for an agent.",
-                                    "code": "blocked_by_rule",
-                                    "reasons": pending.recommendation_reasons,
-                                },
-                                HTTPStatus.CONFLICT,
-                            )
-                            return
                         acknowledged = body.get("acknowledge_recommendation") is True
-                        if (
-                            pending is not None
-                            and pending.recommendation == "reject"
-                            and not acknowledged
-                        ):
-                            # The human decides, but must confirm they saw why it was flagged.
-                            self._send_json(
-                                {
-                                    "detail": "Flagged as not recommended. Confirm to approve.",
-                                    "code": "acknowledge_required",
-                                    "reasons": pending.recommendation_reasons,
-                                },
-                                HTTPStatus.CONFLICT,
-                            )
+                        if self._refuse_flagged(state.graph.get_grant(grant_id), acknowledged):
                             return
                         node = state.graph.approve_grant(
                             grant_id,
@@ -1056,6 +1059,9 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         return
                     if op == "supersede":
                         ttl = body.get("ttl_seconds")
+                        acknowledged = body.get("acknowledge_recommendation") is True
+                        if self._refuse_flagged(state.graph.get_grant(grant_id), acknowledged):
+                            return
                         node = state.graph.edit_and_supersede_grant(
                             grant_id,
                             approver,
@@ -1067,6 +1073,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             reasoning=body.get("reasoning"),
                             execution_mode=_require_execution_mode(body),
                             signer=state.approval_signer,
+                            acknowledge_recommendation=acknowledged,
+                            data_scope=_scope_from_body(body),
                         )
                         self._send_json(_serialize_grant(node))
                         return

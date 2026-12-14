@@ -2006,6 +2006,7 @@ class GrantStore:
         data_scope: DataScope | dict[str, Any] | str | None = None,
         at: datetime | None = None,
         signer: Any = None,
+        acknowledge_recommendation: bool = False,
     ) -> GrantNode:
         """Close *grant_id* and append a new approved Grant Node with ``supersedes`` link.
 
@@ -2019,6 +2020,11 @@ class GrantStore:
         Row and column scope: *data_scope* when given, else the scope the superseded
         grant carries (its approved scope, or for a proposal the requested one, under
         the same rules as ``approve_grant``). A replacement never loses the scope.
+
+        Screening: the replacement is screened like a new proposal; a permission-system
+        target is refused, and replacing a grant flagged "reject" (or replacing any grant
+        with one that would be flagged) is recorded as an approval override, as in
+        ``approve_grant``.
         """
         new_exec_mode = _coerce_execution_mode(execution_mode, what="edit_and_supersede_grant")
         existing = self.get_grant(grant_id)
@@ -2058,6 +2064,13 @@ class GrantStore:
             new_resource,
             sensitivity if sensitivity is not None else existing.sensitivity,
         )
+        new_mark, new_reasons = _propose_gate_mark(existing.subject, new_action, new_resource, new_sens)
+        if new_mark == "blocked":
+            msg = (
+                "denied: agents may not change or use the permission system "
+                f"({'; '.join(new_reasons) or 'permission system resource'})"
+            )
+            raise PermissionError(msg)
         new_risk = (
             _coerce_risk_level(risk_level)
             if risk_level is not None
@@ -2330,6 +2343,26 @@ class GrantStore:
             self._record_signed_revocation(existing.grant_id, eff_signer, now)
         created = self.get_grant(new_id)
         assert created is not None
+        flagged = existing.status == GrantStatus.PROPOSED and existing.recommendation == "reject"
+        if flagged or new_mark == "reject":
+            log = getattr(self._graph, "decision_log", None)
+            if log is not None:
+                log.write(
+                    {
+                        "record_version": 1,
+                        "record_type": "approval_override",
+                        "timestamp": _utcnow().isoformat(),
+                        "grant_id": new_id,
+                        "supersedes": existing.grant_id,
+                        "agent_id": existing.subject,
+                        "action": new_action,
+                        "resource": new_resource,
+                        "approved_by": approver,
+                        "recommendation": "reject",
+                        "reasons": (existing.recommendation_reasons if flagged else []) + list(new_reasons),
+                        "acknowledged": bool(acknowledge_recommendation),
+                    }
+                )
         return created
 
     # ── Read & History Queries ─────────────────────────────────────────────

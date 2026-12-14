@@ -18,6 +18,7 @@ hierarchical inheritance while enforcing sensitivity-guarded boundaries:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import unicodedata
@@ -991,15 +992,61 @@ _PERMISSION_SYSTEM_DIRS = frozenset({".agent_rac", "agent_rac"})
 # Web hosts that serve Agent RAC's own dashboard. Registered automatically when the
 # dashboard starts in this process; add others with AGENT_RAC_UI_HOSTS (comma separated).
 _PERMISSION_SYSTEM_HOSTS: set[str] = set()
-_LOOPBACK_ALIASES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0", "::"})
+_URL_HEADS = frozenset({"api", "http", "https", "url", "web", "endpoint"})
+
+
+def _canonical_host(raw: str) -> str:
+    """Canonical host token: lowercase, no brackets, no ``:port``, no trailing dots.
+
+    ``[::1]:8787`` -> ``::1``; ``host:8787`` -> ``host``; an unbracketed string with two
+    or more colons is an IPv6 literal (no port).
+    """
+    h = (raw or "").strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        h = h[1:end] if end > 0 else h[1:]
+    elif h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h.strip("[]").rstrip(".")
+
+
+def _host_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse *host* as an IP (inet_aton semantics for IPv4); IPv4-mapped IPv6 maps to IPv4."""
+    from .netsafety import UnsafeHostError, _looks_numeric_ipv4, parse_inet_aton
+
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        if host and ":" not in host and _looks_numeric_ipv4(host):
+            try:
+                ip = parse_inet_aton(host)
+            except UnsafeHostError:
+                return None
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        packed = ip.packed
+        if packed[:12] == b"\x00" * 12:  # IPv4-compatible (::a.b.c.d), includes :: and ::1
+            if packed[12:] in (b"\x00\x00\x00\x00", b"\x00\x00\x00\x01"):
+                return ip
+            return ipaddress.IPv4Address(packed[12:])
+    return ip
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    ip = _host_ip(host)
+    return ip is not None and (ip.is_loopback or ip.is_unspecified)
 
 
 def register_permission_system_host(host: str) -> None:
     """Mark *host* as serving the permission system (agents may never call or browse it)."""
-    h = (host or "").strip().lower().strip("[]")
+    h = _canonical_host(host)
     if not h:
         return
-    if h in _LOOPBACK_ALIASES or h.startswith("127."):
+    if _is_loopback_host(h):
         _PERMISSION_SYSTEM_HOSTS.update({"localhost", "127.0.0.1", "::1"})
     _PERMISSION_SYSTEM_HOSTS.add(h)
 
@@ -1009,10 +1056,23 @@ def _permission_system_hosts() -> set[str]:
 
     hosts = set(_PERMISSION_SYSTEM_HOSTS)
     for raw in (os.getenv("AGENT_RAC_UI_HOSTS") or "").split(","):
-        h = raw.strip().lower().strip("[]")
+        h = _canonical_host(raw)
         if h:
-            hosts.add(h.split(":", 1)[0] if h.count(":") == 1 else h)
+            hosts.add(h)
     return hosts
+
+
+def _is_permission_system_host(host: str) -> bool:
+    c = _canonical_host(host)
+    if not c:
+        return False
+    registered = {r for r in (_canonical_host(x) for x in _permission_system_hosts()) if r}
+    if c in registered:
+        return True
+    if any(_is_loopback_host(r) for r in registered) and _is_loopback_host(c):
+        return True
+    ip = _host_ip(c)
+    return ip is not None and any(_host_ip(r) == ip for r in registered)
 
 
 def is_permission_system_resource(
@@ -1035,16 +1095,14 @@ def is_permission_system_resource(
     if low == "permissions" or low.startswith("permissions/"):
         return True
     head, _, rest = low.partition("/")
-    if head in ("api", "http", "https", "url", "web", "endpoint"):
-        host = rest.split("/", 1)[0].strip("[]")
-        if host and host in _permission_system_hosts():
-            return True
+    if head in _URL_HEADS and _is_permission_system_host(rest.split("/", 1)[0]):
+        return True
     for prefix in protected_paths:
         p = normalize_for_matching(prefix).strip().rstrip("/")
         if p and (low == p or low.startswith(p + "/")):
             return True
     parts = [x for x in re.split(r"[/\\]", rest) if x]
-    if head == "code" and any(x in _PERMISSION_SYSTEM_DIRS for x in parts):
+    if head not in _URL_HEADS and any(x in _PERMISSION_SYSTEM_DIRS for x in parts):
         return True
     for part in re.split(r"[/.\\]", rest or low):
         compact = re.sub(r"[^a-z0-9]", "", part)

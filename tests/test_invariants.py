@@ -124,6 +124,7 @@ def test_no_self_escalation_detects_agent_as_approved_by(oxigraph_tmp_path: Path
         run_all_invariants(pg.store)  # type: ignore[arg-type]
 
 
+@pytest.mark.usefixtures("legacy_propose_gate_off")
 def test_edit_and_supersede_atomic_rollback_on_escalation(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     g1 = pg.propose_grant("helper-bot", "read", "table/orders", proposed_by="scanner")
