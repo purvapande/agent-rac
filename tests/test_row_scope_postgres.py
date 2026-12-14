@@ -23,7 +23,8 @@ from agent_rac.data_scope import (
 )
 from agent_rac.graph import PermissionGraph
 from agent_rac.identity import VerifiedLogin
-from agent_rac.row_scope import ScopedSession, ScopeRefusedError, row_rule_name
+from agent_rac.row_scope import ScopedSession, ScopeRefusedError
+from agent_rac.scope_merge import table_rule_name
 
 pytestmark = pytest.mark.skipif(
     _pg_bindir() is None, reason="PostgreSQL server binaries not installed"
@@ -176,7 +177,7 @@ def test_dropped_policy_is_row_scope_not_enforced(
 ) -> None:
     cluster, pg, grant = db
     assert grant.data_scope is not None
-    name = row_rule_name(grant.grant_id, grant.data_scope)
+    name = table_rule_name(AGENT, "SELECT", [grant.data_scope])
     r = cluster.psql(f'DROP POLICY "{name}" ON revenue;')
     assert r.returncode == 0, r.stderr
     with cluster.connect(AGENT_ROLE) as conn:
