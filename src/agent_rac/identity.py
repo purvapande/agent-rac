@@ -103,11 +103,28 @@ def _is_local_http(url: str) -> bool:
     return parts.scheme == "http" and (parts.hostname or "") in _LOCAL_HOSTS
 
 
+def _is_private_ip_literal(host: str) -> bool:
+    """True for an IP-literal host that is not a public address (metadata, private, loopback).
+
+    Host names are allowed (on-premises providers often use internal names); only raw
+    addresses such as 169.254.169.254 or 10.0.0.5 are refused for https URLs.
+    """
+    import ipaddress
+
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return not ip.is_global
+
+
 def _is_allowed_url(url: str) -> bool:
     parts = urlsplit(url)
     if not parts.hostname or parts.username or parts.password:
         return False
-    return parts.scheme == "https" or _is_local_http(url)
+    if parts.scheme == "https":
+        return not _is_private_ip_literal(parts.hostname)
+    return _is_local_http(url)
 
 
 class OidcLoginConfig(BaseModel):
@@ -363,6 +380,11 @@ class OidcVerifier:
         jwks_uri = meta.get("jwks_uri")
         if not isinstance(jwks_uri, str) or not _is_allowed_url(jwks_uri):
             raise IdentityError(LOGIN_UNSUPPORTED, "jwks_uri must be an https URL")
+        # A remote (https) provider may not point key fetching at this machine.
+        if cfg.issuer.startswith("https:") and _is_local_http(jwks_uri):
+            raise IdentityError(
+                LOGIN_UNSUPPORTED, "jwks_uri of an https issuer must also be https"
+            )
         return _parse_jwks(self._get_json(jwks_uri, "JWKS"))
 
     def _keys(self, cfg: OidcLoginConfig, *, refresh: bool = False) -> list[dict[str, Any]]:

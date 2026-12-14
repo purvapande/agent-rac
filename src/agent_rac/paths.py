@@ -64,6 +64,9 @@ def canonical_code_path(path: str | os.PathLike[str], *, root: str | Path | None
     if not raw:
         msg = "Empty path"
         raise ValueError(msg)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        msg = f"Control character (such as NUL) in path: {raw!r}"
+        raise ValueError(msg)
     if raw.startswith("~"):
         raw = os.path.expanduser(raw).replace("\\", "/")
     try:

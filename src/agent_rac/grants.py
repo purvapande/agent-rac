@@ -1634,7 +1634,16 @@ class GrantStore:
                 )
                 raise ValueError(msg)
 
-        # Row and column scope: the approver's choice, else what was requested.
+        # Row and column scope: the approver's choice, else what was requested. "All
+        # columns" must be chosen on purpose, so a requested all-columns scope is never
+        # carried into the approval silently; the approver passes data_scope for it.
+        requested = existing.requested_data_scope
+        if data_scope is None and requested is not None and requested.all_columns:
+            raise DataScopeError(
+                DATA_SCOPE_INVALID,
+                "The request asks for all columns. Pass data_scope to approve it, "
+                "with all_columns=True only if every column is meant.",
+            )
         eff_scope = _validate_scope_for(
             existing.resource,
             coerce_data_scope(data_scope) if data_scope is not None else existing.requested_data_scope,

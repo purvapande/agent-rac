@@ -156,7 +156,13 @@ def sql_columns(raw: str) -> SqlColumns:
                         names = [
                             str(c.get("ResTarget", {}).get("name", "")).lower() for c in cols or []
                         ]
-                        targets[name] = names or None
+                        # INSERT ... ON CONFLICT DO UPDATE SET col = ... writes those too.
+                        occ = val.get("onConflictClause") or {}
+                        upd = [
+                            str(t.get("ResTarget", {}).get("name", "")).lower()
+                            for t in occ.get("targetList") or []
+                        ]
+                        targets[name] = (names + upd) if names else None
                     else:
                         names = [
                             str(t.get("ResTarget", {}).get("name", "")).lower()
@@ -177,8 +183,15 @@ def _column_problem(cols: SqlColumns, table: str, scope: DataScope) -> str | Non
         return None
     allowed = set(scope.columns)
     names = cols.tables.get(table, {table})
+    every_name = set().union(*cols.tables.values()) if cols.tables else set()
     for qual, col in cols.refs:
-        mine = qual is None or qual in names
+        # "public.orders.ssn" and "db.public.orders.ssn" name the same column as
+        # "orders.ssn": compare the qualifier's trailing parts with the table's names.
+        q_parts = qual.split(".") if qual else []
+        tails = {".".join(q_parts[i:]) for i in range(len(q_parts))}
+        mine = qual is None or bool(tails & names)
+        if not mine and len(q_parts) > 1 and not (tails & every_name):
+            return f"the qualified reference {qual}.{col} could not be matched to a table"
         if not mine:
             continue
         if col == "*":
@@ -480,6 +493,23 @@ class ScopedSession:
         *,
         claimed_person: str | None = None,
     ) -> list[tuple[Any, ...]]:
+        # The table check first: a row/column scope only narrows a grant that allows
+        # the table. Without this, a table with no grant at all had no scope to check.
+        from .guard import parse_sql_resources
+
+        try:
+            pairs = parse_sql_resources(sql)
+        except ValueError:
+            pairs = []  # check_scoped_request refuses and logs SQL_NOT_UNDERSTOOD
+        for action, resource in dict.fromkeys(pairs):
+            record = self.graph.explain_access(
+                self.agent_id, action, resource, on_behalf_of=claimed_person
+            )
+            if record.decision != "allow":
+                code = "APPROVAL_REQUIRED" if record.decision == "approval_required" else "ACCESS_DENIED"
+                raise ScopeRefusedError(
+                    code, f"{action} on {resource} is not allowed", record.decision_id
+                )
         dec = check_scoped_request(
             self.graph,
             self.agent_id,

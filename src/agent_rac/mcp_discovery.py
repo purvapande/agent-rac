@@ -962,6 +962,40 @@ def _sse_messages(chunks: Iterator[bytes]) -> Iterator[Any]:
     yield from flush()
 
 
+def _refuse_internal_host(url: str, shown: str) -> None:
+    """A project-file server may reach public hosts or this machine, nothing in between.
+
+    Loopback stays allowed (local dev servers are common, and the person confirmed the
+    URL). Cloud metadata, link-local and private network addresses are refused, both as
+    literals and as what the name resolves to.
+    """
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(url).hostname or "").strip("[]")
+    if not host:
+        raise McpDiscoveryError(f"server {shown} has no host")
+    try:
+        addrs = {ipaddress.ip_address(host)}
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            # Behind an HTTPS proxy the name may resolve only there; the request itself
+            # then fails or goes through the proxy. Literal addresses are always checked.
+            return
+        addrs = {ipaddress.ip_address(str(i[4][0]).split("%")[0]) for i in infos}
+    for ip in addrs:
+        if ip.is_loopback:
+            continue
+        if not ip.is_global:
+            raise McpDiscoveryError(
+                f"refusing to connect to {shown}: it comes from a project folder and "
+                "points at a private, link-local or cloud metadata address"
+            )
+
+
 def _list_http(
     server: McpServerConfig,
     timeout: float,
@@ -971,6 +1005,8 @@ def _list_http(
     if not server.url:
         raise McpDiscoveryError("server has no url configured")
     shown = server.display_url or redact_url(server.url)
+    if server.untrusted:
+        _refuse_internal_host(server.url, shown)
     config_headers = _server_headers(server)
     owns = client is None
     http = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
