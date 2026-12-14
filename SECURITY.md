@@ -50,3 +50,16 @@ Any access control system is only as strong as its **reference monitor**, which 
 ### 3. Cold-Start Full-Disk Rollback Boundary
 - If an agent has unrestricted write access to the entire filesystem and can roll back the embedded Oxigraph directory *before* a fresh enforcer process has seen the latest revocation sequence, `--max-ttl` bounds the maximum window.
 - For complete rollback immunity across cold restarts, run Oxigraph under a separate OS user / container where the agent only has read-only access (or store `revocation_watermark_path` outside the agent's writable paths).
+
+### 4. Row and Column Scope for SQL Tables
+- **Scoped table grants:** a `table/*` grant carries a `DataScope` that names the rows (all rows, a fixed filter such as `region = 'EU'`, or only the rows of the person the agent works for) and the columns the agent may use. All columns is an explicit approver choice; a requested all-columns scope is never carried into an approval silently.
+- **One grant filter:** `grant_filter` is the single place that decides whether a grant counts (signed revocation list, active window, approval signature, signed maximum duration). The access decision, the row/column check and the PostgreSQL compiler all use it, and the row/column check takes its scope from the exact grants the table decision matched.
+- **Combining grants:** several grants on one table combine when one contains the other, or they share rows, or they share columns. `approve_grant` refuses any other combination with `SCOPES_CONFLICT`, so every approved set compiles to an exact rows-by-columns boundary.
+- **Request check (`check_scoped_request`, `ScopedSession`):** runs the table check first (`ACCESS_DENIED`, `APPROVAL_REQUIRED`), then reads the statement with PostgreSQL's own parser and refuses columns outside the scope (`COLUMN_NOT_ALLOWED`), including schema-qualified references, `*`, whole-row references, `INSERT` without a column list and `ON CONFLICT DO UPDATE SET` targets. The person comes only from a verified OIDC login (`ON_BEHALF_OF_REQUIRED`, `ON_BEHALF_OF_MISMATCH`) and is set per transaction in `rac.person`.
+- **Database checks (`ScopedSession`):** refuses connections whose role is a superuser or bypasses row security (`PRIVILEGED_CONNECTION`), and refuses when the compiled row rule for the current set of grants is missing or out of date (`ROW_SCOPE_NOT_ENFORCED`).
+- **Compiled PostgreSQL rules (`rac compile --target postgres`):**
+  - Column-level `GRANT`s for the listed columns, after revoking every earlier table and column privilege of the role.
+  - One `RESTRICTIVE` row rule per table and command, named from the set of grants it implements, plus a permissive companion, so the agent's rows are exactly the approved rows whatever permissive policies the table already has.
+  - Person link tables are read through a `SECURITY DEFINER` function that returns only the current person's links; the agent's role holds no rights on the link table.
+  - Rules from earlier compiles that no longer match a grant are dropped.
+- **Deployment:** connect the agent as its own compiled role through `ScopedSession`. PostgreSQL then checks column privileges and row rules on every column and row the query actually touches, and every allowed and refused request is written to the hash-chained decision log.
