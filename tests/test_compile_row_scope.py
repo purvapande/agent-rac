@@ -54,6 +54,11 @@ def _approve(
     )
 
 
+def _allow_legacy_conflicts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model a store whose conflicting grants were approved before approval refused them."""
+    monkeypatch.setattr(G.GrantStore, "_check_scope_combination", lambda *a, **k: None)
+
+
 def _ddl(pg: PermissionGraph) -> str:
     return compile_postgres_grants(pg, AGENT, role_name=ROLE)
 
@@ -160,7 +165,10 @@ def test_same_rows_merge_columns(oxigraph_tmp_path: Path) -> None:
     assert "REFUSED" not in ddl
 
 
-def test_different_columns_on_different_rows_refused(oxigraph_tmp_path: Path) -> None:
+def test_different_columns_on_different_rows_refused(
+    oxigraph_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _allow_legacy_conflicts(monkeypatch)
     # (c) A: all rows, id; B: region = EU, id + ssn -> ssn would show on every row.
     pg = PermissionGraph()
     _approve(pg, "read", "table/people", {"columns": ["id"]})
@@ -179,7 +187,10 @@ def test_different_columns_on_different_rows_refused(oxigraph_tmp_path: Path) ->
     assert 'GRANT SELECT ON TABLE "public"."orders" TO "rac_upsell";' in ddl
 
 
-def test_refusal_checks_write_commands_too(oxigraph_tmp_path: Path) -> None:
+def test_refusal_checks_write_commands_too(
+    oxigraph_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _allow_legacy_conflicts(monkeypatch)
     pg = PermissionGraph()
     _approve(pg, "write", "table/people", {"columns": ["id"]})
     _approve(
@@ -616,7 +627,10 @@ def test_real_read_and_write_grants_on_different_rows(
 
 
 @_pg_only
-def test_real_refused_table_gets_nothing(oxigraph_tmp_path: Path, cluster: _Cluster) -> None:
+def test_real_refused_table_gets_nothing(
+    oxigraph_tmp_path: Path, cluster: _Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _allow_legacy_conflicts(monkeypatch)
     # (c) on a real database: the refused table stays unreadable.
     assert cluster.psql(_REGION_SQL).returncode == 0
     pg = PermissionGraph()
