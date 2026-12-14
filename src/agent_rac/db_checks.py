@@ -1,12 +1,11 @@
 """Onboarding checks on an agent's database settings (read-only).
 
-- ``admin_key_reason``: does a setting hold a master key that skips row rules?
+- ``admin_key_reason``: does a setting hold an admin key that sees every row?
   (a Supabase ``service_role`` key, or a database login as a superuser role)
-- ``row_protection_off``: is row-level security off on a table? (catalog read only)
 - ``connection_is_privileged``: does a connection run as a role that skips row rules?
 
-These never change a database. Their results become onboarding facts
-(``admin_key``, ``row_protection_off``) that screening turns into warnings.
+These never change a database. ``admin_key`` becomes an onboarding fact that screening
+turns into a warning.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 ADMIN_KEY = "admin_key"
-ROW_PROTECTION_OFF = "row_protection_off"
 
 _ADMIN_ROLES = frozenset(
     {
@@ -82,26 +80,8 @@ def connection_is_privileged(conn: Any) -> bool:
         cur.close()
 
 
-def row_protection_off(conn: Any, table: str, *, schema: str = "public") -> bool:
-    """True when row-level security is off (or the table is not found) for *table*."""
-    sch, _, name = table.rpartition(".")
-    cur = conn.cursor()
-    try:
-        cur.execute(
-            "SELECT c.relrowsecurity FROM pg_class c JOIN pg_namespace n "
-            "ON n.oid = c.relnamespace WHERE n.nspname = %s AND c.relname = %s",
-            (sch or schema, name),
-        )
-        row = cur.fetchone()
-        return row is None or not bool(row[0])
-    finally:
-        cur.close()
-
-
 __all__ = [
     "ADMIN_KEY",
-    "ROW_PROTECTION_OFF",
     "admin_key_reason",
     "connection_is_privileged",
-    "row_protection_off",
 ]

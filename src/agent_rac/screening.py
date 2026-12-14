@@ -51,10 +51,9 @@ def assess_proposal(
 ) -> tuple[Recommendation, list[str]]:
     """Return ``(recommendation, reasons)`` for one proposed grant.
 
-    *data_scope* is the requested row/column scope (``DataScope`` or None).
+    *data_scope* is the requested column scope (``DataScope`` or None).
     *onboarding_facts* is a set of facts found while onboarding the agent's database:
-    ``admin_key`` (the agent holds a key that skips row rules) and
-    ``row_protection_off`` (the table has row-level security turned off).
+    ``admin_key`` (the agent holds an admin key that sees every row).
     """
     from .hierarchy import (
         is_permission_system_resource,
@@ -138,32 +137,16 @@ def assess_proposal(
                     )
                     break
 
-    # Row and column scope (onboarding warnings; a person decides).
+    # Column scope and the database login (onboarding warnings; a person decides).
     facts = {str(f) for f in (onboarding_facts or ())}
     if not human and "admin_key" in facts:
+        flag("reject", "Admin key: the agent would see every row. Give it a user's key.")
+    if not human and category == "table" and data_scope is None:
         flag(
-            "reject",
-            "This is a master key that skips all row rules. Give the agent a key limited "
-            "to one user.",
+            "review",
+            "Whole table: every column. List the columns the agent needs, or choose all "
+            "columns on purpose.",
         )
-    if not human and category == "table":
-        rows = getattr(getattr(data_scope, "rows", None), "value", None)
-        if rows in ("person", "filter") and "row_protection_off" in facts:
-            flag(
-                "reject",
-                "This table does not protect rows. The agent would see every customer's rows "
-                "until the database rules are applied.",
-            )
-        if rows in (None, "all") and sensitivity in ("confidential", "restricted", "secret"):
-            flag("review", "This agent will see every customer's records.")
-        if data_scope is None:
-            flag(
-                "review",
-                "Whole table: every row and every column. Narrow it with a row and column "
-                "scope, or choose all columns on purpose.",
-            )
-        if data_scope is not None and data_scope.missing_link():
-            flag("review", "Choose how a row links to a person before approving.")
 
     # The proposer may only make it stricter.
     extra = normalize_recommendation(proposer_recommendation)

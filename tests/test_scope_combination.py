@@ -1,4 +1,4 @@
-"""D1/D2: one grant filter, and the rule for several scopes on one table."""
+"""One grant filter, and how several column scopes on one table combine."""
 
 from __future__ import annotations
 
@@ -6,18 +6,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from agent_rac import grants as G
+from agent_rac.column_scope import check_scoped_request
 from agent_rac.compiler import _active_verified_grants
-from agent_rac.data_scope import COLUMN_NOT_ALLOWED, SCOPES_CONFLICT, DataScope
+from agent_rac.data_scope import COLUMN_NOT_ALLOWED, DataScope, merge_columns
 from agent_rac.graph import PermissionGraph
-from agent_rac.row_scope import check_scoped_request
-from agent_rac.scope_merge import merge_scopes, rows_digest
 
 AGENT = "agent:upsell"
-EU = {"rows": "filter", "filter": {"column": "region", "value": "EU"}}
-US = {"rows": "filter", "filter": {"column": "region", "value": "US"}}
 
 
 def _approve(
@@ -34,76 +29,28 @@ def _approve(
     )
 
 
-# ── scope_merge ───────────────────────────────────────────────────────────
-
-
-def _s(**kw: Any) -> DataScope:
-    return DataScope.model_validate(kw)
+# ── merge_columns ─────────────────────────────────────────────────────────
 
 
 def test_merge_cases() -> None:
-    a = _s(columns=["id"])
-    b = _s(**EU, columns=["id", "ssn"])
-    c = _s(columns=["id", "total"])
-    d = _s(**US, columns=["id", "ssn"])
-    assert not merge_scopes([a, b]).exact  # F: different rows and columns
-    assert merge_scopes([a, c]).columns == {"id", "total"}  # same rows
-    m = merge_scopes([b, d])  # same columns, rows add up
-    assert m.exact and len(m.rows) == 2
-    assert merge_scopes([_s(columns=["id"], **EU), c]).exact  # contained
-    assert merge_scopes([a, b, _s(all_columns=True)]).exact  # all dominates
-    assert merge_scopes([b, None]).scopes == (None,)  # whole table dominates
-    assert rows_digest([a, b]) == rows_digest([None])
+    a = DataScope(columns=["id"])
+    b = DataScope(columns=["id", "ssn"])
+    c = DataScope(columns=["id", "total"])
+    assert merge_columns([a, c]) == DataScope(columns=["id", "total"])  # union
+    assert merge_columns([a, b, c]) == DataScope(columns=["id", "ssn", "total"])
+    assert merge_columns([a, DataScope(all_columns=True)]) == DataScope(all_columns=True)
+    assert merge_columns([b, None]) is None  # whole table wins
+    assert merge_columns([]) is None
 
 
 # ── approval ──────────────────────────────────────────────────────────────
 
 
-def test_approval_refuses_different_columns_on_different_rows(oxigraph_tmp_path: Path) -> None:
+def test_approval_accepts_any_column_combination(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     _approve(pg, "read", "table/people", {"columns": ["id"]})
-    with pytest.raises(G.DataScopeError) as exc:
-        _approve(pg, "read", "table/people", {**EU, "columns": ["id", "ssn"]})
-    assert exc.value.code == SCOPES_CONFLICT
-
-
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [
-        ({**EU, "columns": ["id"]}, {**US, "columns": ["id"]}),  # same columns
-        ({"columns": ["id"]}, {"columns": ["id", "total"]}),  # same rows
-        ({**EU, "columns": ["id"]}, {"columns": ["id", "total"]}),  # contained
-    ],
-)
-def test_approval_accepts_clean_combinations(
-    oxigraph_tmp_path: Path, first: dict[str, Any], second: dict[str, Any]
-) -> None:
-    pg = PermissionGraph()
-    _approve(pg, "read", "table/people", first)
-    _approve(pg, "read", "table/people", second)
-
-
-def test_approval_ignores_other_tables_ended_and_approval_required(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    now = datetime.now(UTC)
-    _approve(
-        pg,
-        "read",
-        "table/people",
-        {"columns": ["id"]},
-        effective_from=now - timedelta(days=2),
-        effective_until=now - timedelta(days=1),
-    )
-    _approve(pg, "read", "table/other", {"columns": ["id"]})
-    _approve(pg, "read", "table/people", {"columns": ["id"]}, mode="require_human_approval")
-    _approve(pg, "read", "table/people", {**EU, "columns": ["id", "ssn"]})
-
-
-def test_approval_checks_write_group(oxigraph_tmp_path: Path) -> None:
-    pg = PermissionGraph()
-    _approve(pg, "write", "table/people", {"columns": ["id"]})
-    with pytest.raises(G.DataScopeError):
-        _approve(pg, "write", "table/people", {**EU, "columns": ["id", "ssn"]})
+    _approve(pg, "read", "table/people", {"columns": ["id", "ssn"]})
+    _approve(pg, "write", "table/people", {"columns": ["total"]})
 
 
 # ── runtime check uses the decision's grants, merged ───────────────────────
@@ -113,20 +60,34 @@ def test_runtime_merges_columns_of_matched_grants(oxigraph_tmp_path: Path) -> No
     pg = PermissionGraph()
     _approve(pg, "read", "table/people", {"columns": ["id"]})
     _approve(pg, "read", "table/people", {"columns": ["id", "total"]})
-    assert check_scoped_request(pg, AGENT, "SELECT id, total FROM people").allowed
-    dec = check_scoped_request(pg, AGENT, "SELECT ssn FROM people")
-    assert dec.code == COLUMN_NOT_ALLOWED
+    dec = check_scoped_request(pg, AGENT, "SELECT id, total FROM people")
+    assert dec.allowed
+    assert dec.tables[0].columns == ["id", "total"]
+    assert len(dec.tables[0].grant_ids) == 2
+    assert check_scoped_request(pg, AGENT, "SELECT ssn FROM people").code == COLUMN_NOT_ALLOWED
 
 
-def test_runtime_refuses_legacy_conflict(
-    oxigraph_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(G.GrantStore, "_check_scope_combination", lambda *a, **k: None)
+def test_runtime_whole_table_grant_allows_every_column(oxigraph_tmp_path: Path) -> None:
     pg = PermissionGraph()
     _approve(pg, "read", "table/people", {"columns": ["id"]})
-    _approve(pg, "read", "table/people", {**EU, "columns": ["id", "ssn"]})
-    dec = check_scoped_request(pg, AGENT, "SELECT id FROM people")
-    assert not dec.allowed and dec.code == SCOPES_CONFLICT
+    _approve(pg, "read", "table/people", None)
+    assert check_scoped_request(pg, AGENT, "SELECT ssn FROM people").allowed
+
+
+def test_runtime_ignores_ended_grants(oxigraph_tmp_path: Path) -> None:
+    pg = PermissionGraph()
+    now = datetime.now(UTC)
+    _approve(pg, "read", "table/people", {"columns": ["id"]})
+    _approve(
+        pg,
+        "read",
+        "table/people",
+        {"columns": ["id", "ssn"]},
+        effective_from=now - timedelta(days=2),
+        effective_until=now - timedelta(days=1),
+    )
+    assert check_scoped_request(pg, AGENT, "SELECT id FROM people").allowed
+    assert check_scoped_request(pg, AGENT, "SELECT ssn FROM people").code == COLUMN_NOT_ALLOWED
 
 
 def test_runtime_refuses_without_table_grant(oxigraph_tmp_path: Path) -> None:

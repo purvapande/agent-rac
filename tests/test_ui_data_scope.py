@@ -1,4 +1,4 @@
-"""Row and column scope through the local UI server (propose, approve, dashboard controls)."""
+"""Column scope through the local UI server (propose, approve, dashboard controls)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from agent_rac.ui_server import create_ui_server
 
 _HTML = Path(__file__).resolve().parent.parent / "src" / "agent_rac" / "ui_static" / "index.html"
 
-_COLUMN_LINK = {"rows": "person", "setup": "B", "columns": ["id", "status"]}
+_COLUMNS = {"columns": ["id", "status"]}
 
 
 @pytest.fixture
@@ -56,11 +56,11 @@ def _approve(client: httpx.Client, grant_id: str, scope: dict | None = None):
 
 
 def test_propose_with_scope_returns_scope_and_summary(client: httpx.Client) -> None:
-    r = _propose(client, _COLUMN_LINK)
+    r = _propose(client, _COLUMNS)
     assert r.status_code == 201
     g = r.json()
-    assert g["requested_data_scope"]["rows"] == "person"
     assert g["requested_data_scope"]["columns"] == ["id", "status"]
+    assert "rows" not in g["requested_data_scope"]
     assert g["data_scope"] is None
     assert "agent:bot may read table/orders" in g["scope_summary"]
     assert "id, status" in g["scope_summary"]
@@ -75,64 +75,54 @@ def test_propose_without_scope_is_whole_table(client: httpx.Client) -> None:
     assert "whole table" in g["scope_summary"]
 
 
-def test_approve_person_scope_without_link_is_refused(client: httpx.Client) -> None:
-    gid = _propose(client, _COLUMN_LINK).json()["grant_id"]
-    r = _approve(client, gid)
-    assert r.status_code == 400
-    body = r.json()
-    assert body["code"] == "ROW_LINK_REQUIRED"
-    assert body["error"]
-
-
-def test_approve_with_link_sets_data_scope(client: httpx.Client) -> None:
-    gid = _propose(client, _COLUMN_LINK).json()["grant_id"]
-    final = {**_COLUMN_LINK, "link": {"column": "account_owner"}}
-    r = _approve(client, gid, final)
+def test_approve_with_final_scope_sets_data_scope(client: httpx.Client) -> None:
+    gid = _propose(client, _COLUMNS).json()["grant_id"]
+    r = _approve(client, gid, {"columns": ["id"]})
     assert r.status_code == 200
     g = r.json()
-    assert g["data_scope"]["link"]["column"] == "account_owner"
-    assert "account_owner holds the person" in g["scope_summary"]
-    assert g["requested_data_scope"]["link"] is None
+    assert g["data_scope"]["columns"] == ["id"]
+    assert g["requested_data_scope"]["columns"] == ["id", "status"]
 
 
-def test_approve_setup_a_needs_no_link(client: httpx.Client) -> None:
-    gid = _propose(client, {"rows": "person", "setup": "A", "columns": ["id"]}).json()["grant_id"]
-    assert _approve(client, gid).status_code == 200
+def test_approve_all_columns_on_purpose(client: httpx.Client) -> None:
+    gid = _propose(client, _COLUMNS).json()["grant_id"]
+    r = _approve(client, gid, {"all_columns": True})
+    assert r.status_code == 200
+    assert r.json()["data_scope"]["all_columns"] is True
 
 
 def test_invalid_scope_is_a_400(client: httpx.Client) -> None:
-    r = _propose(client, {"rows": "all", "columns": ["a;b"]})
+    r = _propose(client, {"columns": ["a;b"]})
     assert r.status_code == 400
     assert r.json()["code"] == "DATA_SCOPE_INVALID"
 
-    gid = _propose(client, _COLUMN_LINK).json()["grant_id"]
-    r2 = _approve(client, gid, {"rows": "all", "columns": ["a;b"]})
+    gid = _propose(client, _COLUMNS).json()["grant_id"]
+    r2 = _approve(client, gid, {"columns": ["a;b"]})
     assert r2.status_code == 400
     assert r2.json()["code"] == "DATA_SCOPE_INVALID"
 
-    assert _propose(client, {"rows": "bogus"}).status_code == 400
 
-
-def test_scope_on_non_table_resource_is_a_400(client: httpx.Client) -> None:
-    r = _propose(client, {"rows": "all", "columns": ["id"]}, resource="file/reports/q4.csv")
+def test_approve_with_rows_key_is_refused(client: httpx.Client) -> None:
+    gid = _propose(client, _COLUMNS).json()["grant_id"]
+    r = _approve(client, gid, {"rows": "all", "columns": ["id"]})
     assert r.status_code == 400
     assert r.json()["code"] == "DATA_SCOPE_INVALID"
 
 
-def test_dashboard_has_scope_controls() -> None:
+def test_scope_on_non_table_resource_is_a_400(client: httpx.Client) -> None:
+    r = _propose(client, {"columns": ["id"]}, resource="file/reports/q4.csv")
+    assert r.status_code == 400
+    assert r.json()["code"] == "DATA_SCOPE_INVALID"
+
+
+def test_dashboard_has_column_scope_controls_only() -> None:
     html = _HTML.read_text(encoding="utf-8")
     for needle in (
-        "Same as the person the agent works for",
-        "All rows",
-        "Fixed filter",
-        "Does this database already know your users?",
-        "A column holds the person",
-        "A link table lists who works on each row",
-        "is one of",
         "Only these columns. Every other column stays hidden, including columns added later.",
         "All columns, on purpose",
-        "ROW_LINK_REQUIRED",
         "scope_summary",
         "data_scope",
     ):
         assert needle in html, needle
+    for gone in ('-rows"', "setup-a", "setup-b", "link-column", "filter-column", "-person-box"):
+        assert gone not in html, gone

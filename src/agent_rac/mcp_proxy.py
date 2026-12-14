@@ -931,8 +931,6 @@ class McpPolicyProxy:
         audit_hook: Callable[[McpProxyEvent], Any] | None = None,
         allowed_passthrough_methods: Sequence[str] | None = None,
         token_replay_cache: TokenReplayCache | None = None,
-        login_verifier: Any = None,
-        person_mapper: Any = None,
     ) -> None:
         if mode not in ("enforce", "shadow"):
             msg = f"Invalid proxy mode: {mode!r} (expected 'enforce' or 'shadow')"
@@ -962,10 +960,6 @@ class McpPolicyProxy:
         extra_pass = {m.strip().lower() for m in (allowed_passthrough_methods or ()) if m.strip()}
         self._passthrough_methods = _SAFE_PASSTHROUGH_METHODS | extra_pass
         self._token_replay_cache = token_replay_cache or TokenReplayCache()
-        # Row/column scope: who the agent works for comes only from a verified login
-        # (_meta.rac_login, checked by an identity.OidcVerifier), never from the agent.
-        self._login_verifier = login_verifier
-        self._person_mapper = person_mapper
         self._max_auto_proposals = 50
         self._auto_proposed_count = 0
 
@@ -1587,7 +1581,7 @@ class McpPolicyProxy:
             denied_decision = "approval_required"
 
         if denied_pair is None and self._tool_resource_mapper is None and self._check_derived_resources:
-            scope_err = self._check_data_scope(msg, tool_name, arguments, meta, obo)
+            scope_err = self._check_data_scope(msg, tool_name, arguments, obo)
             if scope_err is not None:
                 return scope_err
 
@@ -1711,42 +1705,24 @@ class McpPolicyProxy:
         msg: dict[str, Any],
         tool_name: str,
         arguments: dict[str, Any],
-        meta: dict[str, Any],
         obo: str | None,
     ) -> dict[str, Any] | None:
-        """Row/column scope check for SQL arguments (after the table check allowed them)."""
-        from .identity import IdentityError
-        from .row_scope import check_scoped_request
+        """Column scope check for SQL arguments (after the table check allowed them)."""
+        from .column_scope import check_scoped_request
 
         sqls = _sql_arguments(tool_name, arguments)
         if not sqls:
             return None
-        login = None
-        login_error: str | None = None
-        raw_login = meta.get("rac_login")
-        if isinstance(raw_login, str) and raw_login.strip():
-            if self._login_verifier is None:
-                login_error = "A login was supplied but the proxy has no login verifier configured"
-            else:
-                try:
-                    login = self._login_verifier.verify(raw_login.strip())
-                except IdentityError as exc:
-                    login_error = f"{exc.code}: {exc}"
         for sql in sqls:
             dec = check_scoped_request(
                 self._graph,
                 self.agent_id,
                 sql,
-                login=login,
-                mapper=self._person_mapper,
-                claimed_person=obo,
                 table_check=self._check_derived_resources,
             )
             if dec.allowed:
                 continue
-            reason = dec.message or "Refused by row/column scope"
-            if login_error and dec.code == "ON_BEHALF_OF_REQUIRED":
-                reason = f"{reason} The login was refused ({login_error})."
+            reason = dec.message or "Refused by column scope"
             event = McpProxyEvent(
                 method="tools/call",
                 agent_id=self.agent_id,

@@ -1,37 +1,20 @@
 """Red-team round 6: scope on supersede, whole-row references, table name spellings,
-non-canonical IP literals (tests/test_oidc_ip_literals.py), and database checks."""
+and the database login check."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from agent_rac.compiler import compile_postgres_grants
-from agent_rac.data_scope import (
-    COLUMN_NOT_ALLOWED,
-    ROW_SCOPE_NOT_ENFORCED,
-    SCOPES_CONFLICT,
-    DataScope,
-    RowFilter,
-    RowScope,
-)
-from agent_rac.grants import DataScopeError, GrantStore
+from agent_rac.column_scope import ScopedSession, ScopeRefusedError, check_scoped_request
+from agent_rac.data_scope import COLUMN_NOT_ALLOWED, PRIVILEGED_CONNECTION, DataScope
 from agent_rac.graph import PermissionGraph
-from agent_rac.identity import VerifiedLogin
-from agent_rac.row_scope import (
-    DatabaseKind,
-    ScopedSession,
-    ScopeRefusedError,
-    check_scoped_request,
-)
-from agent_rac.scope_merge import table_rule_name
 from agent_rac.signing import Ed25519Signer, generate_approver_keypair
 
 AGENT = "agent:bot"
-EU = DataScope(rows=RowScope.FILTER, filter=RowFilter(column="region", op="=", value="EU"), columns=["id"])
+ID_ONLY = DataScope(columns=["id"])
 
 
 def _grant(pg: PermissionGraph, action: str, resource: str, scope: DataScope | None, **kw: Any):
@@ -44,9 +27,9 @@ def _grant(pg: PermissionGraph, action: str, resource: str, scope: DataScope | N
 
 def test_supersede_keeps_scope(tmp_path: Path) -> None:
     pg = PermissionGraph(store_path=tmp_path / "s")
-    g = _grant(pg, "read", "table/orders", EU)
+    g = _grant(pg, "read", "table/orders", ID_ONLY)
     new = pg.edit_and_supersede_grant(g.grant_id, "human:alice", execution_mode="standing", ttl_seconds=7200)
-    assert new.data_scope == EU
+    assert new.data_scope == ID_ONLY
     dec = check_scoped_request(pg, AGENT, "SELECT ssn FROM orders")
     assert not dec.allowed and dec.code == COLUMN_NOT_ALLOWED
 
@@ -59,23 +42,25 @@ def test_supersede_with_new_scope_and_signature(tmp_path: Path) -> None:
         approval_signer=Ed25519Signer(priv),
         revocation_watermark_path=tmp_path / "wm",
     )
-    g = _grant(pg, "read", "table/orders", EU)
-    wider = DataScope(rows=RowScope.ALL, columns=["id", "region"])
+    g = _grant(pg, "read", "table/orders", ID_ONLY)
+    wider = DataScope(columns=["id", "region"])
     new = pg.edit_and_supersede_grant(g.grant_id, "human:alice", execution_mode="standing", data_scope=wider)
     assert new.data_scope == wider
     assert not new.tampered
     assert check_scoped_request(pg, AGENT, "SELECT region FROM orders").allowed
 
 
-def test_supersede_runs_combination_check(tmp_path: Path) -> None:
+def test_supersede_to_wider_columns_is_accepted(tmp_path: Path) -> None:
     pg = PermissionGraph(store_path=tmp_path / "s")
-    _grant(pg, "read", "table/orders", DataScope(rows=RowScope.ALL, columns=["id"]))
-    g2 = _grant(pg, "read", "table/orders", DataScope(rows=RowScope.ALL, columns=["id", "region"]))
-    # Same rows, so the two combine; changing the second to other rows and columns does not.
-    other = DataScope(rows=RowScope.FILTER, filter=RowFilter(column="region", op="=", value="EU"), columns=["id", "ssn"])
-    with pytest.raises(DataScopeError) as exc:
-        pg.edit_and_supersede_grant(g2.grant_id, "human:alice", execution_mode="standing", data_scope=other)
-    assert exc.value.code == SCOPES_CONFLICT
+    _grant(pg, "read", "table/orders", DataScope(columns=["id"]))
+    g2 = _grant(pg, "read", "table/orders", DataScope(columns=["id", "region"]))
+    other = DataScope(columns=["id", "ssn"])
+    new = pg.edit_and_supersede_grant(
+        g2.grant_id, "human:alice", execution_mode="standing", data_scope=other
+    )
+    assert new.data_scope == other
+    assert check_scoped_request(pg, AGENT, "SELECT ssn FROM orders").allowed
+    assert check_scoped_request(pg, AGENT, "SELECT region FROM orders").code == COLUMN_NOT_ALLOWED
 
 
 # ── S2: whole-row and unknown qualifiers ───────────────────────────────────
@@ -93,8 +78,8 @@ def test_supersede_runs_combination_check(tmp_path: Path) -> None:
 )
 def test_whole_row_and_unknown_qualifiers_refused(tmp_path: Path, sql: str) -> None:
     pg = PermissionGraph(store_path=tmp_path / "s")
-    _grant(pg, "read", "table/orders", DataScope(rows=RowScope.ALL, columns=["id"]))
-    _grant(pg, "read", "table/public.orders", DataScope(rows=RowScope.ALL, columns=["id"]))
+    _grant(pg, "read", "table/orders", DataScope(columns=["id"]))
+    _grant(pg, "read", "table/public.orders", DataScope(columns=["id"]))
     dec = check_scoped_request(pg, AGENT, sql)
     assert not dec.allowed and dec.code == COLUMN_NOT_ALLOWED
 
@@ -110,7 +95,7 @@ def test_whole_row_and_unknown_qualifiers_refused(tmp_path: Path, sql: str) -> N
 )
 def test_named_columns_still_allowed(tmp_path: Path, sql: str) -> None:
     pg = PermissionGraph(store_path=tmp_path / "s")
-    _grant(pg, "read", "table/orders", DataScope(rows=RowScope.ALL, columns=["id"]))
+    _grant(pg, "read", "table/orders", DataScope(columns=["id"]))
     assert check_scoped_request(pg, AGENT, sql).allowed
 
 
@@ -118,49 +103,44 @@ def test_named_columns_still_allowed(tmp_path: Path, sql: str) -> None:
 
 
 def _two_spellings(pg: PermissionGraph) -> None:
-    _grant(pg, "read", "table/orders", DataScope(rows=RowScope.ALL, columns=["id"]))
-    _grant(
-        pg,
-        "read",
-        "table/public.orders",
-        DataScope(rows=RowScope.FILTER, filter=RowFilter(column="region", op="=", value="EU"), columns=["id", "ssn"]),
-    )
+    _grant(pg, "read", "table/orders", DataScope(columns=["id"]))
+    _grant(pg, "read", "table/public.orders", DataScope(columns=["id", "region"]))
 
 
-def test_approval_refuses_across_spellings(tmp_path: Path) -> None:
-    pg = PermissionGraph(store_path=tmp_path / "s")
-    with pytest.raises(DataScopeError) as exc:
-        _two_spellings(pg)
-    assert exc.value.code == SCOPES_CONFLICT
-
-
-def test_compiler_and_runtime_refuse_legacy_spellings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(GrantStore, "_check_scope_combination", lambda *a, **k: None)
+@pytest.mark.parametrize("table", ["orders", "public.orders"])
+def test_spellings_combine_their_columns(tmp_path: Path, table: str) -> None:
     pg = PermissionGraph(store_path=tmp_path / "s")
     _two_spellings(pg)
-    ddl = compile_postgres_grants(pg, AGENT)
-    assert "-- REFUSED: public.orders:" in ddl
-    assert '"ssn"' not in ddl
-    for sql in ("SELECT ssn FROM public.orders", "SELECT id FROM orders"):
-        dec = check_scoped_request(pg, AGENT, sql)
-        assert not dec.allowed and dec.code == SCOPES_CONFLICT, sql
+    dec = check_scoped_request(pg, AGENT, f"SELECT id, region FROM {table}")
+    assert dec.allowed, dec.message
+    assert dec.tables[0].columns == ["id", "region"]
+    assert len(dec.tables[0].grant_ids) == 2
+    refused = check_scoped_request(pg, AGENT, f"SELECT ssn FROM {table}")
+    assert not refused.allowed and refused.code == COLUMN_NOT_ALLOWED
 
 
-# ── S5: database checks ────────────────────────────────────────────────────
+def test_other_schema_is_not_the_same_table(tmp_path: Path) -> None:
+    pg = PermissionGraph(store_path=tmp_path / "s")
+    _grant(pg, "read", "table/orders", DataScope(columns=["id"]))
+    dec = check_scoped_request(pg, AGENT, "SELECT id FROM sales.orders")
+    assert not dec.allowed and dec.code == "ACCESS_DENIED"
+
+
+# ── S5: database login check ───────────────────────────────────────────────
 
 
 class _Cur:
-    def __init__(self, rls_on: bool, policies: set[str]) -> None:
+    def __init__(self, owned: set[str]) -> None:
         self.description = [("id",)]
-        self.rls_on, self.policies, self.checked = rls_on, policies, []
+        self.owned, self.checked = owned, []
         self._row: Any = None
 
     def execute(self, sql: str, params: Any = None) -> None:
         if "rolsuper" in sql:
             self._row = (False,)
-        elif "relrowsecurity" in sql:
-            self.checked.append(params[0])
-            self._row = (self.rls_on, params[0] in self.policies)
+        elif "relforcerowsecurity" in sql:
+            self.checked.append(params)
+            self._row = (params[1] in self.owned,)
         else:
             self._row = (1,)
 
@@ -188,38 +168,16 @@ class _Conn:
         pass
 
 
-def _login() -> VerifiedLogin:
-    return VerifiedLogin(
-        issuer="https://idp.example.com",
-        subject="alice",
-        claims={"sub": "alice"},
-        expires_at=datetime.now(UTC) + timedelta(hours=1),
-    )
-
-
-def test_setup_a_requires_row_security(tmp_path: Path) -> None:
+def test_owner_check_covers_every_table_touched(tmp_path: Path) -> None:
     pg = PermissionGraph(store_path=tmp_path / "s")
-    _grant(pg, "read", "table/orders", DataScope(rows=RowScope.PERSON, setup="A", columns=["id"]))
-    cur = _Cur(rls_on=False, policies=set())
-    session = ScopedSession(_Conn(cur), pg, AGENT, login=_login(), database=DatabaseKind(kind="supabase"))
-    with pytest.raises(ScopeRefusedError) as exc:
-        session.run("SELECT id FROM orders")
-    assert exc.value.code == ROW_SCOPE_NOT_ENFORCED
-    cur.rls_on = True
-    assert session.run("SELECT id FROM orders") == [(1,)]
-
-
-def test_write_checks_insert_and_update_rules(tmp_path: Path) -> None:
-    pg = PermissionGraph(store_path=tmp_path / "s")
-    scope = DataScope(rows=RowScope.FILTER, filter=RowFilter(column="region", op="=", value="EU"), columns=["id", "region"])
-    _grant(pg, "write", "table/orders", scope)
-    update = table_rule_name(AGENT, "UPDATE", [scope])
-    insert = table_rule_name(AGENT, "INSERT", [scope])
-    cur = _Cur(rls_on=True, policies={update})
+    _grant(pg, "write", "table/orders", DataScope(columns=["id", "region"]))
+    _grant(pg, "read", "table/regions", None)
+    cur = _Cur(owned={"regions"})
     session = ScopedSession(_Conn(cur), pg, AGENT)
+    sql = "INSERT INTO orders (id, region) SELECT 1, r.name FROM regions r"
     with pytest.raises(ScopeRefusedError) as exc:
-        session.run("INSERT INTO orders (id, region) VALUES (1, 'EU')")
-    assert exc.value.code == ROW_SCOPE_NOT_ENFORCED
-    cur.policies.add(insert)
-    session.run("INSERT INTO orders (id, region) VALUES (1, 'EU')")
-    assert {insert, update} <= set(cur.checked)
+        session.run(sql)
+    assert exc.value.code == PRIVILEGED_CONNECTION
+    assert ("public", "orders") in cur.checked and ("public", "regions") in cur.checked
+    cur.owned.clear()
+    assert session.run(sql) == [(1,)]

@@ -1230,10 +1230,6 @@
         showBanner('Grant approved and active.', 'success');
         await refreshAll();
       } catch (err) {
-        if (err.code === 'ROW_LINK_REQUIRED') {
-          const box = document.getElementById(`q-${id}-link-error`);
-          if (box) { box.textContent = err.message; box.classList.remove('hidden'); }
-        }
         showBanner(`Blocked: ${err.message}`, 'error');
       }
     }
@@ -1426,7 +1422,7 @@
     }
 
 
-    // Row and column scope controls (table permissions only)
+    // Column scope controls (table permissions only)
     function isTableResource(resource) {
       return typeof resource === 'string' && resource.startsWith('table/') && !resource.includes('*');
     }
@@ -1436,37 +1432,6 @@
       const inp = 'padding:5px 7px;font-size:12px;';
       return `
       <div class="scope-box" data-scope-prefix="${esc(pfx)}" style="${sty}border:1px solid var(--border,#444);border-radius:6px;padding:8px;">
-        <div class="field"><label>Rows</label>
-          <select id="${pfx}-rows" data-change-action="scopeChanged" data-arg="${esc(pfx)}" style="${inp}">
-            <option value="person" selected>Same as the person the agent works for</option>
-            <option value="all">All rows</option>
-            <option value="filter">Fixed filter</option>
-          </select>
-        </div>
-        <div id="${pfx}-person-box">
-          <div>Does this database already know your users?</div>
-          <label><input type="radio" name="${pfx}-setup" id="${pfx}-setup-a" value="A" data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> Yes (setup A)</label>
-          <label><input type="radio" name="${pfx}-setup" id="${pfx}-setup-b" value="B" checked data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> No (setup B)</label>
-          <div id="${pfx}-link-box" style="${sty}margin-top:4px;">
-            <label><input type="radio" name="${pfx}-linkkind" id="${pfx}-link-col" value="column" checked data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> A column holds the person</label>
-            <input id="${pfx}-link-column" placeholder="column name, e.g. account_owner" style="${inp}" />
-            <label><input type="radio" name="${pfx}-linkkind" id="${pfx}-link-tbl" value="table" data-change-action="scopeChanged" data-arg="${esc(pfx)}" /> A link table lists who works on each row</label>
-            <div id="${pfx}-link-table-box" class="hidden" style="${sty}">
-              <input id="${pfx}-link-table" placeholder="link table, e.g. account_team" style="${inp}" />
-              <input id="${pfx}-link-table-row" placeholder="row column in the link table, e.g. account_id" style="${inp}" />
-              <input id="${pfx}-link-table-person" placeholder="person column in the link table, e.g. user_id" style="${inp}" />
-              <input id="${pfx}-link-row-key" value="id" placeholder="row key in this table" style="${inp}" />
-            </div>
-            <div id="${pfx}-link-error" class="banner error hidden"></div>
-          </div>
-        </div>
-        <div id="${pfx}-filter-box" class="hidden" style="${sty}">
-          <input id="${pfx}-filter-column" placeholder="column, e.g. region" style="${inp}" />
-          <select id="${pfx}-filter-op" style="${inp}">
-            <option value="=">=</option><option value="!=">≠</option><option value="in">is one of</option>
-          </select>
-          <input id="${pfx}-filter-value" placeholder="value (comma separated for “is one of”)" style="${inp}" />
-        </div>
         <div class="field"><label>Columns</label>
           <input id="${pfx}-columns" placeholder="id, status, total" data-input-action="scopeChanged" data-arg="${esc(pfx)}" style="${inp}" />
           <div style="font-size:11px;color:var(--muted);">Only these columns. Every other column stays hidden, including columns added later.</div>
@@ -1478,80 +1443,26 @@
 
     function scopeChanged(pfx) {
       const $ = (k) => document.getElementById(`${pfx}-${k}`);
-      if (!$('rows')) return;
-      const rows = $('rows').value;
-      $('person-box').classList.toggle('hidden', rows !== 'person');
-      $('filter-box').classList.toggle('hidden', rows !== 'filter');
-      const setupB = $('setup-b').checked;
-      $('link-box').classList.toggle('hidden', !setupB);
-      $('link-table-box').classList.toggle('hidden', !$('link-tbl').checked);
-      $('link-column').classList.toggle('hidden', $('link-tbl').checked);
+      if (!$('columns')) return;
       $('columns-warn').classList.toggle('hidden', !$('all-columns').checked);
       $('columns').disabled = $('all-columns').checked;
     }
 
     function readScope(pfx, requireColumns) {
       const $ = (k) => document.getElementById(`${pfx}-${k}`);
-      if (!$('rows')) return null;
-      const rows = $('rows').value;
+      if (!$('columns')) return null;
       const cols = $('columns').value.split(',').map(c => c.trim()).filter(Boolean);
       const allCols = $('all-columns').checked;
       if (!allCols && !cols.length) {
         throw new Error('List the columns this permission may use, or tick "All columns, on purpose".');
       }
-      const scope = { rows };
-      if (allCols) scope.all_columns = true;
-      else scope.columns = cols;
-      if (rows === 'person') {
-        scope.setup = $('setup-a').checked ? 'A' : 'B';
-        if (scope.setup === 'B') {
-          if ($('link-tbl').checked) {
-            const link = {
-              table: $('link-table').value.trim(),
-              table_row_column: $('link-table-row').value.trim(),
-              table_person_column: $('link-table-person').value.trim(),
-              row_key: $('link-row-key').value.trim() || 'id',
-            };
-            if (link.table || link.table_row_column || link.table_person_column) scope.link = link;
-          } else if ($('link-column').value.trim()) {
-            scope.link = { column: $('link-column').value.trim() };
-          }
-        }
-      } else if (rows === 'filter') {
-        const op = $('filter-op').value;
-        const raw = $('filter-value').value;
-        scope.filter = {
-          column: $('filter-column').value.trim(),
-          op,
-          value: op === 'in' ? raw.split(',').map(v => v.trim()).filter(Boolean) : raw.trim(),
-        };
-      }
-      return scope;
+      return allCols ? { all_columns: true } : { columns: cols };
     }
 
     function fillScope(pfx, scope) {
       const $ = (k) => document.getElementById(`${pfx}-${k}`);
-      if (!$('rows')) return;
-      $('rows').value = scope ? (scope.rows || 'all') : 'all';
+      if (!$('columns')) return;
       if (!scope) { scopeChanged(pfx); return; }
-      if (scope.setup === 'A') $('setup-a').checked = true; else $('setup-b').checked = true;
-      if (scope.link) {
-        if (scope.link.table) {
-          $('link-tbl').checked = true;
-          $('link-table').value = scope.link.table;
-          $('link-table-row').value = scope.link.table_row_column || '';
-          $('link-table-person').value = scope.link.table_person_column || '';
-          $('link-row-key').value = scope.link.row_key || 'id';
-        } else {
-          $('link-col').checked = true;
-          $('link-column').value = scope.link.column || '';
-        }
-      }
-      if (scope.filter) {
-        $('filter-column').value = scope.filter.column || '';
-        $('filter-op').value = scope.filter.op || '=';
-        $('filter-value').value = Array.isArray(scope.filter.value) ? scope.filter.value.join(', ') : (scope.filter.value || '');
-      }
       $('columns').value = (scope.columns || []).join(', ');
       $('all-columns').checked = !!scope.all_columns;
       scopeChanged(pfx);

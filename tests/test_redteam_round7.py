@@ -10,9 +10,9 @@ from typing import Any
 import httpx
 import pytest
 
-from agent_rac.data_scope import COLUMN_NOT_ALLOWED, DataScope, RowFilter, RowScope
+from agent_rac.column_scope import check_scoped_request
+from agent_rac.data_scope import COLUMN_NOT_ALLOWED, DataScope
 from agent_rac.graph import PermissionGraph
-from agent_rac.row_scope import check_scoped_request
 from agent_rac.ui_server import create_ui_server
 
 AGENT = "agent:bot"
@@ -26,7 +26,7 @@ def scoped(tmp_path: Path) -> PermissionGraph:
         p.grant_id,
         "human:alice",
         execution_mode="standing",
-        data_scope=DataScope(rows=RowScope.ALL, columns=["id"]),
+        data_scope=DataScope(columns=["id"]),
     )
     return pg
 
@@ -121,7 +121,7 @@ def test_dashboard_supersede_needs_acknowledgement(ui: Any) -> None:
 def test_dashboard_supersede_passes_data_scope(ui: Any) -> None:
     client, graph = ui
     g = graph.propose_grant("agent:a", "read", "table/orders", proposed_by=_proposer(graph, "agent:a"))
-    scope = DataScope(rows=RowScope.FILTER, filter=RowFilter(column="region", op="=", value="EU"), columns=["id"])
+    scope = DataScope(columns=["id", "region"])
     r = client.post(
         f"/api/grants/{g.grant_id}/supersede",
         json={"execution_mode": "standing", "data_scope": scope.model_dump(mode="json")},

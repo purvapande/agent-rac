@@ -25,8 +25,6 @@ from pydantic import BaseModel, Field
 
 from .data_scope import (
     DATA_SCOPE_INVALID,
-    ROW_LINK_REQUIRED,
-    SCOPES_CONFLICT,
     DataScope,
     coerce_data_scope,
 )
@@ -94,7 +92,7 @@ P_APPROVAL_SIGNED = f"{_GP}/approvalSigned"
 # Never read by evaluation; only shown to the human admin.
 P_RECOMMENDATION = f"{_GP}/recommendation"
 P_RECOMMENDATION_REASONS = f"{_GP}/recommendationReasons"
-# Row and column scope (data_scope.py): requested by the proposer, final at approval.
+# Column scope (data_scope.py): requested by the proposer, final at approval.
 P_DATA_SCOPE = f"{_GP}/dataScope"
 P_REQUESTED_DATA_SCOPE = f"{_GP}/requestedDataScope"
 _REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
@@ -211,15 +209,30 @@ class ProposalRefusedError(ValueError):
 
 
 class DataScopeError(ValueError):
-    """A row/column scope cannot be used (for example no row link chosen yet)."""
+    """A column scope cannot be used (for example it is not on one named table)."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
 
 
+def _read_scope(value: Any) -> DataScope | None:
+    """``coerce_data_scope`` with any unreadable scope refused as ``DATA_SCOPE_INVALID``."""
+    try:
+        return coerce_data_scope(value)
+    except (ValueError, TypeError) as exc:
+        errors = getattr(exc, "errors", None)
+        if callable(errors):
+            first = errors()[0] if errors() else {}
+            where = ".".join(str(p) for p in first.get("loc", ()))
+            detail = f"{where}: {first.get('msg', exc)}" if where else str(first.get("msg", exc))
+        else:
+            detail = str(exc)
+        raise DataScopeError(DATA_SCOPE_INVALID, f"Invalid column scope ({detail})") from exc
+
+
 def _validate_scope_for(resource: str, scope: DataScope | None) -> DataScope | None:
-    """Row and column scope applies to one named table only."""
+    """Column scope applies to one named table only."""
     if scope is None:
         return None
     from .vocabulary import VOCABULARY
@@ -227,7 +240,7 @@ def _validate_scope_for(resource: str, scope: DataScope | None) -> DataScope | N
     res = resource.strip()
     if VOCABULARY.classify_resource(res).name != "table" or "*" in res:
         raise DataScopeError(
-            DATA_SCOPE_INVALID, "Row and column scope applies to one named table only"
+            DATA_SCOPE_INVALID, "Column scope applies to one named table only"
         )
     return scope
 
@@ -1160,7 +1173,7 @@ class GrantStore:
         if len([s for s in norm_resource.split("/") if s]) > MAX_HIERARCHY_DEPTH:
             msg = f"resource hierarchy depth exceeds maximum ({MAX_HIERARCHY_DEPTH} segments)"
             raise ValueError(msg)
-        req_scope = _validate_scope_for(norm_resource, coerce_data_scope(data_scope))
+        req_scope = _validate_scope_for(norm_resource, _read_scope(data_scope))
         proposer = _normalize_proposer(proposed_by)
         norm_action_early = normalize_action(action).value
         session = (
@@ -1548,64 +1561,6 @@ class GrantStore:
             )
         raise ProposalRefusedError(code, message, decision_id=decision_id)
 
-    def _check_scope_combination(
-        self,
-        new: GrantNode,
-        new_scope: DataScope | None,
-        eff_from: datetime,
-        eff_until: datetime | None,
-    ) -> None:
-        """Refuse a standing table grant whose scope cannot combine with the agent's others.
-
-        The database applies column rights to every row its row rules let through, so two
-        grants with different columns on different rows would compile to the wider
-        columns on all of those rows (scope_merge). Grants that combine cleanly (one
-        contains the other, or they share rows, or they share columns) are accepted.
-        """
-        from .scope_merge import canonical_table, merge_scopes
-
-        resource = new.resource.strip()
-        if not resource.startswith("table/") or "*" in resource:
-            return
-        # "table/orders" and "table/public.orders" are one table in the database.
-        table = canonical_table(resource)
-        tier = normalize_action(new.action)
-        others: list[GrantNode] = []
-        for g in self._hydrate_grants():
-            if (
-                g.grant_id == new.grant_id
-                or g.grant_id == new.supersedes
-                or g.subject != new.subject
-                or not g.resource.strip().startswith("table/")
-                or canonical_table(g.resource) != table
-                or g.status != GrantStatus.APPROVED
-                or g.revoked_at is not None
-                or g.execution_mode != ExecutionMode.STANDING
-            ):
-                continue
-            g_from = _ensure_utc(g.effective_from) if g.effective_from else None
-            g_until = _ensure_utc(g.effective_until) if g.effective_until else None
-            if g_until is not None and g_until <= eff_from:
-                continue  # ended before the new grant starts
-            if eff_until is not None and g_from is not None and g_from >= eff_until:
-                continue  # starts after the new grant ends
-            others.append(g)
-        groups = [("read", [g for g in others if normalize_action(g.action).rank >= ActionTier.READ.rank])]
-        if tier.rank >= ActionTier.WRITE.rank:
-            groups.append(
-                ("write", [g for g in others if normalize_action(g.action).rank >= ActionTier.WRITE.rank])
-            )
-        for label, group in groups:
-            if not group:
-                continue
-            merged = merge_scopes([new_scope, *(g.data_scope for g in group)])
-            if not merged.exact:
-                ids = ", ".join(sorted(g.grant_id for g in group))
-                raise DataScopeError(
-                    SCOPES_CONFLICT,
-                    f"{merged.reason} ({label} on {resource}; existing grants: {ids})",
-                )
-
     def approve_grant(
         self,
         grant_id: str,
@@ -1693,7 +1648,7 @@ class GrantStore:
                 )
                 raise ValueError(msg)
 
-        # Row and column scope: the approver's choice, else what was requested. "All
+        # Column scope: the approver's choice, else what was requested. "All
         # columns" must be chosen on purpose, so a requested all-columns scope is never
         # carried into the approval silently; the approver passes data_scope for it.
         requested = existing.requested_data_scope
@@ -1705,17 +1660,8 @@ class GrantStore:
             )
         eff_scope = _validate_scope_for(
             existing.resource,
-            coerce_data_scope(data_scope) if data_scope is not None else existing.requested_data_scope,
+            _read_scope(data_scope) if data_scope is not None else existing.requested_data_scope,
         )
-        if eff_scope is not None and eff_scope.missing_link():
-            raise DataScopeError(
-                ROW_LINK_REQUIRED,
-                "Choose how a row links to a person before approving "
-                "(a column such as account_owner, or a link table such as account_team)",
-            )
-
-        if eff_exec_mode == ExecutionMode.STANDING:
-            self._check_scope_combination(existing, eff_scope, eff_from, eff_until)
 
         eff_sens = _derive_sensitivity(existing.resource, existing.sensitivity)
         eff_risk = (
@@ -2017,7 +1963,7 @@ class GrantStore:
         explicitly, and ``risk_level`` is the approver's value or recomputed from the
         action and sensitivity (never copied from the superseded grant or proposal).
 
-        Row and column scope: *data_scope* when given, else the scope the superseded
+        Column scope: *data_scope* when given, else the scope the superseded
         grant carries (its approved scope, or for a proposal the requested one, under
         the same rules as ``approve_grant``). A replacement never loses the scope.
 
@@ -2099,9 +2045,9 @@ class GrantStore:
                 msg = f"Approval TTL exceeds max_approval_ttl_seconds={max_ttl}s"
                 raise ValueError(msg)
 
-        # Row and column scope carries over unless the approver passes a new one.
+        # Column scope carries over unless the approver passes a new one.
         if data_scope is not None:
-            carried = coerce_data_scope(data_scope)
+            carried = _read_scope(data_scope)
         elif existing.status == GrantStatus.APPROVED:
             carried = existing.data_scope
         else:
@@ -2113,28 +2059,8 @@ class GrantStore:
                     "with all_columns=True only if every column is meant.",
                 )
         new_scope = _validate_scope_for(new_resource, carried)
-        if new_scope is not None and new_scope.missing_link():
-            raise DataScopeError(
-                ROW_LINK_REQUIRED,
-                "Choose how a row links to a person before approving "
-                "(a column such as account_owner, or a link table such as account_team)",
-            )
 
         new_id = str(uuid.uuid4())
-        if new_exec_mode == ExecutionMode.STANDING:
-            self._check_scope_combination(
-                existing.model_copy(
-                    update={
-                        "grant_id": new_id,
-                        "action": new_action,
-                        "resource": new_resource,
-                        "supersedes": existing.grant_id,
-                    }
-                ),
-                new_scope,
-                eff_from,
-                eff_until,
-            )
         new_iri = _grant_iri(new_id)
         old_node = pyoxigraph.NamedNode(existing.iri)
         new_node = pyoxigraph.NamedNode(new_iri)

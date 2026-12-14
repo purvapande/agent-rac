@@ -192,8 +192,8 @@ class GrantSpec(BaseModel):
     # recommendation stricter: "reject" marks a resource as not to be permitted.
     recommendation: str | None = None
     recommendation_reasons: list[str] | None = None
-    # Row and column scope for a table (see data_scope.DataScope): rows, setup, link,
-    # filter, columns. Omitted = whole table.
+    # Column scope for a table (see data_scope.DataScope): columns or all_columns.
+    # Omitted = whole table.
     data_scope: dict[str, Any] | None = None
 
     @field_validator("recommendation", mode="before")
