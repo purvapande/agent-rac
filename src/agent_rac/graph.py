@@ -805,6 +805,10 @@ class PermissionGraph:
         "owner",
         "runtime",
         "workspace_root",
+        "status",
+        "deactivated_at",
+        "deactivated_by",
+        "deactivated_reason",
         "updated_by",
         "updated_at",
     )
@@ -861,6 +865,92 @@ class PermissionGraph:
             for q in self.store.quads_for_pattern(subj, pred, None, graph):
                 out[field] = _term_value(q.object)
         return out
+
+    def can_delete_agent(self, agent_id: str) -> tuple[bool, str]:
+        """Return ``(True, '')`` only if the agent has zero grants and zero audit logs ever."""
+        from .decision_log import search_records
+
+        slug = agent_id.removeprefix("agent:")
+        full_id = f"agent:{slug}"
+        grants = self.list_grants(subject=full_id)
+        if grants:
+            return (
+                False,
+                f"Agent has {len(grants)} recorded grant(s); deactivate it instead to preserve audit history.",
+            )
+        logs = search_records(self.decision_log, agent_id=full_id)
+        if logs:
+            return (
+                False,
+                "Agent has recorded decision/audit logs; deactivate it instead to preserve audit history.",
+            )
+        return True, ""
+
+    def delete_agent(self, agent_id: str, *, actor_id: str) -> bool:
+        """Permanently delete an agent profile ONLY if it has never had grants or logs."""
+        slug = agent_id.removeprefix("agent:")
+        ok, reason = self.can_delete_agent(slug)
+        if not ok:
+            raise ValueError(reason)
+        subj = pyoxigraph.NamedNode(_agent_iri(slug))
+        graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        remove: list[pyoxigraph.Quad] = []
+        for field in self.AGENT_PROFILE_FIELDS:
+            pred = pyoxigraph.NamedNode(self._profile_pred(field))
+            remove.extend(self.store.quads_for_pattern(subj, pred, None, graph))
+        if remove:
+            self._apply_mutation_atomic(add_quads=[], remove_quads=remove, check_invariants=False)
+        return bool(remove)
+
+    def deactivate_agent(
+        self,
+        agent_id: str,
+        *,
+        actor_id: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Mark an agent inactive and revoke all active grants while preserving audit logs."""
+        from datetime import UTC, datetime
+
+        slug = agent_id.removeprefix("agent:")
+        full_id = f"agent:{slug}"
+        rev_reason = (reason or "").strip() or "Agent deactivated"
+        revoked = 0
+        for g in self.list_grants(subject=full_id, status="approved"):
+            self.revoke_grant(g.grant_id, actor_id=actor_id, reason=rev_reason)
+            revoked += 1
+        profile = self.set_agent_profile(
+            slug,
+            updated_by=actor_id,
+            status="inactive",
+            deactivated_at=datetime.now(UTC).isoformat(),
+            deactivated_by=actor_id,
+            deactivated_reason=rev_reason[:500],
+        )
+        return {
+            "agent_id": full_id,
+            "status": "inactive",
+            "revoked_count": revoked,
+            "profile": profile,
+        }
+
+    def reactivate_agent(self, agent_id: str, *, actor_id: str) -> dict[str, Any]:
+        """Mark an inactive agent active again (previously revoked grants remain revoked)."""
+        slug = agent_id.removeprefix("agent:")
+        full_id = f"agent:{slug}"
+        profile = self.set_agent_profile(
+            slug,
+            updated_by=actor_id,
+            status="active",
+            deactivated_at=None,
+            deactivated_by=None,
+            deactivated_reason=None,
+        )
+        return {
+            "agent_id": full_id,
+            "status": "active",
+            "profile": profile,
+        }
 
     def list_agent_group_permissions(self, agent_id: str) -> list[dict[str, Any]]:
         """Return all resource groups the agent has permissions on.

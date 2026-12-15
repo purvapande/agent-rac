@@ -1078,9 +1078,88 @@ class McpPolicyProxy:
         """Check whether the agent holds an active approved grant for an MCP tool.
 
         Matches ``mcp/{server_name}/{tool_name}`` (including ``mcp/{server_name}/*``
-        and ``mcp/*`` via ``GrantStore`` wildcard matching) or ``mcp/{tool_name}``.
+        and ``mcp/*`` via ``GrantStore`` wildcard matching), ``mcp/{tool_name}``, or
+        any per-operation grant ``mcp/{server_name}/{tool_name}/{read|create|update|delete}``
+        so operation-scoped tools remain visible in ``tools/list``.
         """
-        return self._evaluate_tool_access(tool_name, on_behalf_of=on_behalf_of) == "allow"
+        if self._evaluate_tool_access(tool_name, on_behalf_of=on_behalf_of) == "allow":
+            return True
+        from .mcp_operations import ALL_OPERATIONS
+
+        if not isinstance(tool_name, str) or not tool_name.strip() or _has_unsafe_chars(tool_name):
+            return False
+        for op in ALL_OPERATIONS:
+            res = f"mcp/{self.server_name}/{tool_name}/{op}"
+            if self._evaluate_access("execute", res, on_behalf_of=on_behalf_of) in (
+                "allow",
+                "approval_required",
+            ):
+                return True
+        return False
+
+    def _evaluate_tool_operation_access(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        on_behalf_of: str | None = None,
+    ) -> tuple[str, str]:
+        """Evaluate per-operation grants ``mcp/{server}/{tool}/{op}`` (fail-closed).
+
+        Returns ``(decision, checked_resource)``.
+        """
+        from .mcp_operations import extract_call_operations
+
+        ops, ambiguous = extract_call_operations(tool_name, arguments)
+        if ambiguous or not ops:
+            return "deny", f"mcp/{self.server_name}/{tool_name}"
+        worst = "allow"
+        worst_res = f"mcp/{self.server_name}/{tool_name}/{ops[0]}"
+        for op in ops:
+            res = f"mcp/{self.server_name}/{tool_name}/{op}"
+            dec = self._evaluate_access("execute", res, on_behalf_of=on_behalf_of)
+            if dec == "deny":
+                return "deny", res
+            if dec == "approval_required":
+                worst = "approval_required"
+                worst_res = res
+        return worst, worst_res
+
+    def _check_param_constraints(
+        self, checked_resource: str, arguments: dict[str, Any]
+    ) -> tuple[bool, str]:
+        """Enforce parameter constraints stored on matching approved Grant Nodes."""
+        from .param_constraints import coerce_param_constraints, evaluate_param_constraints
+
+        try:
+            grants = self._graph.list_grants(subject=self.agent_id, status="approved")
+        except Exception:  # noqa: BLE001 - fail closed if store read fails
+            return False, "Could not load grants to verify parameter constraints (fail-closed)"
+
+        matching = []
+        for g in grants:
+            res = g.resource or ""
+            if res == checked_resource or (
+                res.endswith("/*") and checked_resource.startswith(res[:-1])
+            ):
+                matching.append(g)
+
+        constrained = [g for g in matching if getattr(g, "param_constraints", None)]
+        if not constrained:
+            return True, ""
+        # If an unconstrained matching grant also exists, it allows without extra param limits.
+        if len(constrained) < len(matching):
+            return True, ""
+
+        last_reason = "Parameter constraint failed"
+        for g in constrained:
+            pcs = coerce_param_constraints(g.param_constraints)
+            ok, reason = evaluate_param_constraints(pcs, arguments)
+            if ok:
+                return True, ""
+            if reason:
+                last_reason = reason
+        return False, last_reason
 
     def _evaluate_tool_access(
         self,
@@ -1563,7 +1642,24 @@ class McpPolicyProxy:
                     break
         else:
             tool_dec = self._evaluate_tool_access(tool_name, on_behalf_of=obo)
-            hard_denied = _consider(("execute", primary_resource), tool_dec)
+            checked_res = primary_resource
+            if tool_dec == "deny":
+                op_dec, op_res = self._evaluate_tool_operation_access(
+                    tool_name, arguments, on_behalf_of=obo
+                )
+                if op_dec != "deny":
+                    tool_dec = op_dec
+                    checked_res = op_res
+                elif op_res != primary_resource:
+                    checked_res = op_res
+            hard_denied = _consider(("execute", checked_res), tool_dec)
+            if not hard_denied:
+                pc_ok, pc_reason = self._check_param_constraints(checked_res, arguments)
+                if not pc_ok:
+                    parse_error_reason = pc_reason
+                    denied_pair = ("execute", checked_res)
+                    denied_decision = "deny"
+                    hard_denied = True
             if not hard_denied and self._check_derived_resources:
                 try:
                     derived_pairs = derive_argument_resources(tool_name, arguments)

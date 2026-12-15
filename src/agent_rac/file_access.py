@@ -51,8 +51,9 @@ class FileEntry(BaseModel):
 
 
 class FileSelection(BaseModel):
-    path: str
+    path: str = ""
     access: Access
+    workspace: str | None = None
 
 
 class PlannedFileGrant(BaseModel):
@@ -219,6 +220,154 @@ def plan_file_grants(
         if is_dir:
             _collect_excluded(target, scan_root, resource, sel.access, plan)
 
+    if plan.excluded_total > len(plan.excluded):
+        plan.warnings.append(
+            f"{plan.excluded_total} file(s) are not covered by the folder grants; "
+            f"the first {len(plan.excluded)} are listed."
+        )
+    return plan
+
+
+def list_local_directories(dir_path: str = "", *, default_dir: Path | None = None) -> dict[str, Any]:
+    """List subdirectories of *dir_path* (or home) for the workspace/codebase picker."""
+    home = Path.home().resolve()
+    raw = (dir_path or "").strip()
+    target = Path(raw).expanduser().resolve() if raw else (default_dir or home).resolve()
+    if not target.is_dir():
+        msg = f"Directory not found: {target}"
+        raise FileNotFoundError(msg)
+
+    dirs: list[dict[str, Any]] = []
+    truncated = False
+    try:
+        children = sorted(target.iterdir(), key=lambda p: p.name.lower())
+    except PermissionError as exc:
+        msg = f"Permission denied reading directory: {target}"
+        raise PermissionError(msg) from exc
+
+    for child in children:
+        if not child.is_dir() or child.name.startswith(".") or child.name in _IGNORED_DIRS:
+            continue
+        if len(dirs) >= MAX_BROWSE_ENTRIES:
+            truncated = True
+            break
+        try:
+            resolved = child.resolve()
+            has_sub = any(
+                c.is_dir() and not c.name.startswith(".") and c.name not in _IGNORED_DIRS
+                for c in resolved.iterdir()
+            )
+        except OSError:
+            has_sub = False
+            resolved = child
+        dirs.append({"name": child.name, "path": str(resolved), "has_children": has_sub})
+
+    parent = str(target.parent) if target.parent != target else None
+    return {
+        "current": str(target),
+        "name": target.name or str(target),
+        "parent": parent,
+        "home": str(home),
+        "dirs": dirs,
+        "truncated": truncated,
+    }
+
+
+def plan_multi_workspace_grants(
+    selections: list[dict[str, Any]] | list[FileSelection],
+    *,
+    default_root: Path | None = None,
+) -> FileAccessPlan:
+    """Plan file/folder grants across one or more explicitly selected workspaces.
+
+    Backwards-compatible with legacy selections that omit ``workspace`` (using *default_root*).
+    When ``workspace`` is set, resources are anchored at ``workspace.parent`` (so selecting
+    the workspace itself produces ``code/<workspace_name>/*`` and selecting a child produces
+    ``code/<workspace_name>/<rel>``), preventing collisions across multiple workspaces.
+    """
+    parsed = [
+        raw if isinstance(raw, FileSelection) else FileSelection.model_validate(raw)
+        for raw in selections
+    ]
+    if not any(s.workspace for s in parsed):
+        return plan_file_grants(parsed, root=default_root)
+
+    roots_used: list[str] = []
+    plan = FileAccessPlan(workspace_root="")
+    seen: set[tuple[str, str]] = set()
+
+    for sel in parsed:
+        if sel.workspace:
+            ws = Path(sel.workspace).expanduser().resolve()
+            if not ws.is_dir():
+                msg = f"Workspace directory not found: {sel.workspace!r}"
+                raise FileNotFoundError(msg)
+            if str(ws) not in roots_used:
+                roots_used.append(str(ws))
+            cleaned = (sel.path or "").strip().strip("/")
+            if not cleaned or cleaned == ".":
+                target = ws
+            else:
+                target = _resolve_contained_path(cleaned, ws)
+            if not target.exists():
+                msg = f"Path does not exist: {sel.path!r}"
+                raise FileNotFoundError(msg)
+            anchor = ws.parent if ws.parent != ws else ws
+            if target == anchor:
+                msg = "Cannot grant the filesystem root directly; pick a specific workspace folder."
+                raise ValueError(msg)
+            is_dir = target.is_dir()
+            resource = _resource_for(target, anchor, is_dir=is_dir)
+            rel_display = target.relative_to(anchor).as_posix()
+            walk_root = anchor
+        else:
+            scan_root = _root(default_root)
+            if str(scan_root) not in roots_used:
+                roots_used.append(str(scan_root))
+            target = _resolve_contained_path(sel.path, scan_root)
+            if not target.exists():
+                msg = f"Path does not exist: {sel.path!r}"
+                raise FileNotFoundError(msg)
+            if target == scan_root:
+                msg = (
+                    "Choose folders inside the workspace, not the whole workspace root; "
+                    "a root-wide grant is too broad to propose from the wizard."
+                )
+                raise ValueError(msg)
+            is_dir = target.is_dir()
+            resource = _resource_for(target, scan_root, is_dir=is_dir)
+            rel_display = target.relative_to(scan_root).as_posix()
+            walk_root = scan_root
+
+        if (sel.access, resource) in seen:
+            continue
+        seen.add((sel.access, resource))
+        sens = resource_sensitivity(resource.removesuffix("/*"))
+        risk = _RISK_BY_ACCESS[sel.access]
+        if is_dir and sel.access == "read":
+            risk = "medium"
+        if sens in _SENSITIVE:
+            risk = "critical"
+            plan.warnings.append(
+                f"{rel_display} is sensitive ({sens.value}); it was chosen directly and is "
+                "proposed as critical risk."
+            )
+        plan.grants.append(
+            PlannedFileGrant(
+                path=rel_display,
+                kind="dir" if is_dir else "file",
+                action=sel.access,
+                resource=resource,
+                risk_level=risk,
+                sensitivity=sens.value,
+                evidence=f"onboarding-files:{rel_display}",
+                reasoning=f"{sel.access} access to {'folder' if is_dir else 'file'} {rel_display}",
+            )
+        )
+        if is_dir:
+            _collect_excluded(target, walk_root, resource, sel.access, plan)
+
+    plan.workspace_root = ", ".join(roots_used) if roots_used else str(default_root or "")
     if plan.excluded_total > len(plan.excluded):
         plan.warnings.append(
             f"{plan.excluded_total} file(s) are not covered by the folder grants; "

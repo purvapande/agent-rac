@@ -85,6 +85,12 @@ def _serialize_grant(g: GrantNode) -> dict[str, Any]:
         out["scope_summary"] = describe_permission(g.subject, g.action, g.resource, effective)
     else:
         out["scope_summary"] = f"{g.subject} may {g.action} {g.resource}"
+    if g.param_constraints:
+        from .param_constraints import coerce_param_constraints, describe_param_constraints
+
+        out["param_constraints_summary"] = describe_param_constraints(
+            coerce_param_constraints(g.param_constraints)
+        )
     return out
 
 
@@ -206,6 +212,7 @@ class _LocalUiState:
         *,
         approver_id: str = "human:local-admin",
         scan_root: Path | None = None,
+        disable_scan_root: bool = False,
         auth_token: str | None = None,
         bind_host: str = "127.0.0.1",
         approval_signer: Any = None,
@@ -214,7 +221,8 @@ class _LocalUiState:
     ) -> None:
         self.graph = graph
         self.approver_id = _validate_server_approver(approver_id)
-        self.scan_root = scan_root
+        self.scan_root = None if disable_scan_root else scan_root
+        self.disable_scan_root = disable_scan_root
         self.auth_token = auth_token or secrets.token_urlsafe(32)
         self.bind_host = bind_host
         self.approval_signer = approval_signer
@@ -489,6 +497,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
             self._send_json(out)
 
         def _effective_scan_root(self) -> Path | None:
+            if state.disable_scan_root:
+                return None
             return state.scan_root or get_scan_root()
 
         def do_GET(self) -> None:
@@ -610,6 +620,68 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"agents": _list_agents(state.graph)})
                     return
 
+                if path == "/api/agents/summary":
+                    risk_order = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+                    all_g = state.graph.list_grants()
+                    by_agent: dict[str, list[Any]] = {}
+                    for g in all_g:
+                        if isinstance(g.subject, str) and g.subject.startswith("agent:"):
+                            by_agent.setdefault(g.subject, []).append(g)
+
+                    agent_ids = _list_agents(state.graph)
+                    summaries = []
+                    for aid in agent_ids:
+                        slug = aid.split(":", 1)[-1]
+                        profile = state.graph.get_agent_profile(slug)
+                        grants = by_agent.get(aid, [])
+                        active = [g for g in grants if g.status == "approved"]
+                        pending = [g for g in grants if g.status == "proposed"]
+                        surfaces = {"mcp": 0, "files": 0, "code": 0, "tables": 0, "other": 0}
+                        highest = "low"
+                        for g in active:
+                            res = g.resource or ""
+                            if res.startswith("mcp/"):
+                                surfaces["mcp"] += 1
+                            elif res.startswith("code/github/"):
+                                surfaces["code"] += 1
+                            elif res.startswith("code/"):
+                                surfaces["files"] += 1
+                            elif res.startswith("table/"):
+                                surfaces["tables"] += 1
+                            else:
+                                surfaces["other"] += 1
+                            rl = (g.risk_level or "low").lower()
+                            if risk_order.get(rl, 0) > risk_order.get(highest, 0):
+                                highest = rl
+                        can_del, del_reason = state.graph.can_delete_agent(slug)
+                        status_val = "inactive" if profile.get("status") == "inactive" else "active"
+                        summaries.append(
+                            {
+                                "agent_id": aid,
+                                "slug": slug,
+                                "status": status_val,
+                                "can_delete": can_del,
+                                "cannot_delete_reason": del_reason,
+                                "profile": profile,
+                                "counts": _status_counts(grants),
+                                "surfaces": surfaces,
+                                "highest_risk": highest if active else None,
+                                "active_grants": [_serialize_grant(g) for g in active],
+                                "pending_grants": [_serialize_grant(g) for g in pending],
+                            }
+                        )
+                    summaries.sort(
+                        key=lambda a: (
+                            0 if a["status"] == "active" else 1,
+                            0 if a["counts"].get("approved", 0) > 0 else 1,
+                            -a["counts"].get("approved", 0),
+                            -a["counts"].get("proposed", 0),
+                            a["agent_id"],
+                        )
+                    )
+                    self._send_json({"agents": summaries})
+                    return
+
                 if path == "/api/onboarding/agent":
                     raw = (qs.get("agent") or [""])[0]
                     slug = _agent_slug(raw)
@@ -627,11 +699,13 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/onboarding/mcp/servers":
-                    from .mcp_discovery import discover_mcp_servers
+                    from .mcp_discovery import detect_agent_platforms, discover_mcp_servers
 
                     sr = self._effective_scan_root()
-                    servers = discover_mcp_servers(
-                        home=Path.home(), project_dirs=_project_dirs(sr)
+                    proj_dirs = _project_dirs(sr)
+                    servers = discover_mcp_servers(home=Path.home(), project_dirs=proj_dirs)
+                    platforms = detect_agent_platforms(
+                        home=Path.home(), project_dirs=proj_dirs, servers=servers
                     )
                     state.mcp_servers = {srv.id: srv for srv in servers}
                     # Raw argv and URLs may carry secrets; the page gets the redacted forms.
@@ -639,16 +713,38 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         {
                             "servers": [
                                 srv.model_dump(exclude={"command", "url"}) for srv in servers
-                            ]
+                            ],
+                            "platforms": [p.model_dump() for p in platforms],
                         }
                     )
+                    return
+
+                if path == "/api/onboarding/fs-dirs":
+                    from .file_access import list_local_directories
+
+                    if state.disable_scan_root:
+                        msg = "Workspace access is disabled (--no-scan-root)."
+                        raise ValueError(msg)
+                    dir_param = (qs.get("path") or [""])[0]
+                    sr = self._effective_scan_root()
+                    self._send_json(list_local_directories(dir_param, default_dir=sr))
                     return
 
                 if path == "/api/onboarding/files":
                     from .file_access import browse_files
 
                     rel_path = (qs.get("path") or [""])[0]
-                    self._send_json(browse_files(rel_path, root=self._effective_scan_root()))
+                    ws_param = (qs.get("workspace") or [""])[0].strip()
+                    if ws_param:
+                        if state.disable_scan_root:
+                            msg = "Workspace access is disabled (--no-scan-root)."
+                            raise ValueError(msg)
+                        ws_root = Path(ws_param).expanduser().resolve()
+                        if not ws_root.is_dir():
+                            raise FileNotFoundError(f"Workspace directory not found: {ws_param}")
+                        self._send_json(browse_files(rel_path, root=ws_root))
+                    else:
+                        self._send_json(browse_files(rel_path, root=self._effective_scan_root()))
                     return
 
                 if path == "/api/grants":
@@ -830,37 +926,538 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(listing.model_dump(mode="json"))
                     return
 
+                if path == "/api/onboarding/pick-folder":
+                    import shutil
+                    import subprocess
+                    import sys as _sys
+
+                    if state.disable_scan_root:
+                        msg = "Workspace access is disabled (--no-scan-root)."
+                        raise ValueError(msg)
+                    prompt = str(body.get("prompt") or "Choose a folder")[:120]
+                    prompt_safe = prompt.replace('"', "").replace("\\", "")
+                    chosen: str | None = None
+                    if _sys.platform == "darwin":
+                        script = f'POSIX path of (choose folder with prompt "{prompt_safe}")'
+                        proc = subprocess.run(
+                            ["osascript", "-e", script],
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and proc.stdout.strip():
+                            chosen = proc.stdout.strip().rstrip("/") or "/"
+                        elif "User canceled" in (proc.stderr or "") or proc.returncode == 1:
+                            self._send_json({"cancelled": True, "path": None})
+                            return
+                        else:
+                            raise ValueError(
+                                f"Could not open macOS folder picker: {(proc.stderr or '').strip()[:200]}"
+                            )
+                    elif _sys.platform.startswith("linux"):
+                        if shutil.which("zenity"):
+                            proc = subprocess.run(
+                                ["zenity", "--file-selection", "--directory", f"--title={prompt_safe}"],
+                                capture_output=True,
+                                text=True,
+                                timeout=120,
+                                check=False,
+                            )
+                            if proc.returncode == 0 and proc.stdout.strip():
+                                chosen = proc.stdout.strip()
+                            else:
+                                self._send_json({"cancelled": True, "path": None})
+                                return
+                        elif shutil.which("kdialog"):
+                            proc = subprocess.run(
+                                ["kdialog", "--getexistingdirectory", str(Path.home())],
+                                capture_output=True,
+                                text=True,
+                                timeout=120,
+                                check=False,
+                            )
+                            if proc.returncode == 0 and proc.stdout.strip():
+                                chosen = proc.stdout.strip()
+                            else:
+                                self._send_json({"cancelled": True, "path": None})
+                                return
+                        else:
+                            raise ValueError("No native folder picker (zenity/kdialog) available on this system.")
+                    elif _sys.platform == "win32":
+                        ps = (
+                            "Add-Type -AssemblyName System.Windows.Forms;"
+                            "$f = New-Object System.Windows.Forms.FolderBrowserDialog;"
+                            f"$f.Description = '{prompt_safe}';"
+                            "if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }"
+                        )
+                        proc = subprocess.run(
+                            ["powershell", "-NoProfile", "-Command", ps],
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and proc.stdout.strip():
+                            chosen = proc.stdout.strip()
+                        else:
+                            self._send_json({"cancelled": True, "path": None})
+                            return
+                    else:
+                        raise ValueError("Native folder picker is not supported on this platform.")
+
+                    self._send_json({"cancelled": False, "path": chosen})
+                    return
+
+                if path == "/api/onboarding/github/repos":
+                    import shutil
+                    import subprocess
+                    import httpx
+
+                    explicit_tok = str(body.get("token") or "").strip()
+                    tok = explicit_tok or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+                    auth_source = "token" if explicit_tok else ("env" if tok else "")
+                    if not tok:
+                        gh_bin = (
+                            shutil.which("gh")
+                            or next(
+                                (
+                                    str(p)
+                                    for p in (
+                                        Path.home() / "homebrew" / "bin" / "gh",
+                                        Path("/opt/homebrew/bin/gh"),
+                                        Path("/usr/local/bin/gh"),
+                                    )
+                                    if p.is_file()
+                                ),
+                                None,
+                            )
+                        )
+                        if gh_bin:
+                            proc = subprocess.run(
+                                [gh_bin, "auth", "token"],
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                                check=False,
+                            )
+                            if proc.returncode == 0 and proc.stdout.strip():
+                                tok = proc.stdout.strip()
+                                auth_source = "gh_cli"
+                    if not tok:
+                        self._send_json(
+                            {
+                                "connected": False,
+                                "user": None,
+                                "repos": [],
+                                "detail": "Not signed in to GitHub. Run `gh auth login` or paste a GitHub Personal Access Token below.",
+                            }
+                        )
+                        return
+
+                    headers = {
+                        "Authorization": f"Bearer {tok}",
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    }
+                    try:
+                        with httpx.Client(timeout=15.0) as hc:
+                            u_resp = hc.get("https://api.github.com/user", headers=headers)
+                            if u_resp.status_code == 401:
+                                self._send_json(
+                                    {
+                                        "connected": False,
+                                        "user": None,
+                                        "repos": [],
+                                        "detail": "GitHub authentication failed (401). Check your token or run `gh auth login`.",
+                                    }
+                                )
+                                return
+                            u_resp.raise_for_status()
+                            login = u_resp.json().get("login")
+                            r_resp = hc.get(
+                                "https://api.github.com/user/repos",
+                                headers=headers,
+                                params={"sort": "updated", "per_page": 60, "affiliation": "owner,collaborator,organization_member"},
+                            )
+                            r_resp.raise_for_status()
+                            raw_repos = r_resp.json()
+                    except httpx.HTTPError as exc:
+                        raise ValueError(f"GitHub API request failed: {type(exc).__name__}") from exc
+
+                    repos = [
+                        {
+                            "full_name": r.get("full_name", ""),
+                            "name": r.get("name", ""),
+                            "private": bool(r.get("private", False)),
+                            "default_branch": r.get("default_branch") or "main",
+                            "description": (r.get("description") or "")[:140],
+                            "language": r.get("language") or "",
+                        }
+                        for r in raw_repos
+                        if isinstance(r, dict) and r.get("full_name")
+                    ]
+                    self._send_json(
+                        {
+                            "connected": True,
+                            "auth_source": auth_source,
+                            "user": login,
+                            "repos": repos,
+                        }
+                    )
+                    return
+
+                if path == "/api/onboarding/github/tree":
+                    import re as _re
+                    import shutil
+                    import subprocess
+                    import httpx
+
+                    raw_repo = str(body.get("repo") or "").strip().removesuffix(".git").rstrip("/")
+                    m_gh = _re.fullmatch(
+                        r"(?:https?://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+                        raw_repo,
+                    )
+                    if not m_gh:
+                        raise ValueError("Invalid GitHub repository slug.")
+                    repo_slug = m_gh.group(1)
+                    branch = str(body.get("branch") or "main").strip()
+                    if not _re.fullmatch(r"[A-Za-z0-9._/\-]{1,128}", branch):
+                        raise ValueError("Invalid branch name.")
+
+                    tok = str(body.get("token") or "").strip() or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+                    if not tok:
+                        gh_bin = shutil.which("gh") or next(
+                            (
+                                str(p)
+                                for p in (
+                                    Path.home() / "homebrew" / "bin" / "gh",
+                                    Path("/opt/homebrew/bin/gh"),
+                                    Path("/usr/local/bin/gh"),
+                                )
+                                if p.is_file()
+                            ),
+                            None,
+                        )
+                        if gh_bin:
+                            proc = subprocess.run(
+                                [gh_bin, "auth", "token"],
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                                check=False,
+                            )
+                            if proc.returncode == 0 and proc.stdout.strip():
+                                tok = proc.stdout.strip()
+
+                    headers = {
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    }
+                    if tok:
+                        headers["Authorization"] = f"Bearer {tok}"
+
+                    try:
+                        with httpx.Client(timeout=15.0) as hc:
+                            t_resp = hc.get(
+                                f"https://api.github.com/repos/{repo_slug}/git/trees/{branch}",
+                                headers=headers,
+                                params={"recursive": "1"},
+                            )
+                            t_resp.raise_for_status()
+                            tdata = t_resp.json()
+                    except httpx.HTTPError as exc:
+                        raise ValueError(f"Could not load repository tree for {repo_slug}@{branch}: {type(exc).__name__}") from exc
+
+                    entries = []
+                    for item in (tdata.get("tree") or [])[:1500]:
+                        p = item.get("path")
+                        kind = "dir" if item.get("type") == "tree" else "file"
+                        if isinstance(p, str) and p:
+                            entries.append({"path": p, "kind": kind})
+                    self._send_json(
+                        {
+                            "repo": repo_slug,
+                            "branch": branch,
+                            "truncated": bool(tdata.get("truncated", False)),
+                            "entries": entries,
+                        }
+                    )
+                    return
+
+                if path == "/api/onboarding/codebase/schema":
+                    import base64
+                    import re as _re
+                    import shutil
+                    import subprocess
+                    import httpx
+
+                    from .schema_discovery import (
+                        discover_schema_from_files,
+                        discover_schema_in_dirs,
+                        is_schema_candidate_path,
+                    )
+
+                    source = str(body.get("source") or "local").strip().lower()
+                    if source == "local":
+                        if state.disable_scan_root:
+                            raise ValueError("Workspace access is disabled (--no-scan-root).")
+                        workspaces = [
+                            Path(str(w).strip())
+                            for w in (body.get("workspaces") or [])
+                            if str(w).strip()
+                        ]
+                        if not workspaces:
+                            raise ValueError("Provide at least one local codebase directory.")
+                        res = discover_schema_in_dirs(workspaces)
+                        self._send_json(res.model_dump(mode="json"))
+                        return
+
+                    if source == "github":
+                        raw_repo = str(body.get("repo") or "").strip().removesuffix(".git").rstrip("/")
+                        m_gh = _re.fullmatch(
+                            r"(?:https?://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+                            raw_repo,
+                        )
+                        if not m_gh:
+                            raise ValueError("Invalid GitHub repository slug.")
+                        repo_slug = m_gh.group(1)
+                        branch = str(body.get("branch") or "main").strip()
+                        if not _re.fullmatch(r"[A-Za-z0-9._/\-]{1,128}", branch):
+                            raise ValueError("Invalid branch name.")
+
+                        tok = (
+                            str(body.get("token") or "").strip()
+                            or os.environ.get("GITHUB_TOKEN")
+                            or os.environ.get("GH_TOKEN")
+                            or ""
+                        )
+                        if not tok:
+                            gh_bin = shutil.which("gh") or next(
+                                (
+                                    str(p)
+                                    for p in (
+                                        Path.home() / "homebrew" / "bin" / "gh",
+                                        Path("/opt/homebrew/bin/gh"),
+                                        Path("/usr/local/bin/gh"),
+                                    )
+                                    if p.is_file()
+                                ),
+                                None,
+                            )
+                            if gh_bin:
+                                proc = subprocess.run(
+                                    [gh_bin, "auth", "token"],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=10,
+                                    check=False,
+                                )
+                                if proc.returncode == 0 and proc.stdout.strip():
+                                    tok = proc.stdout.strip()
+
+                        headers = {
+                            "Accept": "application/vnd.github+json",
+                            "X-GitHub-Api-Version": "2022-11-28",
+                        }
+                        if tok:
+                            headers["Authorization"] = f"Bearer {tok}"
+
+                        fetched: list[tuple[str, str]] = []
+                        warnings: list[str] = []
+                        try:
+                            with httpx.Client(timeout=20.0) as hc:
+                                t_resp = hc.get(
+                                    f"https://api.github.com/repos/{repo_slug}/git/trees/{branch}",
+                                    headers=headers,
+                                    params={"recursive": "1"},
+                                )
+                                t_resp.raise_for_status()
+                                items = t_resp.json().get("tree") or []
+                                candidates = [
+                                    item
+                                    for item in items
+                                    if item.get("type") == "blob"
+                                    and isinstance(item.get("path"), str)
+                                    and is_schema_candidate_path(item["path"])
+                                    and int(item.get("size") or 0) <= 512 * 1024
+                                ]
+                                if len(candidates) > 30:
+                                    warnings.append(
+                                        f"Found {len(candidates)} schema files; scanned the first 30."
+                                    )
+                                    candidates = candidates[:30]
+                                for item in candidates:
+                                    sha = item.get("sha")
+                                    rel_p = item["path"]
+                                    if not sha:
+                                        continue
+                                    b_resp = hc.get(
+                                        f"https://api.github.com/repos/{repo_slug}/git/blobs/{sha}",
+                                        headers=headers,
+                                    )
+                                    if b_resp.status_code != 200:
+                                        continue
+                                    bdata = b_resp.json()
+                                    if bdata.get("encoding") == "base64" and isinstance(
+                                        bdata.get("content"), str
+                                    ):
+                                        raw_bytes = base64.b64decode(bdata["content"])
+                                        fetched.append(
+                                            (rel_p, raw_bytes.decode("utf-8", errors="replace"))
+                                        )
+                        except httpx.HTTPError as exc:
+                            raise ValueError(
+                                f"GitHub schema discovery failed for {repo_slug}: {type(exc).__name__}"
+                            ) from exc
+
+                        res = discover_schema_from_files(fetched)
+                        res.warnings.extend(warnings)
+                        self._send_json(res.model_dump(mode="json"))
+                        return
+
+                    raise ValueError(f"Unsupported schema discovery source: {source!r}")
+
                 if path == "/api/onboarding/files/plan":
-                    from .file_access import plan_file_grants
+                    from .file_access import plan_multi_workspace_grants
 
                     selections = body.get("selections") or []
                     if not isinstance(selections, list):
                         msg = "selections must be a list"
                         raise ValueError(msg)
-                    plan = plan_file_grants(selections, root=self._effective_scan_root())
+                    if state.disable_scan_root:
+                        msg = "Workspace access is disabled (--no-scan-root)."
+                        raise ValueError(msg)
+                    plan = plan_multi_workspace_grants(
+                        selections, default_root=self._effective_scan_root()
+                    )
                     self._send_json(plan.model_dump(mode="json"))
                     return
 
                 if path == "/api/onboarding/code-tree":
+                    import base64
+                    import re as _re
+                    import subprocess
+                    import tempfile
+
                     try:
-                        from .code_tree import build_code_tree
+                        from .code_tree import CodeTree, build_code_tree
                     except ImportError:
                         self._send_json(
                             {"detail": "Codebase scanning is not available in this build."},
                             HTTPStatus.NOT_IMPLEMENTED,
                         )
                         return
-                    sr = self._effective_scan_root()
-                    if sr is None:
-                        msg = "Start the UI with `rac ui --scan-root <folder>` to scan codebases."
-                        raise ValueError(msg)
-                    paths = [str(p) for p in (body.get("paths") or [])]
-                    if not paths:
-                        msg = "Choose at least one folder to scan."
-                        raise ValueError(msg)
                     server_name = str(body.get("server_name") or "tools").strip() or "tools"
                     if not _AGENT_SLUG_RE.fullmatch(server_name):
                         msg = "Server name: lowercase letters, digits, '.', '_' or '-'."
+                        raise ValueError(msg)
+
+                    source = str(body.get("source") or "local").strip().lower()
+                    if source == "github":
+                        raw_repo = str(body.get("repo") or "").strip()
+                        raw_repo = raw_repo.removesuffix(".git").rstrip("/")
+                        m_gh = _re.fullmatch(
+                            r"(?:https?://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+                            raw_repo,
+                        )
+                        if not m_gh:
+                            msg = "Enter a GitHub repo as owner/repo or https://github.com/owner/repo."
+                            raise ValueError(msg)
+                        repo_slug = m_gh.group(1)
+                        branch = str(body.get("branch") or "").strip()
+                        if branch and not _re.fullmatch(r"[A-Za-z0-9._/\-]{1,128}", branch):
+                            msg = "Invalid branch or ref name."
+                            raise ValueError(msg)
+                        token = str(body.get("token") or "").strip()
+                        clone_url = f"https://github.com/{repo_slug}.git"
+                        with tempfile.TemporaryDirectory(prefix="rac-gh-") as tmpdir:
+                            clone_dir = Path(tmpdir) / repo_slug.split("/")[-1]
+                            cmd = ["git", "clone", "--depth", "1"]
+                            if branch:
+                                cmd.extend(["--branch", branch])
+                            if token:
+                                auth_b64 = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+                                cmd.extend(["-c", f"http.extraHeader=Authorization: Basic {auth_b64}"])
+                            cmd.extend([clone_url, str(clone_dir)])
+                            env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+                            try:
+                                proc = subprocess.run(
+                                    cmd,
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=60,
+                                    env=env,
+                                    check=False,
+                                )
+                            except FileNotFoundError as exc:
+                                raise ValueError("git is not installed on this machine.") from exc
+                            except subprocess.TimeoutExpired as exc:
+                                raise ValueError("Timed out cloning GitHub repository (60s).") from exc
+                            if proc.returncode != 0:
+                                err_txt = (proc.stderr or proc.stdout or "git clone failed").strip()
+                                if token:
+                                    err_txt = err_txt.replace(token, "<redacted>")
+                                raise ValueError(
+                                    f"Could not clone github.com/{repo_slug}: {err_txt[:300]}"
+                                )
+                            tree = build_code_tree(clone_dir, [""], server_name=server_name)
+                        out = tree.model_dump(mode="json")
+                        out["source"] = "github"
+                        out["github_repo"] = repo_slug
+                        out["github_branch"] = branch or None
+                        self._send_json(out)
+                        return
+
+                    # Local codebase scan: supports explicit workspaces list OR legacy scan_root + paths
+                    workspaces = [str(w).strip() for w in (body.get("workspaces") or []) if str(w).strip()]
+                    if workspaces:
+                        if state.disable_scan_root:
+                            msg = "Workspace access is disabled (--no-scan-root)."
+                            raise ValueError(msg)
+                        all_files = []
+                        languages: dict[str, int] = {}
+                        warnings: list[str] = []
+                        truncated = False
+                        polyglot_ok = False
+                        names: list[str] = []
+                        for ws_raw in workspaces:
+                            ws_dir = Path(ws_raw).expanduser().resolve()
+                            if not ws_dir.is_dir():
+                                raise FileNotFoundError(f"Codebase directory not found: {ws_raw}")
+                            names.append(ws_dir.name)
+                            sub = build_code_tree(ws_dir, [""], server_name=server_name)
+                            polyglot_ok = polyglot_ok or sub.polyglot_available
+                            truncated = truncated or sub.truncated
+                            warnings.extend(sub.warnings)
+                            for lang, cnt in sub.languages.items():
+                                languages[lang] = languages.get(lang, 0) + cnt
+                            prefix = ws_dir.name if len(workspaces) > 1 else ""
+                            for cf in sub.files:
+                                if prefix:
+                                    cf = cf.model_copy(update={"path": f"{prefix}/{cf.path}"})
+                                all_files.append(cf)
+                        merged = CodeTree(
+                            root_name=", ".join(names),
+                            files=all_files,
+                            languages=dict(sorted(languages.items())),
+                            tool_count=sum(len(f.tools) for f in all_files),
+                            truncated=truncated,
+                            warnings=warnings,
+                            polyglot_available=polyglot_ok,
+                        )
+                        out = merged.model_dump(mode="json")
+                        out["source"] = "local"
+                        self._send_json(out)
+                        return
+
+                    sr = self._effective_scan_root()
+                    if sr is None:
+                        msg = "Start the UI without `--no-scan-root` (or pass `--scan-root <folder>`) to scan codebases."
+                        raise ValueError(msg)
+                    paths = [str(p) for p in (body.get("paths") or [])]
+                    if not paths:
+                        msg = "Choose at least one local codebase folder to scan."
                         raise ValueError(msg)
                     tree = build_code_tree(sr, paths, server_name=server_name)
                     self._send_json(tree.model_dump(mode="json"))
@@ -882,6 +1479,34 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         )
                     )
                     return
+
+                if path.startswith("/api/agents/"):
+                    parts = [p for p in path.split("/") if p]
+                    if len(parts) == 4 and parts[0] == "api" and parts[1] == "agents":
+                        slug = _agent_slug(parts[2])
+                        act = parts[3]
+                        if act == "deactivate":
+                            reason = str(body.get("reason") or "").strip()
+                            res = state.graph.deactivate_agent(
+                                slug, actor_id=state.approver_id, reason=reason
+                            )
+                            self._send_json(res)
+                            return
+                        if act == "reactivate":
+                            res = state.graph.reactivate_agent(slug, actor_id=state.approver_id)
+                            self._send_json(res)
+                            return
+                        if act == "delete":
+                            try:
+                                deleted = state.graph.delete_agent(slug, actor_id=state.approver_id)
+                            except ValueError as exc:
+                                self._send_json(
+                                    {"detail": str(exc), "code": "agent_has_history"},
+                                    HTTPStatus.CONFLICT,
+                                )
+                                return
+                            self._send_json({"agent_id": f"agent:{slug}", "deleted": deleted})
+                            return
 
                 if path == "/api/simulate":
                     agent_id = str(body["agent_id"])
@@ -957,6 +1582,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                                     sensitivity=item.get("sensitivity"),
                                     evidence=item.get("evidence") or "onboarding-wizard",
                                     reasoning=item.get("reasoning"),
+                                    data_scope=_scope_from_body(item),
+                                    param_constraints=item.get("param_constraints"),
                                 )
                             except ProposalRefusedError as exc:
                                 refused.append(
@@ -1128,6 +1755,7 @@ def create_ui_server(
     port: int = 8787,
     approver_id: str = "human:local-admin",
     scan_root: Path | None = None,
+    disable_scan_root: bool = False,
     auth_token: str | None = None,
     approval_signer: Any = None,
     session_ttl_seconds: float = _DEFAULT_SESSION_TTL_SECONDS,
@@ -1138,6 +1766,7 @@ def create_ui_server(
         graph,
         approver_id=approver_id,
         scan_root=scan_root,
+        disable_scan_root=disable_scan_root,
         auth_token=auth_token,
         bind_host=host,
         approval_signer=approval_signer,
@@ -1162,6 +1791,7 @@ def serve_ui(
     port: int = 8787,
     approver_id: str = "human:local-admin",
     scan_root: Path | None = None,
+    disable_scan_root: bool = False,
     approval_signer: Any = None,
     open_browser: bool = True,
 ) -> None:
@@ -1172,6 +1802,7 @@ def serve_ui(
         port=port,
         approver_id=approver_id,
         scan_root=scan_root,
+        disable_scan_root=disable_scan_root,
         approval_signer=approval_signer,
     )
     actual_port = server.server_address[1]
@@ -1182,12 +1813,13 @@ def serve_ui(
     print("  Requests: only onboarding runs (Onboard Agent button, rac onboard-agent) may file them")
     if approval_signer is not None:
         print(f"  Approval signing key: {approval_signer.key_id}")
-    if scan_root or get_scan_root():
-        print(f"  Directory Explorer sandbox root: {scan_root or get_scan_root()}")
+    effective_scan_root = None if disable_scan_root else (scan_root or get_scan_root())
+    if effective_scan_root is not None:
+        print(f"  Workspace root (file access & codebase scan): {effective_scan_root}")
     else:
         print(
-            "  Directory Explorer: pass --scan-root <dir> or set AGENT_RAC_SCAN_ROOT "
-            "to browse local dirs"
+            "  Workspace access: disabled (--no-scan-root); restart without --no-scan-root "
+            "or pass --scan-root <dir> to enable"
         )
     print("  Press Ctrl+C to stop.")
     if open_browser:

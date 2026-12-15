@@ -841,3 +841,124 @@ def test_http_headers_sent_but_not_stored(tmp_path: Path) -> None:
         list_server_tools(server, timeout=5, _http_client=client)
     assert seen == [f"Bearer {SECRET}"]
     assert "Authorization" in str(exc.value) and SECRET not in str(exc.value)
+
+
+def test_discover_multi_platform_configs_and_host_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_rac.mcp_discovery import detect_agent_platforms
+
+    home = tmp_path / "home"
+    # Google Antigravity global + plugin
+    _write(
+        home / ".gemini/config/mcp_config.json",
+        {"mcpServers": {"agy-local": {"command": "uvx", "args": ["mcp-sqlite"]}}},
+    )
+    _write(
+        home / ".gemini/config/plugins/supabase/mcp_config.json",
+        {"mcpServers": {"mcp": {"serverUrl": "https://mcp.supabase.com/mcp"}}},
+    )
+    # OpenClaw
+    _write(
+        home / ".openclaw/openclaw.json",
+        {
+            "mcp": {
+                "servers": {
+                    "claw-fs": {"command": "node", "args": ["/opt/fs.js"]},
+                }
+            }
+        },
+    )
+    # Grokbot (TOML)
+    grok_cfg = home / ".grok/config.toml"
+    grok_cfg.parent.mkdir(parents=True, exist_ok=True)
+    grok_cfg.write_text(
+        '[mcp_servers.grok-search]\nurl = "https://mcp.grok.example/mcp"\n',
+        encoding="utf-8",
+    )
+    # Codex CLI (TOML)
+    codex_cfg = home / ".codex/config.toml"
+    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+    codex_cfg.write_text(
+        '[mcp_servers.codex-gh]\ncommand = "npx"\nargs = ["-y", "gh-mcp"]\n',
+        encoding="utf-8",
+    )
+    # Goose (YAML)
+    goose_cfg = home / ".config/goose/config.yaml"
+    goose_cfg.parent.mkdir(parents=True, exist_ok=True)
+    goose_cfg.write_text(
+        "extensions:\n  goose-db:\n    type: stdio\n    cmd: uvx\n    args: ['db-mcp']\n",
+        encoding="utf-8",
+    )
+    # Continue (YAML list)
+    cont_cfg = home / ".continue/config.yaml"
+    cont_cfg.parent.mkdir(parents=True, exist_ok=True)
+    cont_cfg.write_text(
+        "mcpServers:\n  - name: cont-docs\n    url: https://docs.example/mcp\n",
+        encoding="utf-8",
+    )
+    # OpenCode (list command)
+    _write(
+        home / ".config/opencode/opencode.json",
+        {"mcp": {"oc-tool": {"type": "local", "command": ["npx", "-y", "oc-mcp"]}}},
+    )
+    # Zed (nested command object)
+    _write(
+        home / ".config/zed/settings.json",
+        {"context_servers": {"zed-ctx": {"command": {"path": "mcp-zed", "args": ["--stdio"]}}}},
+    )
+
+    monkeypatch.setenv("GROK_SESSION", "active-grok")
+    servers = discover_mcp_servers(home=home)
+    got = _by_name(servers)
+    assert set(got) >= {
+        "agy-local",
+        "supabase",
+        "claw-fs",
+        "grok-search",
+        "codex-gh",
+        "goose-db",
+        "cont-docs",
+        "oc-tool",
+        "zed-ctx",
+    }
+    assert got["supabase"].platform_id == "antigravity"
+    assert got["claw-fs"].platform_id == "openclaw"
+    assert got["grok-search"].platform_id == "grokbot"
+    assert got["codex-gh"].platform_id == "codex"
+    assert got["goose-db"].command == ["uvx", "db-mcp"]
+    assert got["oc-tool"].command == ["npx", "-y", "oc-mcp"]
+    assert got["zed-ctx"].command == ["mcp-zed", "--stdio"]
+    # Active platform (grokbot) should be prioritized first
+    assert servers[0].platform_id == "grokbot"
+
+    platforms = {p.id: p for p in detect_agent_platforms(home=home, servers=servers)}
+    assert platforms["grokbot"].active is True
+    assert platforms["grokbot"].server_count == 1
+    assert platforms["antigravity"].server_count == 2
+    assert platforms["openclaw"].server_count == 1
+
+
+def test_list_server_tools_uses_local_antigravity_schema_cache(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _write(
+        home / ".gemini/config/plugins/cloudflare/mcp_config.json",
+        {"mcpServers": {"cloudflare": {"serverUrl": "https://mcp.cloudflare.com/mcp"}}},
+    )
+    _write(
+        home / ".gemini/antigravity/mcp/cloudflare_cloudflare/docs.json",
+        {"name": "docs", "description": "Search Cloudflare docs"},
+    )
+    _write(
+        home / ".gemini/antigravity/mcp/cloudflare_cloudflare/execute.json",
+        {"name": "execute", "description": "Execute Cloudflare API call"},
+    )
+
+    servers = discover_mcp_servers(home=home)
+    cf = _by_name(servers)["cloudflare"]
+    assert cf.cached_tool_count == 2
+
+    listing = list_server_tools(cf, _home=home)
+    assert listing.source == "cache"
+    assert [t.name for t in listing.tools] == ["docs", "execute"]
+    assert listing.tools[0].resource == "mcp/cloudflare/docs"

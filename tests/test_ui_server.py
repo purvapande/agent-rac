@@ -312,4 +312,35 @@ def test_cli_ui_help(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "--port" in out
     assert "--scan-root" in out
+    assert "--no-scan-root" in out
     assert "--no-open" in out
+
+
+def test_ui_html_omits_load_sample_agent(authed_client: tuple[httpx.Client, Path]) -> None:
+    client, _ = authed_client
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "Load Sample Agent" not in r.text
+    assert "loadSampleAgent" not in r.text
+
+
+def test_cli_ui_defaults_scan_root_to_cwd_and_supports_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[dict[str, object]] = []
+
+    def fake_serve_ui(graph: object, **kwargs: object) -> None:
+        captured.append(kwargs)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AGENT_RAC_SCAN_ROOT", raising=False)
+    monkeypatch.setattr("agent_rac.ui_server.serve_ui", fake_serve_ui)
+
+    store = tmp_path / "store"
+    assert cli_main(["ui", "--store", str(store), "--no-open"]) == 0
+    assert captured[-1]["scan_root"] == tmp_path.resolve()
+    assert captured[-1]["disable_scan_root"] is False
+
+    assert cli_main(["ui", "--store", str(store), "--no-scan-root", "--no-open"]) == 0
+    assert captured[-1]["scan_root"] is None
+    assert captured[-1]["disable_scan_root"] is True

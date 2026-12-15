@@ -95,6 +95,8 @@ P_RECOMMENDATION_REASONS = f"{_GP}/recommendationReasons"
 # Column scope (data_scope.py): requested by the proposer, final at approval.
 P_DATA_SCOPE = f"{_GP}/dataScope"
 P_REQUESTED_DATA_SCOPE = f"{_GP}/requestedDataScope"
+# Parameter-level ABAC constraints (param_constraints.py) stored as JSON literal on GrantNode.
+P_PARAM_CONSTRAINTS = f"{_GP}/paramConstraints"
 _REVOCATION_LIST_IRI = f"{_BASE}/revocation-list"
 P_REVOCATION_LIST_JSON = f"{_GP}/revocationListJson"
 
@@ -231,6 +233,17 @@ def _read_scope(value: Any) -> DataScope | None:
         raise DataScopeError(DATA_SCOPE_INVALID, f"Invalid column scope ({detail})") from exc
 
 
+def _parse_param_constraints_safe(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        from .param_constraints import coerce_param_constraints
+
+        return [c.model_dump(mode="json") for c in coerce_param_constraints(raw)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _validate_scope_for(resource: str, scope: DataScope | None) -> DataScope | None:
     """Column scope applies to one named table only."""
     if scope is None:
@@ -282,6 +295,7 @@ class GrantNode(BaseModel):
     recommendation_reasons: list[str] = Field(default_factory=list)
     data_scope: DataScope | None = None
     requested_data_scope: DataScope | None = None
+    param_constraints: list[Any] = Field(default_factory=list)
     tampered: bool = False
     tamper_reasons: list[str] = Field(default_factory=list)
     all_subjects: list[str] = Field(default_factory=list)
@@ -954,6 +968,7 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
         recommendation_reasons=rec_reasons,
         data_scope=scope_eff,
         requested_data_scope=scope_req,
+        param_constraints=_parse_param_constraints_safe(first(P_PARAM_CONSTRAINTS)),
         tampered=tampered,
         tamper_reasons=reasons,
         all_subjects=subjects,
@@ -1147,6 +1162,7 @@ class GrantStore:
         recommendation: str | None = None,
         recommendation_reasons: list[str] | None = None,
         data_scope: DataScope | dict[str, Any] | str | None = None,
+        param_constraints: Any = None,
         onboarding_facts: list[str] | set[str] | None = None,
     ) -> GrantNode:
         """Stage a new Grant Node with ``status='proposed'`` (never active until approved).
@@ -1349,6 +1365,20 @@ class GrantStore:
                     graph_node,
                 )
             )
+        if param_constraints:
+            from .param_constraints import coerce_param_constraints, serialize_param_constraints
+
+            pc_list = coerce_param_constraints(param_constraints)
+            pc_json = serialize_param_constraints(pc_list)
+            if pc_json:
+                quads.append(
+                    pyoxigraph.Quad(
+                        g_node,
+                        pyoxigraph.NamedNode(P_PARAM_CONSTRAINTS),
+                        _lit(pc_json),
+                        graph_node,
+                    )
+                )
 
         self._add_quads_atomic(quads, check_invariants=False)
         from .hierarchy import materialize_resource_hierarchy

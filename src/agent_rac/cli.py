@@ -300,7 +300,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     print("\nNext steps:")
     print("  1. Launch the local UI to review & approve proposals (or onboard more tools):")
-    print("       rac ui --scan-root .")
+    print("       rac ui")
     print("  2. Wrap your MCP server in Shadow Mode:")
     print(f"       rac mcp-proxy --agent {agent_id} --server my-mcp --mode shadow --auto-propose -- <upstream-cmd>")
     return 0
@@ -311,14 +311,21 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     import getpass
     from pathlib import Path
 
+    from .onboarding import get_scan_root
     from .signing import Ed25519Signer, is_encrypted_pem
     from .ui_server import serve_ui
 
     graph = _open_graph(args.store)
-    scan_root = Path(args.scan_root).resolve() if args.scan_root else None
-    if scan_root is not None and not scan_root.is_dir():
-        print(f"Error: --scan-root is not an existing directory: {scan_root}", file=sys.stderr)
-        return 2
+    disable_scan_root = bool(getattr(args, "no_scan_root", False))
+    if disable_scan_root:
+        scan_root = None
+    elif args.scan_root:
+        scan_root = Path(args.scan_root).expanduser().resolve()
+        if not scan_root.is_dir():
+            print(f"Error: --scan-root is not an existing directory: {scan_root}", file=sys.stderr)
+            return 2
+    else:
+        scan_root = get_scan_root() or Path.cwd().resolve()
 
     signer = None
     if args.signing_key:
@@ -335,6 +342,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
             port=args.port,
             approver_id=args.approver,
             scan_root=scan_root,
+            disable_scan_root=disable_scan_root,
             approval_signer=signer,
             open_browser=not args.no_open,
         )
@@ -568,10 +576,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_ui.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787).")
     p_ui.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
-    p_ui.add_argument(
+    scan_group = p_ui.add_mutually_exclusive_group()
+    scan_group.add_argument(
         "--scan-root",
         default=None,
-        help="Optional sandbox root directory for the Guided Onboarding Directory Explorer.",
+        help="Sandbox root directory for file access and codebase scanning (default: current working directory, or AGENT_RAC_SCAN_ROOT if set).",
+    )
+    scan_group.add_argument(
+        "--no-scan-root",
+        action="store_true",
+        help="Start without workspace file access or codebase scanning.",
     )
     p_ui.add_argument(
         "--approver",
