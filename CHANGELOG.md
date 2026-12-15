@@ -5,7 +5,7 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-15
 
 ### Added
 - **Onboarding wizard rebuilt (`rac ui`)**: five steps: Agent (ID, name, purpose, owner, runtime, stored as the agent profile via `PermissionGraph.set_agent_profile` / `get_agent_profile`), MCP Connectors (servers found in local client config files; Connect lists live tools by `tools/list` and offers per-tool actions), Files & Folders (browse the scan root and choose access per path; folder grants list the sensitive files they will not reach), Codebases (parse local checkouts into files, tools and the resources each tool uses), and Review & Connect (grouped requests, then proxy-wrapped MCP config and Python snippets). The browser names an MCP server only by an ID the server discovered; it can never send a command to run. Routes: `GET/POST /api/onboarding/agent`, `GET /api/onboarding/mcp/servers`, `POST /api/onboarding/mcp/tools`, `GET /api/onboarding/files`, `POST /api/onboarding/files/plan`, `POST /api/onboarding/code-tree`, `POST /api/onboarding/snippets`. Modules: `mcp_discovery`, `file_access`, `code_tree`.
