@@ -5,6 +5,17 @@ All notable changes to **Agent RAC (Open Source)** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-15
+
+### Added
+- **Multi-platform MCP discovery & host auto-detection (`mcp_discovery`)**: automatically detects active and installed agentic platforms (**Google Antigravity** global/plugins/workspace, **OpenClaw**, **Grokbot / Grok Build**, **OpenAI Codex CLI**, **Claude Desktop & Code**, **Cursor**, **Windsurf**, **VS Code**, **Gemini CLI**, **OpenCode**, **Cline**, **Roo Code**, **Goose**, **Continue.dev**, **Zed**) across JSON, TOML, and YAML configs. Reads local host tool-schema caches (e.g. Antigravity's `~/.gemini/antigravity/mcp/`) with zero live auth required, and falls back gracefully on uncached OAuth servers.
+- **Per-operation MCP tool scoping (`mcp_operations` + `mcp_proxy`)**: generically detects multiplexed MCP tools from their JSON Schema (structured `method`/`operation` params, SQL query params via `pglast`, or JS code-mode params via `tree-sitter` fail-closed AST) and lets users toggle independent `Read` · `Create` · `Update` · `Delete` modes (`mcp/<server>/<tool>/<op>`).
+- **Parameter-level ABAC constraints (`param_constraints` + `grants` + `mcp_proxy`)**: extracts flattened parameters from any MCP tool JSON Schema (including nested dot-paths, `$ref`/`$defs`, and `anyOf`/`oneOf`/`allOf`), lets admins attach parameter conditions (`==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `not_contains`, `starts_with`, `ends_with`) via a compact sliders icon in Step 2, persists them on `GrantNode` in Oxigraph (`rac:paramConstraints`), and enforces them fail-closed at runtime.
+- **Codebase schema discovery (`schema_discovery`)**: statically extracts SQL (`pglast`), Prisma, Python ORM (SQLAlchemy/SQLModel/Django), and `rac-schema.json` tables & columns (flagging sensitive columns off by default) from both Local and Cloud GitHub codebases.
+- **Cloud (GitHub) codebase integration & native OS folder picker (`ui_server` + `ui_static`)**: auto-connects to GitHub via `gh` CLI (or PAT), lists repositories, configures granular repo capabilities and per-file `Read` · `Edit` · `Delete` pill toggles, and uses the native OS folder dialog (`+ Add Folder` / `+ Add Local Codebase`) with inline `+`/`−` tree drill-down.
+- **Unified permission editor & agent lifecycle (`graph` + `ui_server` + `ui_static`)**: consolidated the dashboard to 3 tabs (`Approval Queue`, `Agents` with `By Agent`/`By Resource`, and `Activity & History` combining `Agent Activity`, `Decisions`, and `History & Time-Travel`), reused the 5-step wizard for `+ Onboard Agent`, `+ Add Permissions`, and `Review Permissions`, and added `PermissionGraph.deactivate_agent`, `reactivate_agent`, and strictly audit-guarded `delete_agent`.
+- **Workspace access on by default (`rac ui`)**: defaults `--scan-root` to `AGENT_RAC_SCAN_ROOT` or the current working directory, with `--no-scan-root` as the explicit opt-out flag. Removed `Load Sample Agent` from the UI and updated `docs/GETTING_STARTED.md` with an agent-type embedding & enforcement guide.
+
 ## [0.5.0] - 2026-12-15
 
 ### Added
