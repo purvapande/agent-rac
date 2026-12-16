@@ -19,9 +19,9 @@ Agent RAC gives AI developers and platform engineers a deterministic permission 
 | --- | --- |
 | **Lock down MCP servers without changing server code** | Wrap any stdio or HTTP/SSE MCP server with `rac mcp-proxy`. Unauthorized tools are hidden from `tools/list`, and `tools/call` is enforced down to per-operation modes (`Read` · `Create` · `Update` · `Delete`) and parameter conditions (e.g. `amount <= 20`, `code contains my-worker`). |
 | **Control which actions run automatically vs. require human review** | Set each permission to **`Auto`** (standing grant) or **`Review`** (`require_human_approval`) across MCP tools, files/folders, codebases, and database tables. Mode changes are recorded immutably with timestamps on the RDF graph. |
-| **Stop prompt injection & intent spoofing in Python tools** | Decorate tools with `@rac.guard` or wrap framework tool lists with `guard_tools(...)`. Agent RAC derives `(action, resource)` from the *real* runtime arguments (file path, SQL table, HTTP host) and raises `IntentMismatchError` if declared intent diverges. |
+| **Enforce tool permissions on real runtime arguments** | Decorate tools with `@rac.guard` or wrap framework tool lists with `guard_tools(...)`. Agent RAC derives `(action, resource)` from the *actual* runtime arguments (file path, SQL table, HTTP host) and raises `IntentMismatchError` if declared intent diverges. |
 | **Scope SQL database access to exact columns** | Discover SQL/Prisma/ORM schemas from your codebase, grant column-level scopes on `table/*`, enforce them at query time with `ScopedSession`, or compile least-privilege PostgreSQL roles with `rac compile --target postgres`. |
-| **Prevent the "Lethal Trifecta" & self-escalation** | Built-in SPARQL invariants automatically block any approval that lets an agent approve its own grants, tamper with audit logs, or combine secret/restricted reads with outbound HTTP/queue egress. |
+| **Block unsafe permission combinations** | Built-in SPARQL invariants automatically block any approval that lets an agent approve its own grants, modify audit logs, or combine secret/restricted reads with outbound HTTP/queue egress. |
 | **Audit every decision & time-travel forensics** | Every access check is written to a hash-chained JSONL Decision Log (`rac decisions`, `rac decision <id>`). Every grant lifecycle event (`proposed` → `approved` → `superseded` / `revoked`) is append-only — query `can_act(..., at=timestamp)` or `rac history --as-of` to inspect permissions at any point in time. |
 | **Verify complete coverage with OpenTelemetry** | Upload OTLP JSON traces in `rac ui` to find unguarded tool calls that bypassed Agent RAC, denied calls, and unused grants. |
 
@@ -97,7 +97,7 @@ Choose the enforcement surface that matches your agent stack (see [`docs/GETTING
 
 ### 1. Drop-In MCP Policy Proxy (`rac mcp-proxy`)
 
-Protect any MCP client (**Antigravity, Claude Desktop/Code, Cursor, OpenClaw, Grokbot, Codex CLI, LangGraph, CrewAI, ADK**) with zero changes to the upstream MCP server by wrapping its command in your MCP config:
+Gate any MCP client (**Antigravity, Claude Desktop/Code, Cursor, OpenClaw, Grokbot, Codex CLI, LangGraph, CrewAI, ADK**) with zero changes to the upstream MCP server by wrapping its command in your MCP config:
 
 ```json
 {

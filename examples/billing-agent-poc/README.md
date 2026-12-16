@@ -14,7 +14,7 @@ Use this to test Agent RAC locally or run a live 5-minute walkthrough.
   2. **Default-Deny Enforcement (`@rac.guard`)** — Proves `proposed` grants cannot execute until a human approves them.
   3. **Human JIT Approval (1h TTL)** — Approves `read table/orders` and runs a real SQLite query.
   4. **SPARQL Safety Invariants** — Blocks both agent self-escalation and the **Lethal Trifecta** (`secret/STRIPE_API_KEY` + external `api/*` egress) with atomic rollback.
-  5. **Prompt Injection Defense & Scoped Capability Tokens** — Catches SQL intent spoofing (`DROP TABLE orders` disguised as `read`) with `IntentMismatchError` and verifies argument-bound HMAC-SHA256 tokens.
+  5. **Runtime Argument Verification & Scoped Capability Tokens** — Catches mismatched SQL intent (`DROP TABLE orders` disguised as `read`) with `IntentMismatchError` and verifies argument-bound HMAC-SHA256 tokens.
   6. **Revocation & Time-Travel Forensics** — Revokes access and proves point-in-time `can_act(..., at=...)` compliance replay.
 
 ---
