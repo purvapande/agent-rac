@@ -1582,6 +1582,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                                     sensitivity=item.get("sensitivity"),
                                     evidence=item.get("evidence") or "onboarding-wizard",
                                     reasoning=item.get("reasoning"),
+                                    execution_mode=str(item.get("execution_mode") or "standing"),
                                     data_scope=_scope_from_body(item),
                                     param_constraints=item.get("param_constraints"),
                                 )

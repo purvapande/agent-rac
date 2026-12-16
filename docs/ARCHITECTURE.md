@@ -1,89 +1,90 @@
-# Agent RAC Architecture (Open Source — v0.3)
+# Agent RAC Architecture
 
-Agent RAC is an Apache 2.0, **default-deny**, auditable authorization and governance engine for AI agents, backed by an RDF/SPARQL permission graph ([Oxigraph](https://github.com/oxigraph/oxigraph)) and optional **Ed25519 cryptographically signed approvals**.
+Agent RAC is an Apache 2.0, **default-deny**, auditable authorization engine for AI agents, backed by an RDF/SPARQL permission graph ([Oxigraph](https://github.com/oxigraph/oxigraph)) and optional **Ed25519 cryptographically signed approvals**.
 
-Every permission grant is modeled as an immutable, reified **Temporal RDF Grant Node** with human-approval attribution, lifecycle transitions, SPARQL-enforced safety invariants, and tamper-evident signature verification at enforcement time.
+Every permission grant is modeled as an immutable, reified **Temporal RDF Grant Node** with human-approval attribution, execution mode (`standing` / `Auto` vs. `require_human_approval` / `Review`), SPARQL safety invariants, optional SQL column scopes and parameter ABAC constraints, and tamper-evident signature verification at enforcement time.
 
 ---
 
-## High-Level System Overview
+## System Overview
 
 ```mermaid
 flowchart LR
-    subgraph Discovery["1. Discovery & Policy-as-Code"]
-        SCAN["rac scan / rac init\n(Python / SQL / MCP / Secrets)"]
+    subgraph Discovery["1. Discovery & Configuration"]
+        SCAN["rac scan / rac init\n(Python, Polyglot AST, SQL, MCP, Secrets)"]
+        MCPD["Multi-Platform MCP Discovery &\nCodebase Schema Discovery"]
         YAML["rac.yaml\n(Policy-as-Code)"]
-        SKILL["rac-scope-discovery\nAgent Skill"]
     end
 
     subgraph ControlPlane["2. Temporal Permission Graph & Local UI"]
         OXI[("Oxigraph RDF/SPARQL\nTemporal Grant Nodes")]
-        INV["Pluggable SPARQL\nSafety Invariants"]
+        SCR["Onboarding Screening &\nSPARQL Safety Invariants"]
         SIGN["Ed25519 Signed Approvals &\nSigned Revocation List"]
-        UI["Embedded Local UI (rac ui)\nOnboarding, Approval Queue & Time-Travel"]
+        UI["Embedded Local UI (rac ui)\n5-Step Editor, Queue, Agents & History"]
     end
 
-    subgraph Enforcement["3. Runtime Enforcement Surfaces"]
-        GUARD["Python @rac.guard\n(Static & Dynamic Extractors)"]
-        TOK["HMAC-SHA256 Scoped\nCapability Tokens"]
-        PROXY["Drop-in rac mcp-proxy\n(stdio / HTTP JSON-RPC)"]
+    subgraph Enforcement["3. Runtime Enforcement & Compilation"]
+        GF["Single Grant Filter\n(grant_filter)"]
+        GUARD["@rac.guard & Framework Adapters\n+ HMAC Capability Tokens"]
+        PROXY["Drop-in rac mcp-proxy\n(Per-Op + Param ABAC + Review Mode)"]
+        SQL["SQL Column Scope\n(ScopedSession / pglast)"]
+        COMP["Policy Compiler (rac compile)\nPostgres DDL / Egress / Docker Mounts"]
+    end
+
+    subgraph Audit["4. Observability & Forensics"]
+        DLOG["Hash-Chained Decision Log\n(rac decisions / rac decision)"]
+        TEL["OTLP Trace Coverage\n(Telemetry Scan)"]
     end
 
     SCAN -->|"stage status=proposed"| OXI
+    MCPD --> UI
     YAML -->|"rac import (proposed)"| OXI
-    SKILL --> SCAN
-    OXI <--> INV
     UI <--> OXI
+    OXI <--> SCR
     SIGN -->|"sign on approve / revoke"| OXI
-    OXI -->|"can_act + Ed25519 verify"| GUARD
-    OXI -->|"can_act + Ed25519 verify"| PROXY
-    GUARD <--> TOK
+    OXI --> GF
+    GF --> GUARD
+    GF --> PROXY
+    GF --> SQL
+    GF --> COMP
+    GUARD --> DLOG
+    PROXY --> DLOG
+    SQL --> DLOG
+    DLOG --> TEL
 ```
 
 ---
 
 ## 1. Reified Temporal RDF Grant Nodes & Append-Only History
 
-Rather than mutating bare `(subject, action, resource)` triples in place, Agent RAC represents every authorization decision as a reified RDF **Grant Node** (`agent_rac.grants.GrantNode`) stored in named graph `<urn:agent-rac/permissions>`:
+Agent RAC represents every authorization grant as an immutable, reified RDF **Grant Node** (`agent_rac.grants.GrantNode`) stored in named graph `<urn:agent-rac/permissions>`:
 
-- **Node IRI**: `urn:agent-rac/grant/{uuid}` (respecting `IRI_BASE_URL`, defaulting to `urn:agent-rac`).
-- **Core Properties**:
+- **Node IRI:** `urn:agent-rac/grant/{uuid}` (respecting `IRI_BASE_URL`, defaulting to `urn:agent-rac`).
+- **Core Properties:**
   - `subject` (e.g. `agent:billing-bot`, `user:alice`)
   - `action` (normalized via the 6-tier action lattice)
   - `resource` (canonical `<category>/<identifier>` key)
-  - `sensitivity` and `risk_level` (`low`, `medium`, `high`, `critical`)
-  - `evidence` (source file/line, SQL query, MCP tool, or policy file provenance)
-  - `on_behalf_of` (optional human delegator for least-privilege delegation intersection)
-- **Append-Only Lifecycle**:
-  - `proposed` → staged by `rac scan`, `rac import`, `rac mcp-proxy --auto-propose`, `rac ui` Guided Onboarding, or `GrantStore.propose_grant()`. Never grants access on its own.
-  - `approved` → stamped with human `approved_by` and `approved_at` (plus optional `effective_from` / `effective_until` / `approved_effective_until` time bounds and optional Ed25519 `approvalSignature` + `approvalKeyId`). Every approval runs the full SPARQL safety invariant suite; any blocking violation rolls back the mutation atomically.
+  - `execution_mode`: `standing` (**Auto** — executes automatically) or `require_human_approval` (**Review** — pauses for human sign-off)
+  - `data_scope`: optional SQL column allowlist (`DataScope`) for `table/*` grants
+  - `param_constraints`: optional parameter-level ABAC rules (`ParamConstraint`) for MCP tool calls
+  - `sensitivity`, `risk_level` (`low`, `medium`, `high`, `critical`), `evidence`, and optional `on_behalf_of` delegator
+- **Append-Only Lifecycle:**
+  - `proposed` → staged by `rac ui`, `rac scan`, `rac import`, or `PermissionGraph.propose_grant()`. Never grants access on its own.
+  - `approved` → stamped with human `approved_by`, `approved_at`, explicit `execution_mode`, optional `effective_from` / `effective_until` time bounds, and optional Ed25519 signature. Runs the full SPARQL safety invariant suite atomically.
   - `rejected` → stamped with `rejected_by`, `rejected_at`, and `reason`.
-  - `revoked` → stamped with `revoked_by`, `revoked_at`, and `reason` (and recorded in the Signed Monotonic Revocation List when a signer is configured). Prior triples are **never deleted**; history remains append-only and auditable.
-- **Lineage & Time-Travel**:
-  - Replacing or modifying an active grant creates a new Grant Node linked via `supersedes` (`get_supersedes_chain(grant_id)`).
-  - Point-in-time queries (`graph.can_act(..., at=timestamp)` and `graph.list_grants(as_of=timestamp)`) reconstruct exact historical permissions as of any ISO-8601 timestamp.
+  - `revoked` → stamped with `revoked_by`, `revoked_at`, and `reason` (and appended to the Signed Monotonic Revocation List when signing is enabled).
+- **Lineage, Superseding & Time-Travel:**
+  - Modifying an active grant (such as changing its `execution_mode` between `Auto` and `Review`, narrowing scope, or updating TTL) closes the prior grant and appends a new Grant Node linked via `rac:supersedes` (`PermissionGraph.edit_and_supersede_grant`). Triples are never mutated in place or deleted.
+  - Point-in-time queries (`graph.can_act(..., at=timestamp)`, `graph.list_grants(as_of=timestamp)`, `rac history --as-of`) reconstruct exact historical permissions at any ISO-8601 timestamp.
+- **Agent Lifecycle:**
+  - `deactivate_agent` revokes all active grants for an agent while preserving its full grant and audit history.
+  - `delete_agent` is permitted only when an agent has zero grants and zero audit log records (`can_delete_agent`).
 
 ---
 
-## 2. Cryptographic Approval Integrity (`agent_rac.signing`)
+## 2. Resource Vocabulary, Action Lattice & Hierarchy
 
-When an agent runs on the same machine as the embedded Oxigraph store, store write permissions alone are not enough to stop a rogue process from approving its own grants or deleting revocations. Agent RAC closes this with **asymmetric Ed25519 verification at enforcement time**:
-
-- **Asymmetric Separation**: The human approver holds an Ed25519 private key (passphrase-encrypted PKCS8 PEM via `rac keygen --encrypt`, or an external OS keychain / hardware key / KMS via `CallbackApprovalSigner`). Enforcement runtimes (`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`) only hold the corresponding **public key(s)** (`AGENT_RAC_TRUSTED_APPROVER_PUBKEYS` or `--trusted-pubkeys`).
-- **Canonical Signed Payload**: Signs `agent-rac:approval:v1\n` + canonical JSON over `{grant_id, subject, action, resource, approved_by, approved_at, effective_from, approved_effective_until}`.
-- **Tamper & Expiry Protection**:
-  - `GrantNode.is_active_at()` enforces `min(effective_until, approved_effective_until)`.
-  - `GrantNode.verify_signature()` rejects grants whose `effectiveUntil` triple was stripped or whose single-valued signed fields have duplicate injected RDF triples (`tampered=True`).
-- **Signed Monotonic Revocation List (`SignedRevocationList`)**:
-  - `revoke_grant()` and `edit_and_supersede_grant()` increment a strictly monotonic `sequence`, record `{grant_id: iso_revoked_at}`, sign the list with Ed25519, and persist it under `<urn:agent-rac/revocation-list>`.
-  - Deleting revocation triples from a grant node cannot restore access; deleting or rolling back the revocation list below the enforcer's high-water mark (`revocation_watermark_path`) causes enforcement to **fail closed (`DENY`)**.
-- **Fail-Closed & Max TTL**: `--require-signed` (`AGENT_RAC_REQUIRE_SIGNED_APPROVALS=true`) refuses to start without trusted public keys, and `--max-ttl` (`AGENT_RAC_MAX_APPROVAL_TTL_SECONDS`) rejects indefinite or over-long grants.
-
----
-
-## 3. 10-Category Resource Vocabulary & 6-Tier Action Lattice
-
-Defined in `agent_rac.vocabulary`, Agent RAC standardizes heterogeneous agent touchpoints into a canonical, extensible taxonomy (`VocabularyRegistry` / `VOCABULARY`):
+Defined in `agent_rac.vocabulary` and `agent_rac.hierarchy`, Agent RAC normalizes heterogeneous agent surfaces into an extensible taxonomy:
 
 ### 10 Resource Categories
 
@@ -92,7 +93,7 @@ Defined in `agent_rac.vocabulary`, Agent RAC standardizes heterogeneous agent to
 | `code` | `file`, `src`, `module` | `internal` | `code/src/payments/ledger.py` |
 | `table` | `db`, `database` | `confidential` | `table/public.orders` |
 | `doc` | `corpus`, `vector`, `extraction`, `dictionary` | `internal` | `doc/runbooks/oncall.md` |
-| `mcp` | `tool` | `internal` | `mcp/github/create_issue` |
+| `mcp` | `tool` | `internal` | `mcp/cloudflare/execute/read` |
 | `api` | `http`, `endpoint` | `internal` | `api/api.stripe.com/v1/charges` |
 | `queue` | `channel`, `topic` | `internal` | `queue/events.billing` |
 | `secret` | `cred`, `credential` | `restricted` | `secret/STRIPE_API_KEY` |
@@ -100,68 +101,66 @@ Defined in `agent_rac.vocabulary`, Agent RAC standardizes heterogeneous agent to
 | `user` | `team`, `org`, `role`, `feature`, `group` | `control_plane` | `user/team:platform` |
 | `agent` | — | `control_plane` | `agent/billing-bot` |
 
-Custom categories and action aliases can be registered at startup via `register_category(...)` and `register_action_alias(...)`.
+### Sensitivity Levels & Action Lattice
 
-### 5 Sensitivity Levels
-
-`public` (1) < `internal` (2) < `confidential` (3) < `restricted` (4) < `control_plane` (5)
-
-### 6-Tier Action Lattice
-
-Actions are ordered from weakest to strongest, so a stronger grant automatically satisfies weaker requirements (`action_satisfies(granted, required)`):
-
-```text
-read (1) < propose (2) < execute (3) < write (4) < delete (5) < admin (6)
-```
-
-Common domain verbs automatically normalize into the lattice (`select`/`get`/`list` → `read`; `draft`/`submit` → `propose`; `call`/`invoke`/`run` → `execute`; `insert`/`update`/`post`/`send` → `write`; `drop`/`remove`/`purge` → `delete`; `approve`/`grant`/`revoke`/`manage` → `admin`).
+- **5 Sensitivity Levels:** `public` (1) < `internal` (2) < `confidential` (3) < `restricted` (4) < `control_plane` (5).
+- **6-Tier Action Lattice:** `read (1) < propose (2) < execute (3) < write (4) < delete (5) < admin (6)`. Common verbs normalize automatically (`select`/`get`/`list` → `read`; `draft`/`submit` → `propose`; `call`/`invoke`/`run` → `execute`; `insert`/`update`/`post` → `write`; `drop`/`remove`/`purge` → `delete`; `approve`/`grant`/`revoke` → `admin`).
+- **Sensitivity-Guarded Hierarchy:** `perm:parent` containment edges allow directory/parent grants to inherit to children while automatically blocking inheritance into higher-sensitivity resources (such as `.env` or private keys inside a granted folder).
 
 ---
 
-## 4. Pluggable SPARQL Safety Invariants
+## 3. Onboarding Screening & Pluggable SPARQL Safety Invariants
 
-Defined in `agent_rac.invariants`, `InvariantRegistry` (global singleton `INVARIANTS`) executes SPARQL `ASK` queries and Python validators over the Oxigraph store on every grant approval and mutation. Any failing invariant with `severity="block"` raises `PermissionInvariantViolation` and rolls back the mutation atomically.
-
-### Built-in Core Invariant Packs
-
-1. **`no-self-escalation`**: Blocks any agent from holding `write`, `delete`, or `admin` access to permission-graph resources (`permissions/*`), approving feature grants, or appearing as `approved_by` on any Grant Node.
-2. **`no-audit-tampering`**: Blocks any agent or role from holding `write`, `delete`, or `admin` access to audit logs (`table/audit_log` or `control_plane` audit resources).
-3. **`no-lethal-trifecta`**: Detects and blocks the exfiltration combination where a single agent simultaneously holds active access to **sensitive/secret data** (`secret/*` or `restricted`) **and** **external egress** (`http/*`, `api/*`, `queue/*`, `channel/*`).
-
-Custom invariants can be registered via `INVARIANTS.register(name, sparql_or_callable, severity="block" | "warn")`.
+- **Onboarding Screening (`agent_rac.screening`):** Every incoming proposal is automatically classified as `review`, `reject` (*not recommended*, requiring explicit human override acknowledgment logged to the decision log), or `blocked` (*cannot be approved* — such as any agent access to permission-system resources, key stores, logs, or the local UI host).
+- **SPARQL Safety Invariants (`agent_rac.invariants`):** `InvariantRegistry` (`INVARIANTS`) runs SPARQL `ASK` queries and Python validators on every approval and supersede mutation; any blocking failure rolls back atomically (`PermissionInvariantViolation`):
+  1. **`no-self-escalation`**: Prevents non-human subjects from approving grants or accessing permission-graph / control-plane resources.
+  2. **`no-audit-tampering`**: Blocks non-human `write`, `delete`, or `admin` access to audit logs.
+  3. **`no-lethal-trifecta`**: Blocks any single agent from simultaneously holding active access to sensitive/secret data (`secret/*`, `restricted`) and outbound egress (`api/*`, `queue/*`).
 
 ---
 
-## 5. Declarative `rac.yaml` Policy-as-Code
+## 4. Cryptographic Approval Integrity (`agent_rac.signing`)
 
-Implemented in `agent_rac.policy_yaml`, Agent RAC bridges GitOps workflows and the live Oxigraph permission graph:
+To defend against local same-user tampering on the embedded Oxigraph store:
 
-- **`rac export --out rac.yaml`** (`export_graph_to_yaml`): Serializes active grants (and optionally historical revoked/rejected grants with `--include-history`) into a version-controllable `rac.yaml`.
-- **`rac import rac.yaml`** (`import_yaml_as_proposals`): Validates the YAML schema via Pydantic (`PolicySpec`) and stages every grant strictly as `status="proposed"`. Importing a file **never** auto-approves permissions.
-- **`diff_yaml_against_graph`**: Computes added, removed, and modified grants between a Git-tracked `rac.yaml` and the live Oxigraph store for CI drift checks.
+- **Asymmetric Separation:** Human approvers sign with an Ed25519 private key (`rac keygen --encrypt` or external KMS/keychain/hardware signer via `CallbackApprovalSigner`). Enforcement runtimes hold only trusted **public keys** (`AGENT_RAC_TRUSTED_APPROVER_PUBKEYS` / `--trusted-pubkeys`).
+- **Signed Approval Payload:** Covers `{grant_id, subject, action, resource, execution_mode, data_scope, param_constraints, approved_by, approved_at, effective_from, approved_effective_until, risk_level, sensitivity, status}` bound to the store's persistent `store_id`.
+- **Signed Monotonic Revocation List (`SignedRevocationList`):** Every `revoke_grant` and `edit_and_supersede_grant` increments a strictly monotonic `sequence` and signs `{grant_id: revoked_at}` under `<urn:agent-rac/revocation-list>`. Deleting revocation triples or rolling back below the enforcer's `revocation_watermark_path` fails closed (`DENY`).
+- **Single Grant Filter (`agent_rac.grant_filter`):** Centralizes revocation, active window, Ed25519 signature, and `--max-ttl` checks across `can_act()`, SQL column checks, and `rac compile`.
 
 ---
 
-## 6. Runtime Enforcement Surfaces
+## 5. Runtime Enforcement, Parameter ABAC & Native Compilation
 
-All three enforcement surfaces share `PermissionGraph.can_act()` (including Ed25519 signature and revocation-list verification):
+### A. Drop-In MCP Policy Proxy (`agent_rac.mcp_proxy`, `mcp_operations`, `param_constraints`)
+- Wraps stdio and HTTP/SSE MCP servers transparently, filtering `tools/list`, `resources/list`, and `prompts/list`, and enforcing `tools/call`, `resources/read`, and `prompts/get`.
+- **Per-Operation Scoping (`mcp_operations`):** Generically detects multiplexed tools from JSON Schema (structured `method`/`operation` enums, SQL query parameters via `pglast`, or JS code-mode parameters via fail-closed `tree-sitter` AST) and enforces independent `mcp/<server>/<tool>/<read|create|update|delete>` grants.
+- **Parameter ABAC Constraints (`param_constraints`):** Evaluates 10 deterministic operators (`eq`, `neq`, `lt`, `lte`, `gt`, `gte`, `contains`, `not_contains`, `starts_with`, `ends_with`) using `Decimal` numeric comparison and fail-closed handling on missing/non-numeric fields.
+- **Execution Mode:** Returns JSON-RPC `-32003` on deny and `-32004` (`APPROVAL_REQUIRED_ERROR_CODE`) on `require_human_approval`.
 
-### A. Python `@rac.guard` SDK (`agent_rac.guard`)
-- `RacGuard(graph, agent_id, mode="enforce" | "shadow")` decorates both `def` and `async def` tool functions.
-- Deterministic argument extractors (`extract_file_resource`, `extract_http_resource`, `extract_sql_resource`) derive canonical resources from real runtime arguments.
-- **Declared-Intent Cross-Checking**: Raises `IntentMismatchError` if an agent's declared intent diverges from the extracted `(action, resource)`.
-- **Delegation**: Supports `on_behalf_of` (static or callable) for least-privilege agent ∩ user intersection.
+### B. Python SDK (`agent_rac.guard`), Framework Integrations (`agent_rac.integrations`) & Capability Tokens (`agent_rac.tokens`)
+- `RacGuard` decorates sync/async Python functions with deterministic argument extractors (`extract_file_resource`, `extract_http_resource`, `extract_sql_resource`), declared-intent mismatch detection (`IntentMismatchError`), and `on_behalf_of` delegation.
+- `agent_rac.integrations` provides wrappers and callbacks for LangChain/LangGraph, CrewAI, OpenAI Agents SDK, PydanticAI, and Google ADK.
+- `issue_capability_token` / `verify_capability_token` mint and verify short-lived, argument-bound HMAC-SHA256 capability tokens with single-use replay protection.
 
-### B. HMAC-SHA256 Scoped Capability Tokens (`agent_rac.tokens`)
-- `issue_capability_token(...)` and `verify_capability_token(...)` mint and validate short-lived, argument-bound tokens (`<base64url(payload)>.<base64url(signature)>`) binding `(agent_id, action, resource, args_hash, exp)`.
+### C. SQL Column Scope (`agent_rac.column_scope`)
+- `ScopedSession` wraps DB-API / PostgreSQL connections, runs the table check via `explain_access()`, parses SQL with `pglast`, enforces explicit column allowlists (`COLUMN_NOT_ALLOWED`), and rejects privileged/admin logins (`PRIVILEGED_CONNECTION`).
 
-### C. Drop-in MCP Policy Proxy (`agent_rac.mcp_proxy` & `rac mcp-proxy`)
-- Wraps any stdio or HTTP MCP server transparently (`tools/list` filtering, `tools/call` and `resources/read` interception).
-- Supports `--mode enforce` (JSON-RPC `-32003`), `--mode shadow`, `--auto-propose`, `--require-signed`, `--trusted-pubkeys`, `--max-ttl`, and `--audit-jsonl`.
+### D. Policy-to-Executor Compiler (`agent_rac.compiler` / `rac compile`)
+- Compiles verified standing grants into native PostgreSQL role & column DDL (`--target postgres`), outbound HTTP proxy allowlist JSON (`--target egress`), and safe container bind mounts (`--target docker-mounts`).
+
+---
+
+## 6. Discovery, Policy-as-Code & Observability
+
+- **Multi-Platform MCP Discovery (`agent_rac.mcp_discovery`):** Auto-detects active/installed agent platforms across JSON, TOML, and YAML configs, reads host tool-schema caches locally when available, and flattens JSON Schema parameters for ABAC rules.
+- **Codebase & Schema Discovery (`agent_rac.scanner`, `polyglot_scanner`, `code_tree`, `schema_discovery`):** Scans Python and Tree-sitter polyglot repositories (`agent-rac[polyglot]`) and extracts SQL (`pglast`), Prisma, Python ORM, and `rac-schema.json` tables and columns.
+- **Policy-as-Code (`agent_rac.policy_yaml`):** Pydantic-validated `rac.yaml` export, proposal-only import, and live graph diffing.
+- **Always-On Hash-Chained Decision Log (`agent_rac.decision_log`) & Trace Coverage (`agent_rac.trace_coverage`):** Every evaluation emits a `DecisionRecord` with a `decision_id` and reason codes to a hash-chained JSONL log (with automatic backup spooling on write failure). `scan_traces()` correlates OTLP JSON traces with decision records to surface unguarded calls, denials, and unused grants.
 
 ---
 
 ## 7. Embedded Local UI (`rac ui`) & Deployment Topology
 
-- **Embedded Local UI (`agent_rac.ui_server`, `ui_static/index.html`)**: Zero-dependency Python stdlib server bound to `127.0.0.1:8787` with per-session CSPRNG token unlock, `HttpOnly; SameSite=Strict` cookies with 8h TTL + bounded eviction, `X-RAC-CSRF` header checks, and strict loopback `Host`/`Origin` validation. Includes the **4-Step Guided Onboarding Wizard**, **Approval Queue**, **Active Grants**, and **History & Time-Travel Simulator**.
-- **Standalone Oxigraph (`docker-compose.yml`)**: Runs `ghcr.io/oxigraph/oxigraph:latest` on port `7878` with persistent volume `oxigraph_data:/data` when sharing a permission graph across multiple agent processes (`PERMISSION_STORE_URL=http://localhost:7878`).
+- **Embedded Local UI (`agent_rac.ui_server`, `ui_static/index.html`):** Zero-dependency Python stdlib server bound to `127.0.0.1:8787` with per-session CSPRNG token unlock, `HttpOnly; SameSite=Strict` cookies (8h TTL), `X-RAC-CSRF` validation, strict nonce CSP, and loopback `Host`/`Origin` enforcement. Provides the 5-step unified permission editor and 3-tab dashboard (**Approval Queue**, **Agents**, and **Activity & History**).
+- **Standalone Oxigraph (`docker-compose.yml`):** Runs `ghcr.io/oxigraph/oxigraph:latest` on port `7878` (`PERMISSION_STORE_URL=http://localhost:7878`) for concurrent access across `rac ui` and live agent processes.

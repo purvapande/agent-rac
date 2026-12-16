@@ -350,6 +350,12 @@
     .perm-pill.on-write { background: rgba(245, 158, 11, 0.22); border-color: rgba(245, 158, 11, 0.75); color: #fbbf24; font-weight: 600; }
     .perm-pill.on-delete { background: rgba(239, 68, 68, 0.22); border-color: rgba(239, 68, 68, 0.75); color: #f87171; font-weight: 600; }
     .perm-pill.inherited { border-style: dashed; opacity: 0.72; font-weight: 500; }
+    .mode-pill {
+      border-radius: 999px; font-size: 10px; padding: 2px 7px; line-height: 1.4;
+      cursor: pointer; font-weight: 600; border: 1px solid transparent; transition: all 0.12s ease;
+    }
+    .mode-pill.mode-auto { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.5); color: #34d399; }
+    .mode-pill.mode-review { background: rgba(245, 158, 11, 0.2); border-color: rgba(245, 158, 11, 0.75); color: #fcd34d; }
   </style>
 </head>
 <body>
@@ -1128,7 +1134,7 @@
         return;
       }
       el.innerHTML = list.map(g => {
-        const defaultMode = g.execution_mode === 'require_human_approval'
+        const defaultMode = (g.execution_mode === 'require_human_approval' || g.requested_execution_mode === 'require_human_approval')
           ? 'require_human_approval'
           : defaultExecModeFor(g.action, g.risk_level, g.resource);
         const recStepUp = defaultMode === 'require_human_approval';
@@ -1731,6 +1737,8 @@
         existingGrants: [],     // active grants for the agent in 'review' mode
         pendingGrants: [],      // pending grants for the agent in 'review' mode
         revokeIds: new Set(),   // grant_ids marked for revocation in 'review' mode
+        modeChanges: {},        // grant_id -> 'standing'|'require_human_approval' (immutable supersede)
+        execModes: {},          // itemKey -> 'standing'|'require_human_approval'
         servers: [],            // discovered MCP servers
         platforms: [],          // detected agentic platforms on this machine
         listings: {},           // server_id -> tool listing
@@ -1876,15 +1884,27 @@
         <h4 style="margin:8px 0 4px;font-size:13px;">${esc(label)} (${arr.length})</h4>
         ${arr.map(g => {
           const marked = wiz.revokeIds.has(g.grant_id);
+          const origMode = g.execution_mode === 'require_human_approval' ? 'require_human_approval' : 'standing';
+          const curMode = wiz.modeChanges[g.grant_id] || origMode;
+          const changed = curMode !== origMode;
+          const modeLabel = curMode === 'require_human_approval' ? 'Review' : 'Auto';
+          const modeCls = curMode === 'require_human_approval' ? 'mode-review' : 'mode-auto';
+          const modeTip = curMode === 'require_human_approval'
+            ? 'Requires human review before execution — click to switch to Auto (creates a superseding grant with timestamp)'
+            : 'Auto-allow at runtime — click to require Human Review (creates a superseding grant with timestamp)';
           return `<div class="dir-row" style="padding:5px 8px;${marked ? 'opacity:0.65;text-decoration:line-through;' : ''}">
             <span style="display:flex;align-items:center;gap:6px;font-size:12px;">
               <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
               <strong>${esc(g.action)}</strong>
               <code>${esc(g.resource)}</code>
+              ${changed ? '<span class="badge medium">mode changed</span>' : ''}
             </span>
-            <label style="font-size:12px;color:${marked ? 'var(--red)' : 'var(--muted)'};cursor:pointer;display:flex;align-items:center;gap:4px;">
-              <input type="checkbox" ${marked ? 'checked' : ''} data-change-action="wizToggleRevokeExisting" data-arg="${esc(g.grant_id)}" /> Revoke
-            </label>
+            <span style="display:flex;align-items:center;gap:8px;">
+              <button type="button" class="mode-pill ${modeCls}" ${marked ? 'disabled' : ''} data-action="wizToggleExistingMode" data-arg="${esc(g.grant_id)}" title="${esc(modeTip)}">${modeLabel}</button>
+              <label style="font-size:12px;color:${marked ? 'var(--red)' : 'var(--muted)'};cursor:pointer;display:flex;align-items:center;gap:4px;">
+                <input type="checkbox" ${marked ? 'checked' : ''} data-change-action="wizToggleRevokeExisting" data-arg="${esc(g.grant_id)}" /> Revoke
+              </label>
+            </span>
           </div>`;
         }).join('')}
       `).join('');
@@ -1903,6 +1923,43 @@
       if (checked) wiz.revokeIds.add(grantId); else wiz.revokeIds.delete(grantId);
       const summary = allAgentsSummary.find(a => a.slug === wiz.agentSlug);
       renderCurrentPermsReview(summary);
+    }
+
+    function wizToggleExistingMode(grantId) {
+      const g = (wiz.existingGrants || []).find(x => x.grant_id === grantId);
+      if (!g) return;
+      const orig = g.execution_mode === 'require_human_approval' ? 'require_human_approval' : 'standing';
+      const cur = wiz.modeChanges[grantId] || orig;
+      const next = cur === 'require_human_approval' ? 'standing' : 'require_human_approval';
+      if (next === orig) delete wiz.modeChanges[grantId];
+      else wiz.modeChanges[grantId] = next;
+      const summary = allAgentsSummary.find(a => a.slug === wiz.agentSlug);
+      renderCurrentPermsReview(summary);
+    }
+
+    function getExecMode(key, defaultMode = 'standing') {
+      return (wiz && wiz.execModes && wiz.execModes[key]) || defaultMode;
+    }
+
+    function renderExecModePill(key, defaultMode = 'standing', target = '') {
+      const mode = getExecMode(key, defaultMode);
+      const isRev = mode === 'require_human_approval';
+      const cls = isRev ? 'mode-review' : 'mode-auto';
+      const label = isRev ? 'Review' : 'Auto';
+      const tip = isRev
+        ? 'Requires human approval before every call — click to switch to Auto'
+        : 'Runs automatically once approved — click to require Human Review on every call';
+      return `<button type="button" class="mode-pill ${cls}" data-action="wizToggleExecMode" data-default="${esc(defaultMode)}" data-target="${esc(target)}" data-arg="${esc(key)}" title="${esc(tip)}">${label}</button>`;
+    }
+
+    function wizToggleExecMode(key, defaultMode, target) {
+      const cur = getExecMode(key, defaultMode || 'standing');
+      wiz.execModes[key] = cur === 'require_human_approval' ? 'standing' : 'require_human_approval';
+      if (target === 'mcp') renderServers();
+      else if (target === 'files') renderWorkspaceTrees();
+      else if (target === 'local') renderCodeWorkspaces();
+      else if (target === 'github') renderSelectedGithubRepos();
+      else if (target === 'review') renderReview();
     }
 
     function closeWizard() {
@@ -2110,11 +2167,15 @@
               const condBtnStyle = condOpen || conds.length
                 ? 'display:inline-flex;align-items:center;gap:3px;padding:2px 5px;border-color:rgba(99,102,241,0.7);color:#a5b4fc;background:rgba(99,102,241,0.16);'
                 : 'display:inline-flex;align-items:center;gap:3px;padding:2px 5px;';
+              const mcpDefaultMode = (t.destructive_hint || t.suggested_risk === 'high' || t.suggested_risk === 'critical' || selOps.has('delete'))
+                ? 'require_human_approval'
+                : 'standing';
               return `<tr>
                 <td style="vertical-align:top;"><input type="checkbox" ${sel ? 'checked' : ''} ${whole ? 'disabled' : ''} data-change-action="wizToolToggle" data-arg="${esc(key)}" /></td>
                 <td style="vertical-align:top;">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     <code>${esc(t.name)}</code>
+                    ${sel && !whole ? renderExecModePill(`mcp::${key}`, mcpDefaultMode, 'mcp') : ''}
                     ${showCondBtn ? `<button type="button" class="sm" style="${condBtnStyle}" data-action="wizToggleToolCond" data-arg="${esc(key)}" title="${esc(condTip)}" aria-label="${esc(condTip)}">${slidersIcon}${conds.length ? `<span style="font-size:10px;font-weight:700;">${conds.length}</span>` : ''}</button>` : ''}
                   </div>
                   ${pillsHtml}${condChips}${condEditor}
@@ -2408,13 +2469,17 @@
         const toggleBtn = isDir
           ? `<button class="sm" style="width:24px;padding:1px 0;text-align:center;font-weight:700;" data-action="wizToggleTreeNode" data-arg="${esc(childKey)}" title="${isOpen ? 'Collapse' : 'Expand'}">${isOpen ? '&minus;' : '+'}</button>`
           : '<span style="width:24px;display:inline-block;"></span>';
+        const fileDefMode = cur === 'delete' ? 'require_human_approval' : 'standing';
         const row = `<div class="dir-row" style="padding:4px 8px 4px ${10 + depth * 18}px;">
           <span style="display:flex;align-items:center;gap:6px;font-size:12px;">
             ${toggleBtn}
             <span>${isDir ? '<b>' + esc(e.name) + '/</b>' : esc(e.name)}</span>
             ${e.sensitive ? `<span class="badge critical" title="Sensitivity: ${esc(e.sensitivity)}. Folder grants do not reach it.">sensitive</span>` : ''}
           </span>
-          ${renderPermPills('wizFilePill', childKey, cur, '')}
+          <span style="display:flex;align-items:center;gap:6px;">
+            ${cur ? renderExecModePill(`file::${childKey}`, fileDefMode, 'files') : ''}
+            ${renderPermPills('wizFilePill', childKey, cur, '')}
+          </span>
         </div>`;
         return row + (isDir && isOpen ? renderTreeEntries(wsPath, e.rel_path, depth + 1) : '');
       }).join('');
@@ -2438,6 +2503,7 @@
               <code style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;">${esc(ws.path)}</code>
             </span>
             <span style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              ${cur ? renderExecModePill(`file::${rootKey}`, cur === 'delete' ? 'require_human_approval' : 'standing', 'files') : ''}
               ${renderPermPills('wizFilePill', rootKey, cur, '')}
               <button class="sm" data-action="wizRemoveWorkspace" data-arg="${esc(ws.path)}" title="Remove folder">&times;</button>
             </span>
@@ -2553,6 +2619,7 @@
       const ws = wiz.codeWorkspaces.find(w => w.path === wsPath);
       if (!ws) return;
       if (checked) ws.perms[permId] = true; else delete ws.perms[permId];
+      renderCodeWorkspaces();
     }
 
     function renderCodeWorkspaces() {
@@ -2575,11 +2642,18 @@
           </span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;font-size:12px;">
-          ${LOCAL_CODE_PERMS.map(p => `<label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-            <input type="checkbox" ${ws.perms[p.id] ? 'checked' : ''} data-change-action="wizLocalCodePerm" data-arg="${esc(ws.path + '::' + p.id)}" />
-            <span>${esc(p.label)}</span>
-            <span class="badge ${esc(p.risk)}">${esc(p.risk)}</span>
-          </label>`).join('')}
+          ${LOCAL_CODE_PERMS.map(p => {
+            const on = !!ws.perms[p.id];
+            const defMode = (p.risk === 'high' || p.risk === 'critical') ? 'require_human_approval' : 'standing';
+            return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" ${on ? 'checked' : ''} data-change-action="wizLocalCodePerm" data-arg="${esc(ws.path + '::' + p.id)}" />
+                <span>${esc(p.label)}</span>
+                <span class="badge ${esc(p.risk)}">${esc(p.risk)}</span>
+              </label>
+              ${on ? renderExecModePill(`localperm::${ws.path}::${p.id}`, defMode, 'local') : ''}
+            </div>`;
+          }).join('')}
         </div>
         ${renderSchemaTree(skey)}
       </div>`;
@@ -2698,7 +2772,7 @@
       const repo = wiz.ghSelected.find(r => r.full_name === fullName);
       if (!repo) return;
       if (checked) repo.perms[permId] = true; else delete repo.perms[permId];
-      if (repo.treeOpen) renderSelectedGithubRepos();
+      renderSelectedGithubRepos();
     }
 
     async function wizToggleGhTree(fullName) {
@@ -2779,9 +2853,13 @@
         const toggleBtn = isDir
           ? `<button class="sm" style="width:22px;padding:1px 0;text-align:center;font-weight:700;" data-action="wizToggleGhDir" data-arg="${esc(key)}">${isOpen ? '&minus;' : '+'}</button>`
           : '<span style="width:22px;display:inline-block;"></span>';
+        const ghFileDefMode = cur === 'delete' ? 'require_human_approval' : 'standing';
         const row = `<div class="dir-row" style="padding:3px 8px 3px ${8 + depth * 16}px;">
           <span style="display:flex;align-items:center;gap:6px;font-size:12px;">${toggleBtn}<span>${isDir ? '<b>' + esc(name) + '/</b>' : esc(name)}</span></span>
-          ${renderPermPills('wizGhPill', key, cur, inhLevel)}
+          <span style="display:flex;align-items:center;gap:6px;">
+            ${cur ? renderExecModePill(`ghfile::${key}`, ghFileDefMode, 'github') : ''}
+            ${renderPermPills('wizGhPill', key, cur, inhLevel)}
+          </span>
         </div>`;
         return row + (isDir && isOpen ? renderGhTreeLevel(repo, e.path, depth + 1) : '');
       }).join('');
@@ -2808,11 +2886,18 @@
           </span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;font-size:12px;">
-          ${GH_CODE_PERMS.map(p => `<label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-            <input type="checkbox" ${repo.perms[p.id] ? 'checked' : ''} data-change-action="wizGhPerm" data-arg="${esc(repo.full_name + '::' + p.id)}" />
-            <span>${esc(p.label)}</span>
-            <span class="badge ${esc(p.risk)}">${esc(p.risk)}</span>
-          </label>`).join('')}
+          ${GH_CODE_PERMS.map(p => {
+            const on = !!repo.perms[p.id];
+            const defMode = (p.risk === 'high' || p.risk === 'critical') ? 'require_human_approval' : 'standing';
+            return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" ${on ? 'checked' : ''} data-change-action="wizGhPerm" data-arg="${esc(repo.full_name + '::' + p.id)}" />
+                <span>${esc(p.label)}</span>
+                <span class="badge ${esc(p.risk)}">${esc(p.risk)}</span>
+              </label>
+              ${on ? renderExecModePill(`ghperm::${repo.full_name}::${p.id}`, defMode, 'github') : ''}
+            </div>`;
+          }).join('')}
         </div>
         ${repo.treeOpen ? `<div style="margin-top:8px;max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;">${renderGhTreeLevel(repo, '', 0)}</div>` : ''}
         ${renderSchemaTree(skey)}
@@ -2910,9 +2995,12 @@
                   <span style="font-size:11px;color:var(--muted);">${cols.length} col(s)</span>
                   ${sensCount ? `<span class="badge high">${sensCount} sensitive</span>` : ''}
                 </span>
-                <select data-change-action="wizTableAccess" data-arg="${esc(tkey)}" style="font-size:12px;">
-                  ${['', 'read', 'write', 'delete'].map(a => `<option value="${a}" ${st.access === a ? 'selected' : ''}>${a || 'no access'}</option>`).join('')}
-                </select>
+                <span style="display:flex;align-items:center;gap:6px;">
+                  ${st.access ? renderExecModePill(`tbl::${tkey}`, st.access === 'delete' ? 'require_human_approval' : 'standing', tkey.startsWith('local:') ? 'local' : 'github') : ''}
+                  <select data-change-action="wizTableAccess" data-arg="${esc(tkey)}" style="font-size:12px;">
+                    ${['', 'read', 'write', 'delete'].map(a => `<option value="${a}" ${st.access === a ? 'selected' : ''}>${a || 'no access'}</option>`).join('')}
+                  </select>
+                </span>
               </div>
               ${colPanel}
             </div>`;
@@ -2937,8 +3025,8 @@
       st.access = val;
       if (val && !st.expanded && (st.table.columns || []).some(c => c.sensitive)) {
         st.expanded = true;
-        _rerenderSchemaOwner(tkey);
       }
+      _rerenderSchemaOwner(tkey);
     }
     function wizTableColToggle(tkey, colName, checked) {
       const st = wiz.tableSel[tkey];
@@ -3017,6 +3105,7 @@
         const srv = byId[sid];
         if (!srv || !t || wiz.wholeServer[sid]) continue;
         const conds = wiz.toolConstraints[key] || [];
+        const mcpDef = (t.destructive_hint || t.suggested_risk === 'high' || t.suggested_risk === 'critical') ? 'require_human_approval' : 'standing';
         groups.mcp.push({
           action: 'execute',
           risk_level: t.suggested_risk,
@@ -3025,6 +3114,7 @@
           egress: !!t.egress,
           evidence: `mcp-tool:${srv.name}/${t.name}`,
           reasoning: (t.description || '').slice(0, 200) || `Tool ${t.name} on ${srv.name}`,
+          execution_mode: getExecMode(`grant::execute ${t.resource}`, getExecMode(`mcp::${key}`, mcpDef)),
           param_constraints: conds.length ? conds : undefined,
           _scope_note: _fmtConds(conds),
         });
@@ -3045,6 +3135,10 @@
             egress: !!t.egress,
             evidence: `mcp-tool-op:${srv.name}/${t.name}/${op}`,
             reasoning: `Allow ${op} via ${t.name} on ${srv.name}`,
+            execution_mode: getExecMode(
+              `grant::execute ${t.resource}/${op}`,
+              getExecMode(`mcp::${key}`, op === 'delete' ? 'require_human_approval' : 'standing')
+            ),
             param_constraints: conds.length ? conds : undefined,
             _scope_note: _fmtConds(conds),
           });
@@ -3058,19 +3152,34 @@
         }
       }
       for (const g of ((wiz.filePlan || {}).grants || [])) {
-        groups.files.push({ action: g.action, resource: g.resource, risk_level: g.risk_level, sensitivity: g.sensitivity, evidence: g.evidence, reasoning: g.reasoning });
+        const matchKey = Object.keys(wiz.files || {}).find(k => {
+          const idx = k.indexOf('::');
+          const wsName = k.slice(0, idx).split('/').filter(Boolean).pop() || '';
+          const rel = k.slice(idx + 2);
+          const expected = rel ? `${wsName}/${rel}` : wsName;
+          return expected === g.path;
+        });
+        const defMode = g.action === 'delete' ? 'require_human_approval' : 'standing';
+        const mode = getExecMode(
+          `grant::${g.action} ${g.resource}`,
+          matchKey ? getExecMode(`file::${matchKey}`, defMode) : defMode
+        );
+        groups.files.push({ action: g.action, resource: g.resource, risk_level: g.risk_level, sensitivity: g.sensitivity, evidence: g.evidence, reasoning: g.reasoning, execution_mode: mode });
       }
       groups.code = Object.values(wiz.codeSel).map(({ grantable, ...g }) => g);
       for (const ws of wiz.codeWorkspaces) {
         for (const p of LOCAL_CODE_PERMS) {
           if (!ws.perms[p.id]) continue;
+          const res = `code/${ws.name}${p.suffix}`;
+          const defMode = (p.risk === 'high' || p.risk === 'critical') ? 'require_human_approval' : 'standing';
           groups.code.push({
             action: p.action,
-            resource: `code/${ws.name}${p.suffix}`,
+            resource: res,
             risk_level: p.risk,
             sensitivity: p.risk === 'critical' ? 'restricted' : 'internal',
             evidence: `local-codebase:${ws.name}:${p.id}`,
             reasoning: `${p.label} in local codebase ${ws.name}`,
+            execution_mode: getExecMode(`grant::${p.action} ${res}`, getExecMode(`localperm::${ws.path}::${p.id}`, defMode)),
           });
         }
       }
@@ -3079,29 +3188,35 @@
         for (const p of GH_CODE_PERMS) {
           if (!repo.perms[p.id]) continue;
           const suffix = p.id === 'push_default' ? `/branch/${repo.default_branch}` : p.suffix;
+          const res = `${base}${suffix}`;
+          const defMode = (p.risk === 'high' || p.risk === 'critical') ? 'require_human_approval' : 'standing';
           groups.code.push({
             action: p.action,
-            resource: `${base}${suffix}`,
+            resource: res,
             risk_level: p.risk,
             sensitivity: p.risk === 'critical' ? 'restricted' : 'internal',
             evidence: `github-repo:${repo.full_name}:${p.id}`,
             reasoning: `${p.label} on GitHub repository ${repo.full_name}`,
+            execution_mode: getExecMode(`grant::${p.action} ${res}`, getExecMode(`ghperm::${repo.full_name}::${p.id}`, defMode)),
           });
         }
         for (const [relPath, acc] of Object.entries(repo.fileAccess || {})) {
           const entry = (repo.treeEntries || []).find(e => e.path === relPath);
           const isDir = entry && entry.kind === 'dir';
+          const res = `${base}/${relPath}${isDir ? '/*' : ''}`;
+          const defMode = acc === 'delete' ? 'require_human_approval' : 'standing';
           groups.code.push({
             action: acc,
-            resource: `${base}/${relPath}${isDir ? '/*' : ''}`,
+            resource: res,
             risk_level: acc === 'delete' ? 'high' : (acc === 'write' ? 'medium' : 'low'),
             sensitivity: 'internal',
             evidence: `github-path:${repo.full_name}/${relPath}`,
             reasoning: `${acc} access to ${relPath} in ${repo.full_name}`,
+            execution_mode: getExecMode(`grant::${acc} ${res}`, getExecMode(`ghfile::${repo.full_name}::${relPath}`, defMode)),
           });
         }
       }
-      for (const st of Object.values(wiz.tableSel || {})) {
+      for (const [tkey, st] of Object.entries(wiz.tableSel || {})) {
         if (!st || !st.access || !st.table) continue;
         const cols = (st.table.columns || []).map(c => c.name);
         const allowed = cols.filter(c => st.allowedCols.has(c));
@@ -3119,13 +3234,16 @@
         } else if (cols.length && !allowed.length) {
           continue;
         }
+        const res = `table/${st.table.name}`;
+        const defMode = st.access === 'delete' ? 'require_human_approval' : 'standing';
         groups.tables.push({
           action: st.access,
-          resource: `table/${st.table.name}`,
+          resource: res,
           risk_level: st.access === 'delete' ? 'high' : (st.access === 'write' ? 'medium' : 'low'),
           sensitivity: 'internal',
           evidence: `codebase-schema:${st.table.source_file || st.table.name}`,
-          reasoning: `${st.access} on table/${st.table.name} (${scopeNote})`,
+          reasoning: `${st.access} on ${res} (${scopeNote})`,
+          execution_mode: getExecMode(`grant::${st.access} ${res}`, getExecMode(`tbl::${tkey}`, defMode)),
           data_scope: dataScope,
           _scope_note: scopeNote,
         });
@@ -3134,7 +3252,12 @@
       const seen = new Set();
       for (const g of [...groups.mcp, ...groups.templates, ...groups.files, ...groups.code, ...groups.tables]) {
         const k = `${g.action} ${g.resource}`;
-        if (!seen.has(k)) { seen.add(k); all.push(g); }
+        if (!seen.has(k)) {
+          seen.add(k);
+          const defM = g.execution_mode || defaultExecModeFor(g.action, g.risk_level, g.resource);
+          g.execution_mode = getExecMode(`grant::${k}`, defM);
+          all.push(g);
+        }
       }
       return { groups, all };
     }
@@ -3143,23 +3266,46 @@
       try { if (Object.keys(wiz.files).length) await wizPlanFiles(); } catch (err) { showBanner(err.message, 'error'); }
       const { groups, all } = collectWizardGrants();
       const revokeList = (wiz.existingGrants || []).filter(g => wiz.revokeIds && wiz.revokeIds.has(g.grant_id));
+      const modeUpdateList = (wiz.existingGrants || []).filter(
+        g => wiz.modeChanges && wiz.modeChanges[g.grant_id] && !(wiz.revokeIds && wiz.revokeIds.has(g.grant_id))
+      );
       document.getElementById('wiz-review-agent').textContent = `agent:${wizAgentSlug()}`;
       document.getElementById('wiz-total-count').textContent = all.length;
       const labels = { mcp: 'MCP connectors', templates: 'Templates', files: 'Files and folders', code: 'Codebases', tables: 'Database tables' };
-      const row = g => `<div class="grant-item" style="padding:6px 12px;"><div class="grant-title" style="font-size:13px;">
-          <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span><span>${esc(g.action)}</span><span class="mono-pill">${esc(g.resource)}</span>${g._scope_note ? `<span style="font-size:11px;color:var(--muted);">(${esc(g._scope_note)})</span>` : ''}</div></div>`;
+      const row = g => {
+        const gkey = `grant::${g.action} ${g.resource}`;
+        return `<div class="grant-item" style="padding:6px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div class="grant-title" style="font-size:13px;">
+            <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span><span>${esc(g.action)}</span><span class="mono-pill">${esc(g.resource)}</span>${g._scope_note ? `<span style="font-size:11px;color:var(--muted);">(${esc(g._scope_note)})</span>` : ''}
+          </div>
+          ${renderExecModePill(gkey, g.execution_mode || 'standing', 'review')}
+        </div>`;
+      };
       const addHtml = Object.entries(groups).filter(([, v]) => v.length).map(([k, v]) => `<h4 style="margin:10px 0 4px;">New: ${labels[k]} (${v.length})</h4>${v.map(row).join('')}`).join('');
+      const modeHtml = modeUpdateList.length
+        ? `<h4 style="margin:10px 0 4px;color:var(--amber);">Execution Mode Updates via Supersede (${modeUpdateList.length})</h4>`
+          + modeUpdateList.map(g => {
+              const nm = wiz.modeChanges[g.grant_id];
+              const lbl = nm === 'require_human_approval' ? 'Auto → Human Review' : 'Human Review → Auto';
+              return `<div class="grant-item" style="padding:6px 12px;border-color:rgba(245,158,11,0.45);"><div class="grant-title" style="font-size:13px;">
+                <span class="badge medium">supersede</span><span>${esc(g.action)}</span><span class="mono-pill">${esc(g.resource)}</span><span style="font-size:11px;color:var(--amber);">(${esc(lbl)})</span></div></div>`;
+            }).join('')
+        : '';
       const revHtml = revokeList.length
         ? `<h4 style="margin:10px 0 4px;color:var(--red);">To Revoke via Graph (${revokeList.length})</h4>`
           + revokeList.map(g => `<div class="grant-item" style="padding:6px 12px;border-color:rgba(239,68,68,0.4);"><div class="grant-title" style="font-size:13px;">
               <span class="badge high">revoke</span><span>${esc(g.action)}</span><span class="mono-pill">${esc(g.resource)}</span></div></div>`).join('')
         : '';
-      document.getElementById('wiz-review-list').innerHTML = (addHtml + revHtml) || '<div class="banner warn">No changes selected yet. Go back and pick tools, files, code, or mark an existing grant to revoke.</div>';
+      document.getElementById('wiz-review-list').innerHTML = (addHtml + modeHtml + revHtml) || '<div class="banner warn">No changes selected yet. Go back and pick tools, files, code, or update an existing grant.</div>';
       const stageBtn = document.getElementById('wiz-stage');
       if (stageBtn) {
-        if (revokeList.length && all.length) stageBtn.textContent = `Apply (${all.length} Propose, ${revokeList.length} Revoke)`;
-        else if (revokeList.length) stageBtn.textContent = `Revoke ${revokeList.length} Grant(s)`;
-        else stageBtn.textContent = 'File Grant Requests';
+        const parts = [];
+        if (all.length) parts.push(`${all.length} Propose`);
+        if (modeUpdateList.length) parts.push(`${modeUpdateList.length} Supersede`);
+        if (revokeList.length) parts.push(`${revokeList.length} Revoke`);
+        stageBtn.textContent = parts.length > 1 || modeUpdateList.length || revokeList.length
+          ? `Apply (${parts.join(', ')})`
+          : 'File Grant Requests';
       }
       const sensitive = all.some(g => ['restricted', 'confidential'].includes(g.sensitivity) || (g.resource || '').startsWith('secret/'));
       const egress = all.some(g => g.egress || (['execute', 'write', 'delete'].includes(g.action) && /^(api|http|queue|channel)\//.test(g.resource || '')));
@@ -3217,8 +3363,9 @@
       const slug = wizAgentSlug();
       const { all } = collectWizardGrants();
       const revokeIds = Array.from(wiz.revokeIds || []);
-      if (!all.length && !revokeIds.length) {
-        showBanner('Choose at least one new permission to propose or an existing grant to revoke.', 'warn');
+      const modeEntries = Object.entries(wiz.modeChanges || {}).filter(([gid]) => !wiz.revokeIds.has(gid));
+      if (!all.length && !revokeIds.length && !modeEntries.length) {
+        showBanner('Choose at least one new permission, mode change, or grant to revoke.', 'warn');
         return;
       }
       try {
@@ -3228,6 +3375,18 @@
             method: 'POST',
             body: JSON.stringify({ agent_id: `agent:${slug}`, grants: all }),
           });
+        }
+        let supersededCount = 0;
+        for (const [gid, newMode] of modeEntries) {
+          await api(`/api/grants/${encodeURIComponent(gid)}/supersede`, {
+            method: 'POST',
+            body: JSON.stringify({
+              execution_mode: newMode,
+              reasoning: `Execution mode changed to ${newMode} during permission review`,
+              acknowledge_recommendation: true,
+            }),
+          });
+          supersededCount += 1;
         }
         let revokedCount = 0;
         for (const gid of revokeIds) {
@@ -3242,6 +3401,9 @@
         const parts = [];
         if (stagedRes) {
           parts.push(`Filed ${stagedRes.staged_count} request(s) by onboarding agent <code>${esc(stagedRes.onboarding_agent_id || '-')}</code> for <code>${esc(stagedRes.agent_id)}</code>.`);
+        }
+        if (supersededCount) {
+          parts.push(`Superseded ${supersededCount} active grant(s) via PermissionGraph.edit_and_supersede_grant (full RDF history & timestamp recorded).`);
         }
         if (revokedCount) {
           parts.push(`Revoked ${revokedCount} active grant(s) via PermissionGraph.revoke_grant.`);
@@ -3466,6 +3628,8 @@
       else if (act === 'applyPreset') applyPreset(arg);
       else if (act === 'wizLoadServers') wizLoadServers();
       else if (act === 'wizConnect') wizConnect(arg);
+      else if (act === 'wizToggleExecMode') wizToggleExecMode(arg, btn.dataset.default, btn.dataset.target);
+      else if (act === 'wizToggleExistingMode') wizToggleExistingMode(arg);
       else if (act === 'wizToolOpPill') wizToolOpPill(arg, btn.dataset.op);
       else if (act === 'wizToggleToolCond') wizToggleToolCond(arg);
       else if (act === 'wizAddToolCond') wizAddToolCond(arg);
