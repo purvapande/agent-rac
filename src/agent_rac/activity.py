@@ -77,6 +77,9 @@ P_SC_RESULT_FIELD = f"{_SC}/resultField"
 P_SC_BIND_PARAM = f"{_SC}/bindParam"
 P_SC_OP = f"{_SC}/op"
 P_SC_EXPECTED_VALUE = f"{_SC}/expectedValue"
+P_SC_SOURCE_AGENT = f"{_SC}/sourceAgent"
+P_SC_SOURCE_AGENT_NODE = f"{_SC}/sourceAgentNode"
+P_SC_EXPECTED_STATUS = f"{_SC}/expectedStatus"
 
 # ActivityStep predicates
 P_ACT_RUN_ID = f"{_ACT}/runId"
@@ -84,6 +87,7 @@ P_ACT_STEP_ID = f"{_ACT}/stepId"
 P_ACT_SEQ = f"{_ACT}/seq"
 P_ACT_PARENT_STEP_ID = f"{_ACT}/parentStepId"
 P_ACT_AGENT = f"{_ACT}/agent"
+P_ACT_AGENT_NODE = f"{_ACT}/agentNode"
 P_ACT_ACTION = f"{_ACT}/action"
 P_ACT_RESOURCE = f"{_ACT}/resource"
 P_ACT_SENSITIVITY = f"{_ACT}/sensitivity"
@@ -93,10 +97,16 @@ P_ACT_TIMESTAMP = f"{_ACT}/timestamp"
 P_ACT_RESULT_FIELD = f"{_ACT}/resultField"
 P_ACT_RES_KEY = f"{_ACT}/resultKey"
 P_ACT_RES_VALUE = f"{_ACT}/resultValue"
+P_ACT_APPROVED_BY = f"{_ACT}/approvedBy"
+P_ACT_APPROVED_AT = f"{_ACT}/approvedAt"
+P_ACT_APPROVAL_DECISION = f"{_ACT}/approvalDecision"
+P_ACT_APPROVAL_CONSUMED_AT = f"{_ACT}/approvalConsumedAt"
+P_ACT_MATCHED_GRANT_ID = f"{_ACT}/matchedGrantId"
 
 # RunMeta predicates (stored in RUNS_INDEX_GRAPH_IRI)
 P_RUN_ID = f"{_RUN_PROP}/runId"
 P_RUN_AGENT = f"{_RUN_PROP}/agent"
+P_RUN_AGENT_NODE = f"{_RUN_PROP}/agentNode"
 P_RUN_STATUS = f"{_RUN_PROP}/status"
 P_RUN_STARTED_AT = f"{_RUN_PROP}/startedAt"
 P_RUN_LAST_ACTIVITY_AT = f"{_RUN_PROP}/lastActivityAt"
@@ -120,8 +130,9 @@ MAX_STEP_CONDITIONS_PER_GRANT = 32
 ARCHIVE_GENESIS_HASH = "0" * 64
 ENV_RUN_ARCHIVE_PATH = "AGENT_RAC_RUN_ARCHIVE_PATH"
 
-StepConditionKind = Literal["requires_step", "forbids_prior_step", "result_binding"]
-StepOutcome = Literal["success", "error", "denied", "approval_required"]
+StepConditionKind = Literal["requires_step", "forbids_prior_step", "result_binding", "agent_status"]
+AgentExpectedStatus = Literal["active", "inactive", "has_active_run", "no_active_run"]
+StepOutcome = Literal["success", "error", "denied", "approval_required", "approved"]
 RunStatus = Literal["active", "awaiting_approval"]
 ResultExtractor = Callable[[Any], Mapping[str, Any]]
 
@@ -254,6 +265,8 @@ class StepCondition(BaseModel):
     """
 
     kind: StepConditionKind
+    source_agent: str | None = None
+    expected_status: AgentExpectedStatus | None = None
     action: str | None = None
     resource: str | None = None
     outcome: StepOutcome | None = None
@@ -262,6 +275,18 @@ class StepCondition(BaseModel):
     bind_param: str | None = None
     op: ParamOperator | None = None
     expected_value: str | None = None
+
+    @field_validator("source_agent")
+    @classmethod
+    def _norm_source_agent(cls, v: str | None) -> str | None:
+        if v is None or not str(v).strip():
+            return None
+        cleaned = _clean_text(v, max_len=128).lower()
+        if cleaned == "self":
+            return "self"
+        if not cleaned.startswith("agent:"):
+            cleaned = f"agent:{cleaned}"
+        return cleaned
 
     @field_validator("action")
     @classmethod
@@ -320,6 +345,13 @@ class StepCondition(BaseModel):
                 raise ValueError(msg)
             if self.outcome is None:
                 self.outcome = "success"
+        elif self.kind == "agent_status":
+            if not self.source_agent or self.source_agent == "self":
+                msg = "agent_status requires a specific source_agent (e.g. agent:fraud-checker)"
+                raise ValueError(msg)
+            if self.expected_status is None:
+                msg = "agent_status requires expected_status (active, inactive, has_active_run, no_active_run)"
+                raise ValueError(msg)
         return self
 
 
@@ -328,6 +360,7 @@ def requires_step(
     action: str | None = None,
     resource: str | None = None,
     outcome: StepOutcome = "success",
+    source_agent: str | None = None,
     result_field: str | None = None,
     op: ParamOperator | None = None,
     expected_value: str | None = None,
@@ -335,6 +368,7 @@ def requires_step(
     """Helper to construct a ``requires_step`` condition."""
     return StepCondition(
         kind="requires_step",
+        source_agent=source_agent,
         action=action,
         resource=resource,
         outcome=outcome,
@@ -350,6 +384,7 @@ def forbids_prior_step(
     resource: str | None = None,
     min_sensitivity: SensitivityLevel | str | None = None,
     outcome: StepOutcome | None = None,
+    source_agent: str | None = None,
 ) -> StepCondition:
     """Helper to construct a ``forbids_prior_step`` (taint/exclusion) condition."""
     sens = (
@@ -359,10 +394,24 @@ def forbids_prior_step(
     )
     return StepCondition(
         kind="forbids_prior_step",
+        source_agent=source_agent,
         action=action,
         resource=resource,
         min_sensitivity=sens,
         outcome=outcome,
+    )
+
+
+def agent_status_condition(
+    *,
+    source_agent: str,
+    expected_status: AgentExpectedStatus = "active",
+) -> StepCondition:
+    """Helper to construct an ``agent_status`` condition on another agent."""
+    return StepCondition(
+        kind="agent_status",
+        source_agent=source_agent,
+        expected_status=expected_status,
     )
 
 
@@ -374,10 +423,12 @@ def result_binding(
     param: str,
     op: ParamOperator = "lte",
     outcome: StepOutcome = "success",
+    source_agent: str | None = None,
 ) -> StepCondition:
     """Helper to construct a ``result_binding`` condition (``arguments[param] <op> prior_step.result[result_field]``)."""
     return StepCondition(
         kind="result_binding",
+        source_agent=source_agent,
         action=from_action,
         resource=from_resource,
         outcome=outcome,
@@ -495,6 +546,33 @@ def step_condition_quads(
                     graph_node,
                 )
             )
+        if cond.source_agent is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    c_node,
+                    pyoxigraph.NamedNode(P_SC_SOURCE_AGENT),
+                    _lit(cond.source_agent),
+                    graph_node,
+                )
+            )
+            if cond.source_agent.startswith("agent:"):
+                quads.append(
+                    pyoxigraph.Quad(
+                        c_node,
+                        pyoxigraph.NamedNode(P_SC_SOURCE_AGENT_NODE),
+                        pyoxigraph.NamedNode(f"{_BASE}/agent/{cond.source_agent.removeprefix('agent:')}"),
+                        graph_node,
+                    )
+                )
+        if cond.expected_status is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    c_node,
+                    pyoxigraph.NamedNode(P_SC_EXPECTED_STATUS),
+                    _lit(cond.expected_status),
+                    graph_node,
+                )
+            )
     return quads
 
 
@@ -511,7 +589,7 @@ def hydrate_step_conditions(
         values_clause = f"VALUES ?g {{ {iris} }}"
 
     query = f"""
-    SELECT ?g ?idx ?kind ?action ?resource ?outcome ?minSens ?resField ?bindParam ?op ?expVal
+    SELECT ?g ?idx ?kind ?action ?resource ?outcome ?minSens ?resField ?bindParam ?op ?expVal ?srcAgent ?expStatus
     WHERE {{
       GRAPH <{GRAPH_IRI}> {{
         {values_clause}
@@ -526,6 +604,8 @@ def hydrate_step_conditions(
         OPTIONAL {{ ?c <{P_SC_BIND_PARAM}> ?bindParam }}
         OPTIONAL {{ ?c <{P_SC_OP}> ?op }}
         OPTIONAL {{ ?c <{P_SC_EXPECTED_VALUE}> ?expVal }}
+        OPTIONAL {{ ?c <{P_SC_SOURCE_AGENT}> ?srcAgent }}
+        OPTIONAL {{ ?c <{P_SC_EXPECTED_STATUS}> ?expStatus }}
       }}
     }}
     """
@@ -539,6 +619,8 @@ def hydrate_step_conditions(
         min_sens_s = _term_val(row["minSens"])
         cond = StepCondition(
             kind=_term_val(row["kind"]),  # type: ignore[arg-type]
+            source_agent=_term_val(row["srcAgent"]),
+            expected_status=_term_val(row["expStatus"]),  # type: ignore[arg-type]
             action=_term_val(row["action"]),
             resource=_term_val(row["resource"]),
             outcome=_term_val(row["outcome"]),  # type: ignore[arg-type]
@@ -637,6 +719,11 @@ class ActivityStep(BaseModel):
     parent_step_id: str | None = None
     timestamp: datetime = Field(default_factory=_utcnow)
     result_fields: dict[str, str] = Field(default_factory=dict)
+    approved_by: str | None = None
+    approved_at: datetime | None = None
+    approval_decision: Literal["approved", "denied"] | None = None
+    approval_consumed_at: datetime | None = None
+    matched_grant_id: str | None = None
 
 
 class RunMeta(BaseModel):
@@ -783,11 +870,66 @@ def evaluate_step_conditions_sparql(
     if not conditions:
         return True, None, None
 
+    # 1. Evaluate agent_status conditions directly against the permission graph & runs index
+    #    (these do NOT require an active run_id).
+    status_conditions = [c for c in conditions if c.kind == "agent_status"]
+    step_conditions = [c for c in conditions if c.kind != "agent_status"]
+
+    for cond in status_conditions:
+        target_agent = cond.source_agent or ""
+        slug = target_agent.removeprefix("agent:")
+        agent_node = pyoxigraph.NamedNode(f"{_BASE}/agent/{slug}")
+        status_pred = pyoxigraph.NamedNode(f"{_BASE}/profile/status")
+        perm_graph = pyoxigraph.NamedNode(GRAPH_IRI)
+        profile_status: str | None = None
+        for q in store.quads_for_pattern(agent_node, status_pred, None, perm_graph):
+            profile_status = _term_val(q.object)
+        # Check if the target agent has any active run in RUNS_INDEX_GRAPH_IRI
+        has_active_run = False
+        run_q = f"""
+        ASK WHERE {{
+          GRAPH <{RUNS_INDEX_GRAPH_IRI}> {{
+            ?m a <{_RUN_META_CLASS}> ;
+               <{P_RUN_AGENT}> "{target_agent}" .
+          }}
+        }}
+        """
+        if bool(store.query(run_q)):
+            has_active_run = True
+        is_inactive = (profile_status or "").lower() == "inactive"
+        if cond.expected_status == "active" and is_inactive:
+            return (
+                False,
+                dl.CAND_STEP_PREREQUISITE_MISSING,
+                f"Required agent {target_agent} is inactive",
+            )
+        if cond.expected_status == "inactive" and not is_inactive:
+            return (
+                False,
+                dl.CAND_STEP_PREREQUISITE_MISSING,
+                f"Required agent {target_agent} to be inactive, but it is active",
+            )
+        if cond.expected_status == "has_active_run" and not has_active_run:
+            return (
+                False,
+                dl.CAND_STEP_PREREQUISITE_MISSING,
+                f"Required agent {target_agent} to have an active run",
+            )
+        if cond.expected_status == "no_active_run" and has_active_run:
+            return (
+                False,
+                dl.CAND_STEP_PREREQUISITE_MISSING,
+                f"Required agent {target_agent} to have no active run, but one is running",
+            )
+
+    if not step_conditions:
+        return True, None, None
+
     if not run_id:
         return (
             False,
             dl.CAND_RUN_CONTEXT_REQUIRED,
-            f"Grant {grant_id} has {len(conditions)} step condition(s) but no active run_id was supplied",
+            f"Grant {grant_id} has {len(step_conditions)} step condition(s) but no active run_id was supplied",
         )
 
     rg_iri = run_graph_iri(run_id)
@@ -795,11 +937,13 @@ def evaluate_step_conditions_sparql(
     # Single generic SPARQL superposition query across BOTH named graphs:
     # joins the grant's StepCondition nodes in <permissions> with all ActivityStep
     # nodes (and any extracted result fields) in <run/{run_id}>.
+    p_grant_subject = f"{_GP}/subject"
     query = f"""
-    SELECT ?cIdx ?kind ?step ?seq ?stepAct ?stepRes ?stepSens ?stepOut ?resKey ?resVal
+    SELECT ?grantSubj ?cIdx ?kind ?step ?seq ?stepAgent ?stepAct ?stepRes ?stepSens ?stepOut ?resKey ?resVal
     WHERE {{
       GRAPH <{GRAPH_IRI}> {{
         <{_BASE}/grant/{grant_id}> <{P_STEP_CONDITION}> ?c .
+        OPTIONAL {{ <{_BASE}/grant/{grant_id}> <{p_grant_subject}> ?grantSubj }}
         ?c <{P_SC_KIND}> ?kind .
         OPTIONAL {{ ?c <{P_SC_INDEX}> ?cIdx }}
       }}
@@ -811,6 +955,7 @@ def evaluate_step_conditions_sparql(
                 <{P_ACT_RESOURCE}> ?stepRes ;
                 <{P_ACT_SENSITIVITY}> ?stepSens ;
                 <{P_ACT_OUTCOME}> ?stepOut .
+          OPTIONAL {{ ?step <{P_ACT_AGENT}> ?stepAgent }}
           OPTIONAL {{
             ?step <{P_ACT_RESULT_FIELD}> ?rf .
             ?rf <{P_ACT_RES_KEY}> ?resKey ;
@@ -822,8 +967,11 @@ def evaluate_step_conditions_sparql(
     """
 
     # Collect steps observed in the joined result set (deduplicated by step IRI, ordered by seq).
+    grant_subject: str | None = None
     steps_by_iri: dict[str, dict[str, Any]] = {}
     for row in store.query(query):
+        if grant_subject is None:
+            grant_subject = _term_val(row["grantSubj"])
         step_iri = _term_val(row["step"])
         if not step_iri:
             continue
@@ -833,6 +981,7 @@ def evaluate_step_conditions_sparql(
             entry = {
                 "step_iri": step_iri,
                 "seq": int(seq_s) if seq_s and seq_s.isdigit() else 0,
+                "agent": (_term_val(row["stepAgent"]) or "").lower(),
                 "action": _term_val(row["stepAct"]) or "",
                 "resource": _term_val(row["stepRes"]) or "",
                 "sensitivity": _term_val(row["stepSens"]) or SensitivityLevel.INTERNAL.value,
@@ -848,6 +997,14 @@ def evaluate_step_conditions_sparql(
     ordered_steps = sorted(steps_by_iri.values(), key=lambda s: s["seq"])
 
     def _step_matches_base(step: dict[str, Any], cond: StepCondition) -> bool:
+        if cond.source_agent is not None:
+            expected_agent = (
+                (grant_subject or "").lower()
+                if cond.source_agent == "self"
+                else cond.source_agent.lower()
+            )
+            if expected_agent and step.get("agent") != expected_agent:
+                return False
         if cond.outcome is not None and step["outcome"] != cond.outcome:
             return False
         if cond.action is not None:
@@ -870,7 +1027,7 @@ def evaluate_step_conditions_sparql(
                 return False
         return True
 
-    for cond in conditions:
+    for cond in step_conditions:
         if cond.kind == "requires_step":
             matched = False
             for step in ordered_steps:
@@ -980,6 +1137,18 @@ class RunActivityStore:
             ),
             pyoxigraph.Quad(m_node, pyoxigraph.NamedNode(P_RUN_ID), _lit(meta.run_id), idx_graph),
             pyoxigraph.Quad(m_node, pyoxigraph.NamedNode(P_RUN_AGENT), _lit(meta.agent_id), idx_graph),
+            *(
+                [
+                    pyoxigraph.Quad(
+                        m_node,
+                        pyoxigraph.NamedNode(P_RUN_AGENT_NODE),
+                        pyoxigraph.NamedNode(f"{_BASE}/agent/{meta.agent_id.removeprefix('agent:')}"),
+                        idx_graph,
+                    )
+                ]
+                if meta.agent_id.startswith("agent:")
+                else []
+            ),
             pyoxigraph.Quad(m_node, pyoxigraph.NamedNode(P_RUN_STATUS), _lit(meta.status), idx_graph),
             pyoxigraph.Quad(
                 m_node, pyoxigraph.NamedNode(P_RUN_STARTED_AT), _dt_lit(meta.started_at), idx_graph
@@ -1009,6 +1178,14 @@ class RunActivityStore:
                     m_node, pyoxigraph.NamedNode(P_RUN_TRACE_ID), _lit(meta.trace_id), idx_graph
                 )
             )
+        from .shapes import validate_activity_quads
+
+        validate_activity_quads(
+            quads,
+            kind="run",
+            operation="start_run",
+            error_log=getattr(self._graph, "error_log", None) if hasattr(self, "_graph") else None,
+        )
         for q in quads:
             self._store.add(q)
 
@@ -1189,6 +1366,18 @@ class RunActivityStore:
             pyoxigraph.Quad(s_node, pyoxigraph.NamedNode(P_ACT_STEP_ID), _lit(sid), rg_node),
             pyoxigraph.Quad(s_node, pyoxigraph.NamedNode(P_ACT_SEQ), _int_lit(seq), rg_node),
             pyoxigraph.Quad(s_node, pyoxigraph.NamedNode(P_ACT_AGENT), _lit(agent_id), rg_node),
+            *(
+                [
+                    pyoxigraph.Quad(
+                        s_node,
+                        pyoxigraph.NamedNode(P_ACT_AGENT_NODE),
+                        pyoxigraph.NamedNode(f"{_BASE}/agent/{agent_id.removeprefix('agent:')}"),
+                        rg_node,
+                    )
+                ]
+                if agent_id.startswith("agent:")
+                else []
+            ),
             pyoxigraph.Quad(s_node, pyoxigraph.NamedNode(P_ACT_ACTION), _lit(norm_act), rg_node),
             pyoxigraph.Quad(
                 s_node, pyoxigraph.NamedNode(P_ACT_RESOURCE), _lit(step.resource), rg_node
@@ -1234,6 +1423,14 @@ class RunActivityStore:
                 pyoxigraph.Quad(rf_node, pyoxigraph.NamedNode(P_ACT_RES_VALUE), _lit(rv), rg_node)
             )
 
+        from .shapes import validate_activity_quads
+
+        validate_activity_quads(
+            [q for q in quads if q.subject == s_node],
+            kind="step",
+            operation="record_step",
+            error_log=getattr(self._graph, "error_log", None) if hasattr(self, "_graph") else None,
+        )
         for q in quads:
             self._store.add(q)
 
@@ -1248,7 +1445,7 @@ class RunActivityStore:
         """Return all ``ActivityStep``s in ``GRAPH <urn:agent-rac/run/{run_id}>``, ordered by ``seq``."""
         rg_iri = run_graph_iri(run_id)
         q = f"""
-        SELECT ?step ?stepId ?seq ?agent ?action ?resource ?sens ?outcome ?decId ?parentId ?ts ?rk ?rv
+        SELECT ?step ?stepId ?seq ?agent ?action ?resource ?sens ?outcome ?decId ?parentId ?ts ?rk ?rv ?appBy ?appAt ?appDec ?appCons ?mGid
         WHERE {{
           GRAPH <{rg_iri}> {{
             ?step a <{_ACTIVITY_STEP_CLASS}> ;
@@ -1262,6 +1459,11 @@ class RunActivityStore:
                   <{P_ACT_TIMESTAMP}> ?ts .
             OPTIONAL {{ ?step <{P_ACT_DECISION_ID}> ?decId }}
             OPTIONAL {{ ?step <{P_ACT_PARENT_STEP_ID}> ?parentId }}
+            OPTIONAL {{ ?step <{P_ACT_APPROVED_BY}> ?appBy }}
+            OPTIONAL {{ ?step <{P_ACT_APPROVED_AT}> ?appAt }}
+            OPTIONAL {{ ?step <{P_ACT_APPROVAL_DECISION}> ?appDec }}
+            OPTIONAL {{ ?step <{P_ACT_APPROVAL_CONSUMED_AT}> ?appCons }}
+            OPTIONAL {{ ?step <{P_ACT_MATCHED_GRANT_ID}> ?mGid }}
             OPTIONAL {{
               ?step <{P_ACT_RESULT_FIELD}> ?rf .
               ?rf <{P_ACT_RES_KEY}> ?rk ;
@@ -1275,6 +1477,8 @@ class RunActivityStore:
             sid = _term_val(row["stepId"]) or ""
             entry = by_step.get(sid)
             if entry is None:
+                app_at_s = _term_val(row["appAt"])
+                app_cons_s = _term_val(row["appCons"])
                 entry = {
                     "run_id": run_id,
                     "step_id": sid,
@@ -1288,6 +1492,11 @@ class RunActivityStore:
                     "parent_step_id": _term_val(row["parentId"]),
                     "timestamp": datetime.fromisoformat(_term_val(row["ts"]) or ""),
                     "result_fields": {},
+                    "approved_by": _term_val(row["appBy"]),
+                    "approved_at": datetime.fromisoformat(app_at_s) if app_at_s else None,
+                    "approval_decision": _term_val(row["appDec"]),
+                    "approval_consumed_at": datetime.fromisoformat(app_cons_s) if app_cons_s else None,
+                    "matched_grant_id": _term_val(row["mGid"]),
                 }
                 by_step[sid] = entry
             rk = _term_val(row["rk"])
@@ -1298,6 +1507,135 @@ class RunActivityStore:
             ActivityStep.model_validate(item)
             for item in sorted(by_step.values(), key=lambda x: x["seq"])
         ]
+
+    def list_pending_approvals(self) -> list[dict[str, Any]]:
+        """Return all unresolved ``approval_required`` runtime steps across active runs."""
+        pending: list[dict[str, Any]] = []
+        for meta in self.list_active_runs():
+            for step in self.get_run_steps(meta.run_id):
+                if step.outcome == "approval_required" and step.approval_decision is None:
+                    pending.append(
+                        {
+                            "run_id": meta.run_id,
+                            "run_status": meta.status,
+                            "step_id": step.step_id,
+                            "seq": step.seq,
+                            "agent_id": step.agent_id,
+                            "action": step.action,
+                            "resource": step.resource,
+                            "sensitivity": step.sensitivity,
+                            "decision_id": step.decision_id,
+                            "matched_grant_id": step.matched_grant_id,
+                            "timestamp": step.timestamp.isoformat(),
+                            "arguments": step.result_fields,
+                        }
+                    )
+        pending.sort(key=lambda x: x["timestamp"], reverse=True)
+        return pending
+
+    def resolve_step_approval(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        decision: Literal["approved", "denied"],
+        approver_id: str,
+        at: datetime | None = None,
+    ) -> ActivityStep:
+        """Record human approval or denial for a paused runtime step in the run activity graph."""
+        if not approver_id or not str(approver_id).startswith("human:"):
+            raise ValueError(f"Runtime approvals require a human: approver_id (got {approver_id!r})")
+        rid = validate_run_id(run_id)
+        sid = validate_run_id(step_id)
+        steps = self.get_run_steps(rid)
+        target = next((s for s in steps if s.step_id == sid), None)
+        if target is None:
+            raise LookupError(f"Step {sid!r} not found in run {rid!r}")
+        if target.outcome != "approval_required":
+            raise ValueError(f"Step {sid!r} is not awaiting approval (outcome={target.outcome!r})")
+        if target.approval_decision is not None:
+            raise ValueError(f"Step {sid!r} was already resolved as {target.approval_decision!r}")
+
+        ts = _ensure_utc(at or _utcnow())
+        rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
+        t_node = pyoxigraph.NamedNode(_step_iri(rid, sid))
+        for q in (
+            pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVAL_DECISION), _lit(decision), rg_node),
+            pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVED_BY), _lit(approver_id), rg_node),
+            pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVED_AT), _dt_lit(ts), rg_node),
+        ):
+            self._store.add(q)
+
+        # Append an explicit chronological resolution step in the run activity graph
+        res_step = self.record_step(
+            rid,
+            agent_id=target.agent_id,
+            action=target.action,
+            resource=target.resource,
+            outcome="approved" if decision == "approved" else "denied",
+            sensitivity=target.sensitivity,
+            decision_id=target.decision_id,
+            parent_step_id=sid,
+            timestamp=ts,
+        )
+        r_node = pyoxigraph.NamedNode(_step_iri(rid, res_step.step_id))
+        for q in (
+            pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVED_BY), _lit(approver_id), rg_node),
+            pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVED_AT), _dt_lit(ts), rg_node),
+            pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVAL_DECISION), _lit(decision), rg_node),
+        ):
+            self._store.add(q)
+
+        # Resume run if no other pending approval steps remain in this run
+        still_waiting = any(
+            s.step_id != sid and s.outcome == "approval_required" and s.approval_decision is None
+            for s in steps
+        )
+        if not still_waiting:
+            self.set_run_status(rid, "active")
+
+        res_step.approved_by = approver_id
+        res_step.approved_at = ts
+        res_step.approval_decision = decision
+        return res_step
+
+    def consume_one_time_approval(
+        self,
+        run_id: str,
+        *,
+        agent_id: str,
+        action: str,
+        resource: str,
+        at: datetime | None = None,
+    ) -> ActivityStep | None:
+        """Consume a matching unconsumed one-time human approval in *run_id* (non-replayable)."""
+        rid = validate_run_id(run_id)
+        norm_act = normalize_action(action).value
+        norm_agent = agent_id.lower()
+        steps = self.get_run_steps(rid)
+        for step in steps:
+            if (
+                step.outcome == "approval_required"
+                and step.approval_decision == "approved"
+                and step.approval_consumed_at is None
+                and step.agent_id.lower() == norm_agent
+                and step.action == norm_act
+                and step.resource == resource
+            ):
+                ts = _ensure_utc(at or _utcnow())
+                rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
+                s_node = pyoxigraph.NamedNode(_step_iri(rid, step.step_id))
+                self._store.add(
+                    pyoxigraph.Quad(
+                        s_node,
+                        pyoxigraph.NamedNode(P_ACT_APPROVAL_CONSUMED_AT),
+                        _dt_lit(ts),
+                        rg_node,
+                    )
+                )
+                step.approval_consumed_at = ts
+                return step
+        return None
 
     def end_run(
         self,

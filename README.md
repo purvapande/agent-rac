@@ -83,11 +83,13 @@ rac ui --store ./perm-store --approver human:alice
 
 Open **`http://127.0.0.1:8787`** and paste the session unlock token printed in your terminal. From the UI you can:
 
-1. **Onboard an Agent (`+ Onboard Agent`):**
-   - **MCP Connectors:** Auto-detects installed agent platforms (Antigravity, Claude Desktop/Code, Cursor, OpenClaw, Grokbot, Codex CLI, Windsurf, VS Code, Gemini CLI, OpenCode, Cline, Roo Code, Goose, Continue.dev, Zed), loads tool schemas, and lets you configure per-operation `Read` · `Create` · `Update` · `Delete` modes, parameter conditions, and `Auto` / `Review` execution mode.
+1. **Onboard or Edit an Agent (`+ Onboard Agent`):** Unified 6-step flow (**Agent** → **MCP Connectors** → **Files & Folders** → **Codebases & Terminal** → **Grant Duration** → **Review & Apply**):
+   - **Agent:** Configure profile details and per-agent **Data-Leak Protection**.
+   - **MCP Connectors:** Auto-detects installed agent platforms (Antigravity, Claude Desktop/Code, Cursor, OpenClaw, Grokbot, Codex CLI, Windsurf, VS Code, Gemini CLI, OpenCode, Cline, Roo Code, Goose, Continue.dev, Zed), loads tool schemas, and lets you configure per-operation `Read` · `Create` · `Update` · `Delete` modes, `Auto` / `Review` execution mode, and a unified **Rules** drawer (`Parameter Limits` + `Workflow & Agent Dependencies`).
    - **Files & Folders:** Pick folders with the native OS picker (`+ Add Folder`), expand the tree, and toggle `Read` · `Edit` · `Delete` and `Auto` / `Review` per folder or file (sensitive files like `.env` and keys are excluded from folder grants).
-   - **Codebases:** Connect a **Local Codebase** or **Cloud (GitHub)** repository, set granular repo capabilities and per-file permissions, and click **Discover Tables** to extract SQL/Prisma/ORM tables and column scopes.
-2. **Approve & Manage:** Use the **Approval Queue** (with TTLs and live SPARQL invariant checks), **Agents** (`By Agent` | `By Resource`, with `Review Permissions`, `Make Inactive`, and `Delete`), and **Activity & History** (`Agent Activity` + Telemetry Scan, `Decisions`, and `History & Time-Travel`).
+   - **Codebases & Terminal:** Connect a **Local Codebase** or **Cloud (GitHub)** repository, discover SQL/Prisma/ORM tables and column scopes, and select allowed **Terminal & Git Commands** (`infra/cmd/...`).
+   - **Grant Duration & Review:** Set expiry windows per permission (or bulk-apply), review the grouped summary, click **Set Permissions**, and copy ready-to-use connection snippets (MCP Proxy, Python Frameworks, Custom Python, SQL/Database, CLI/Polyglot).
+2. **Manage & Monitor:** Use the **Approval Queue** (live paused `Review` runtime requests with **Approve Once**, **Approve & Switch to Auto**, and **Deny**), **Agents**, **Permissions** (`By Agent` | `By Resource` with inline `+ Add Agent`), **Activity & History** (`Agent Activity` + Telemetry Scan, `Decisions`, `History & Time-Travel`, `Live Runs`), and **Errors** (append-only SHACL shape, SPARQL invariant, and health-check log).
 
 ---
 
@@ -214,7 +216,10 @@ Any unsigned grant, forged approval, stripped expiry date, duplicate injected tr
 | `rac init [scope] [--agent <id>]` | Zero-to-policy initialization: scans a directory, stages proposals, exports `rac.yaml`, and prints shadow proxy commands. |
 | `rac check --agent <id> --action <act> --resource <res>` | Evaluate access (`0` = allow, `1` = deny). Supports `--on-behalf-of`, `--at`, `--require-signed`, `--trusted-pubkeys`, and `--max-ttl`. |
 | `rac mcp-proxy --agent <id> --server <name> -- <cmd...>` | Run the drop-in stdio MCP Policy Proxy (`--mode enforce\|shadow`, `--require-signed`, `--max-ttl`, `--audit-jsonl`). |
-| `rac compile --agent <id> --target <postgres\|egress\|docker-mounts>` | Compile verified grants into native PostgreSQL DDL, egress allowlist JSON, or safe Docker bind mounts. |
+| `rac compile --agent <id> --target <postgres\|egress\|docker-mounts\|git-hooks>` | Compile verified grants into native PostgreSQL DDL, egress allowlist JSON, safe Docker bind mounts, or local Git hooks. |
+| `rac exec --agent <id> [--run-id <run>] -- <cmd...>` | Gate a local terminal or Git command (`infra/cmd/...`) against Agent RAC before running it. |
+| `rac doctor [--store <dir>] [--json]` | Run SHACL-aligned structural & referential health checks on the permission graph and show recent validation errors. |
+| `rac inspect [--store <dir>] [--port 8799]` | Launch the read-only local RDF Graph Inspector (`Store.read_only`) to visually debug nodes, edges, and quads alongside live processes. |
 | `rac history [--subject <id>] [--as-of <ISO-8601>] [--grant-id <id>]` | Inspect point-in-time grant state or trace a grant's `supersedes` lineage. |
 | `rac decisions [--agent <id>]` / `rac decision <id>` | List recent access decisions or inspect the exact reason codes and integrity of a decision ID. |
 | `rac export --out rac.yaml [--include-history]` | Export grants from Oxigraph to declarative `rac.yaml`. |

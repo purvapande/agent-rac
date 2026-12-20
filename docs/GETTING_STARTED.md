@@ -45,19 +45,22 @@ rac ui --store ./perm-store --approver human:alice
 `rac ui` enables workspace access on the current working directory by default. Pass `--scan-root <dir>` to target another directory, or `--no-scan-root` to start without local file/codebase access.
 
 1. Copy the **session unlock token** printed in your terminal and paste it into the unlock modal at `http://127.0.0.1:8787`.
-2. Click **`+ Onboard Agent`** (or **`+ Add Permissions`** / **`Review Permissions`** for an existing agent) to open the 5-step permission editor:
-   - **1. Agent:** Set an Agent ID (lowercase, e.g. `billing-bot`), display name, purpose, and owner.
+2. Click **`+ Onboard Agent`** (or **`Review Permissions`** for an existing agent) to open the unified 6-step permission editor:
+   - **1. Agent:** Set an Agent ID (lowercase, e.g. `billing-bot`), display name, purpose, owner, and per-agent **Data-Leak Protection**.
    - **2. MCP Connectors:** Auto-detects installed agent platforms on your machine (**Google Antigravity**, **OpenClaw**, **Grokbot / Grok Build**, **Claude Desktop & Code**, **Cursor**, **Windsurf**, **VS Code**, **OpenAI Codex CLI**, **Gemini CLI**, **OpenCode**, **Cline**, **Roo Code**, **Goose**, **Continue.dev**, **Zed**) and reads local tool-schema caches when available.
      - For multiplexed tools (e.g. Cloudflare `execute`, Supabase `execute_sql`), toggle independent **`Read` · `Create` · `Update` · `Delete`** modes.
-     - Click the **sliders icon** on any selected tool to attach **parameter conditions** (e.g. `amount <= 20`, `code contains my-worker`).
+     - Click the **sliders icon** on any selected tool to open the unified **Rules** drawer with **Parameter Limits** (e.g. `amount <= 20`, `code contains my-worker`) and **Workflow & Agent Dependencies** (prior-step requirements, cross-agent dependencies, or agent-status gates).
      - Toggle **`Auto`** (standing permission) vs. **`Review`** (`require_human_approval`) per tool.
    - **3. Files & Folders:** Click **`+ Add Folder`** (opens your native OS folder picker), expand any folder with **`+` / `−`**, and toggle **`Read` · `Edit` · `Delete`** and **`Auto` / `Review`** per folder or file. Sensitive files (`.env`, private keys) are automatically excluded from folder grants.
-   - **4. Codebases:** Choose **Local Codebase** (native folder picker) or **Cloud (GitHub)** (auto-connects via `gh` CLI or PAT), toggle granular codebase capabilities (`Read entire codebase`, `Edit existing`, `Create new`, `Delete`, `Open PRs`, `Push to default branch`, `CI/CD workflows`), set per-file **`Read` · `Edit` · `Delete`** and **`Auto` / `Review`** overrides, and click **`Discover Tables`** to extract SQL/Prisma/ORM tables and column scopes.
-   - **5. Review & Apply:** Review every staged grant (including `Auto` / `Review` mode updates and revocations when editing an existing agent) and file proposals into the Approval Queue. Flipping an existing active grant between `Auto` and `Review` records an immutable `supersedes` update on the RDF graph with timestamps.
-3. Manage everything from the three top-level tabs:
-   - **Approval Queue:** Approve proposals with a TTL (`15m`, `1h`, `24h`, or indefinite). Built-in SPARQL safety invariants (such as `no-lethal-trifecta`) automatically block unsafe combinations.
-   - **Agents (`By Agent` | `By Resource`):** Inspect every agent, open **`Review Permissions`**, **`+ Add Permissions`**, **`Make Inactive`** (revokes all active grants while preserving audit history), or **`Delete`** (permitted only when an agent has zero grants and zero audit logs).
-   - **Activity & History (`Agent Activity` | `Decisions` | `History & Time-Travel`):** Inspect per-agent runtime decisions, run OpenTelemetry trace coverage scans, look up decision IDs, and simulate `can_act()` at any historical timestamp.
+   - **4. Codebases & Terminal:** Choose **Local Codebase** (native folder picker) or **Cloud (GitHub)** (auto-connects via `gh` CLI or PAT), toggle granular codebase capabilities, set per-file overrides, click **`Discover Tables`** for SQL/Prisma/ORM column scopes, and select allowed **Terminal & Git Commands** (`infra/cmd/...`).
+   - **5. Grant Duration:** Assign individual expiry durations (`15m`, `1h`, `24h`, `7d`, `30d`, or `No expiry`) or bulk-apply to all staged permissions.
+   - **6. Review & Apply:** Review the grouped summary table, click **`Set Permissions`** to activate directly (or update existing grants immutably via `supersedes`), and copy ready-to-use connection snippets (MCP Proxy, Python Frameworks, Custom Python, SQL/Database, CLI/Polyglot).
+3. Manage everything from the five top-level tabs:
+   - **Approval Queue:** Live paused runtime requests triggered by `Review` permissions — click **Approve Once**, **Approve & Switch to Auto**, or **Deny** (recorded in both the run activity graph and the decision log).
+   - **Agents:** Inspect every agent, open **`Review Permissions`**, **`Make Inactive`** (revokes active grants while preserving audit history), or **`Delete`** (permitted only when an agent has zero grants and zero audit logs).
+   - **Permissions (`By Agent` | `By Resource`):** Tabular view of active permissions with inline `Auto` / `Review` toggling, disable/revoke, and **By Resource** inline **`+ Add Agent`**.
+   - **Activity & History (`Agent Activity` | `Decisions` | `History & Time-Travel` | `Live Runs`):** Inspect per-agent decisions, run OpenTelemetry trace coverage scans, simulate `can_act()` at any historical timestamp, and monitor active runs.
+   - **Errors:** Append-only log of SHACL structural blocks, SPARQL policy invariant blocks, and health-check warnings, with time-range filtering and on-demand **Run Health Check**.
 
 ---
 
@@ -293,6 +296,28 @@ Find tool calls that ran without an Agent RAC check:
 | **Active grants not used** | No decision in the trace window used this grant. | Click **Revoke** if the permission is no longer needed (for complete, unsampled traces). |
 
 The trace file is processed in memory and never stored.
+
+### Local Terminal & Git Enforcement (`rac exec`, `git-hooks`)
+
+Gate local shell or Git commands against `infra/cmd/...` grants (fail-closed against shell indirection like `eval`, `bash -c`, `$(...)`, and redirections):
+
+```bash
+# Run a command only if the agent is permitted
+rac exec --agent dev-assistant --store ./perm-store -- git commit -m "fix"
+
+# Or compile native Git pre-commit / pre-push hooks for a repository
+rac compile --agent dev-assistant --target git-hooks --store ./perm-store --out .git/hooks/pre-push
+```
+
+### Debugging, Health Checks & Read-Only Graph Inspector
+
+```bash
+# Run SHACL-aligned structural & referential health checks and inspect recent errors
+rac doctor --store ./perm-store
+
+# Open the read-only local RDF Graph Inspector alongside a running rac ui or agent
+rac inspect --store ./perm-store --port 8799
+```
 
 ---
 

@@ -669,7 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument(
         "--target",
         required=True,
-        choices=["postgres", "egress", "docker-mounts"],
+        choices=["postgres", "egress", "docker-mounts", "git-hooks"],
         help="Native enforcement target format.",
     )
     p_comp.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
@@ -690,6 +690,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--max-ttl", type=int, default=None, help="Maximum allowed signed grant TTL in seconds.")
     p_comp.add_argument("--revocation-watermark", default=None, help="External revocation watermark file path.")
     p_comp.set_defaults(func=_cmd_compile)
+
+    p_exec = subparsers.add_parser(
+        "exec",
+        help="Check a local terminal/Git command against Agent RAC and run it only if allowed.",
+    )
+    p_exec.add_argument("--agent", required=True, help="Agent identifier.")
+    p_exec.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_exec.add_argument("--run-id", default=None, help="Optional active run_id for step conditions & recording.")
+    p_exec.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --).")
+    p_exec.set_defaults(func=_cmd_exec)
+
+    p_doc = subparsers.add_parser(
+        "doctor",
+        help="Validate permission graph structure (SHACL shapes) and display recent validation errors.",
+    )
+    p_doc.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
+    p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    p_doc.add_argument(
+        "--record",
+        action="store_true",
+        help="Append any discovered audit violations into graph_errors.jsonl.",
+    )
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_insp = subparsers.add_parser(
+        "inspect",
+        help="Launch the read-only local RDF Graph Inspector for debugging the permission store.",
+    )
+    p_insp.add_argument(
+        "--store",
+        default=None,
+        help="Path to embedded Oxigraph store (defaults to PERMISSION_GRAPH_STORE_PATH or ./perm-store).",
+    )
+    p_insp.add_argument("--port", type=int, default=8799, help="Localhost port (default: 8799).")
+    p_insp.add_argument("--no-open", action="store_true", help="Do not open a browser tab automatically.")
+    p_insp.set_defaults(func=_cmd_inspect)
 
     return parser
 
@@ -770,6 +806,22 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .compiler import compile_policy
+    from .shell_guard import compile_git_hooks
+
+    if args.target == "git-hooks":
+        hooks = compile_git_hooks(args.agent, store_path=args.store)
+        if args.out:
+            out_dir = Path(args.out)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for name, content in hooks.items():
+                p = out_dir / name
+                p.write_text(content, encoding="utf-8")
+                p.chmod(0o755)
+            print(f"Wrote executable Git hooks ({', '.join(hooks)}) -> {out_dir}")
+        else:
+            for name, content in hooks.items():
+                sys.stdout.write(f"# === {name} ===\n{content}\n")
+        return 0
 
     try:
         graph = _open_graph(
@@ -800,6 +852,95 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(output)
     return 0
+
+
+def _cmd_exec(args: argparse.Namespace) -> int:
+    import shlex
+    import subprocess
+
+    from .shell_guard import check_shell_command
+
+    cmd_parts = list(args.command or [])
+    if cmd_parts and cmd_parts[0] == "--":
+        cmd_parts = cmd_parts[1:]
+    if not cmd_parts:
+        print("Error: supply a command after -- (e.g. rac exec --agent bot -- git status)", file=sys.stderr)
+        return 2
+    cmd_str = " ".join(shlex.quote(p) for p in cmd_parts) if len(cmd_parts) > 1 else cmd_parts[0]
+    agent_id = args.agent if args.agent.startswith("agent:") else f"agent:{args.agent}"
+    graph = _open_graph(args.store)
+    result = check_shell_command(graph, agent_id, cmd_str, run_id=args.run_id)
+    if result.decision == "deny":
+        print(f"DENY: {result.reason or result.failed_command}", file=sys.stderr)
+        return 1
+    if result.decision == "approval_required":
+        print(f"APPROVAL_REQUIRED: {result.reason or result.failed_command}", file=sys.stderr)
+        return 3
+    proc = subprocess.run(cmd_parts, check=False)
+    if args.run_id and result.commands:
+        outcome = "success" if proc.returncode == 0 else "error"
+        for c in result.commands:
+            try:
+                graph.activity.record_step(
+                    args.run_id,
+                    agent_id=agent_id,
+                    action="execute",
+                    resource=c.resource,
+                    outcome=outcome,
+                )
+            except Exception:
+                pass
+    return proc.returncode
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    graph = _open_graph(args.store)
+    violations = graph.audit_shapes(record_to_log=bool(args.record))
+    recent = graph.error_log.read(limit=50)
+    blocking = [v for v in violations if v.severity == "block"]
+    warnings = [v for v in violations if v.severity == "warn"]
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": len(blocking) == 0,
+                    "blocking_count": len(blocking),
+                    "warning_count": len(warnings),
+                    "violations": [v.model_dump() for v in violations],
+                    "recent_errors": recent,
+                },
+                indent=2,
+            )
+        )
+    else:
+        if not violations:
+            print("OK: All structural graph shape checks passed (0 blocking, 0 warnings).")
+        else:
+            print(
+                f"Graph health check: {len(blocking)} blocking, {len(warnings)} warning(s)."
+            )
+            for v in violations:
+                tag = "BLOCK" if v.severity == "block" else "WARN "
+                print(f"  [{tag}] {v.shape_id} ({v.focus_node}): {v.message}")
+        if recent:
+            print(f"\nRecent logged errors ({len(recent)}):")
+            for r in recent[:10]:
+                print(
+                    f"  {r.get('timestamp', '')} [{r.get('severity', 'block').upper()}] "
+                    f"{r.get('operation', '')}: {r.get('message', '')}"
+                )
+    return 1 if blocking else 0
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    from .debug.graph_inspector import serve_graph_inspector
+
+    store_path = args.store or os.getenv("PERMISSION_GRAPH_STORE_PATH") or "./perm-store"
+    return serve_graph_inspector(
+        store_path,
+        port=int(args.port),
+        open_browser=not bool(args.no_open),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

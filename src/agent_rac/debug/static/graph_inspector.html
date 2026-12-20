@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent RAC — Graph Inspector (Read-Only Debug Tool)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b1020; color: #e2e8f0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-bottom: 1px solid #1e293b; background: #0f172a; gap: 12px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .pill { font-size: 11px; padding: 3px 9px; border-radius: 999px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; cursor: pointer; white-space: nowrap; }
+    .pill.active { background: #4f46e5; border-color: #6366f1; color: #fff; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input { background: #0b1020; border: 1px solid #334155; color: #e2e8f0; border-radius: 6px; padding: 5px 10px; font-size: 12px; }
+    button { background: #1e293b; border: 1px solid #334155; color: #e2e8f0; border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+    button:hover { border-color: #6366f1; }
+    button.primary { background: #4f46e5; border-color: #6366f1; color: #fff; }
+    .bar { display: flex; gap: 6px; padding: 8px 16px; border-bottom: 1px solid #1e293b; background: #0d1426; overflow-x: auto; align-items: center; }
+    .main { flex: 1; display: flex; min-height: 0; }
+    .canvas-wrap { flex: 1; position: relative; min-width: 0; }
+    canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    .legend { position: absolute; bottom: 12px; left: 12px; right: 12px; max-width: fit-content; background: rgba(15,23,42,0.9); border: 1px solid #1e293b; border-radius: 8px; padding: 8px 12px; display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 4px; vertical-align: middle; }
+    .sidebar { width: 380px; border-left: 1px solid #1e293b; background: #0f172a; display: flex; flex-direction: column; overflow: hidden; }
+    .sidebar-hdr { padding: 10px 14px; border-bottom: 1px solid #1e293b; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .sidebar-body { flex: 1; overflow-y: auto; padding: 12px 14px; font-size: 12px; }
+    .prop-row { padding: 6px 0; border-bottom: 1px solid #1e293b; overflow-wrap: anywhere; word-break: break-word; }
+    .prop-k { color: #94a3b8; font-family: monospace; font-size: 11px; }
+    .prop-v { color: #e2e8f0; margin-top: 2px; font-family: monospace; font-size: 12px; }
+    .table-wrap { flex: 1; overflow: auto; padding: 12px 16px; display: none; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: monospace; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1e293b; vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }
+    th { color: #94a3b8; position: sticky; top: 0; background: #0f172a; }
+    @media (max-width: 820px) {
+      .main { flex-direction: column; }
+      .sidebar { width: 100%; height: 40vh; border-left: none; border-top: 1px solid #1e293b; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <strong>Agent RAC — Graph Inspector</strong>
+      <span class="pill" style="cursor:default;border-color:#334155;color:#94a3b8;">Read-Only Debug</span>
+      <span id="stats" style="font-size:12px;color:#94a3b8;">Loading...</span>
+    </div>
+    <div class="controls">
+      <input id="search" placeholder="Filter nodes or quads..." style="width:200px;" />
+      <button id="btn-view" class="primary">View: Graph</button>
+      <button id="btn-reset">Reset Zoom</button>
+      <button id="btn-refresh">Refresh Live Store</button>
+    </div>
+  </header>
+  <div class="bar" id="graph-pills"></div>
+  <div class="main">
+    <div class="canvas-wrap" id="canvas-wrap">
+      <canvas id="cv"></canvas>
+      <div class="legend">
+        <span><i class="dot" style="background:#8b5cf6"></i>Agent</span>
+        <span><i class="dot" style="background:#22c55e"></i>Grant (approved)</span>
+        <span><i class="dot" style="background:#f59e0b"></i>Grant (proposed) / Condition</span>
+        <span><i class="dot" style="background:#ef4444"></i>Grant (revoked/rejected)</span>
+        <span><i class="dot" style="background:#06b6d4"></i>Run / ActivityStep</span>
+        <span><i class="dot" style="background:#64748b"></i>Resource</span>
+      </div>
+    </div>
+    <div class="table-wrap" id="table-wrap">
+      <table>
+        <thead><tr><th>Named Graph</th><th>Subject</th><th>Predicate</th><th>Object</th></tr></thead>
+        <tbody id="quads-body"></tbody>
+      </table>
+    </div>
+    <aside class="sidebar">
+      <div class="sidebar-hdr">
+        <span id="insp-title">Node Inspector</span>
+        <span id="insp-kind" style="font-size:11px;color:#94a3b8;">Click any node</span>
+      </div>
+      <div class="sidebar-body" id="insp-body">
+        <p style="color:#94a3b8;line-height:1.5;">Click any node in the graph to inspect all of its RDF predicates, timestamps, signatures, conditions, and named-graph provenance.<br/><br/>Drag nodes to rearrange, scroll to zoom, drag background to pan.</p>
+      </div>
+    </aside>
+  </div>
+  <script>
+    const COLORS = {
+      'Agent': '#8b5cf6',
+      'Grant:approved': '#22c55e',
+      'Grant:proposed': '#f59e0b',
+      'Grant:revoked': '#ef4444',
+      'Grant:rejected': '#ef4444',
+      'Grant': '#3b82f6',
+      'StepCondition': '#eab308',
+      'AgentRun': '#06b6d4',
+      'ActivityStep': '#22d3ee',
+      'Resource': '#64748b',
+    };
+    let currentGraph = 'ALL';
+    let viewMode = 'graph';
+    let data = null;
+    let simNodes = [];
+    let simEdges = [];
+    let selectedNode = null;
+    let cam = { x: 0, y: 0, z: 1 };
+    let draggingNode = null;
+    let panning = false;
+    let lastMouse = { x: 0, y: 0 };
+
+    const cv = document.getElementById('cv');
+    const ctx = cv.getContext('2d');
+
+    function resize() {
+      const r = cv.parentElement.getBoundingClientRect();
+      cv.width = r.width * devicePixelRatio;
+      cv.height = r.height * devicePixelRatio;
+      ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+
+    async function loadData() {
+      const qs = currentGraph !== 'ALL' ? `?graph=${encodeURIComponent(currentGraph)}` : '';
+      const res = await fetch('/api/graph' + qs);
+      data = await res.json();
+      document.getElementById('stats').textContent = `${data.nodes.length} nodes · ${data.edges.length} edges · ${data.total_quads} quads`;
+      renderGraphPills();
+      buildSimulation();
+      renderQuadsTable();
+    }
+
+    function renderGraphPills() {
+      const box = document.getElementById('graph-pills');
+      const totalNodes = data.named_graphs.reduce((a, b) => a + b.nodes, 0);
+      const totalQuads = data.named_graphs.reduce((a, b) => a + b.quads, 0);
+      const pills = [{ iri: 'ALL', label: 'All Named Graphs', nodes: totalNodes, quads: totalQuads }, ...data.named_graphs];
+      box.innerHTML = pills.map(g => `<span class="pill ${currentGraph === g.iri ? 'active' : ''}" data-g="${g.iri.replace(/"/g, '&quot;')}" title="${g.nodes} nodes (${g.quads} RDF quads)">${g.label} (${g.nodes})</span>`).join('');
+      box.querySelectorAll('.pill').forEach(el => {
+        el.onclick = () => { currentGraph = el.dataset.g; loadData(); };
+      });
+    }
+
+    function buildSimulation() {
+      const q = document.getElementById('search').value.trim().toLowerCase();
+      const w = cv.parentElement.clientWidth || 800;
+      const h = cv.parentElement.clientHeight || 600;
+      const filteredNodes = data.nodes.filter(n => !q || n.id.toLowerCase().includes(q) || n.label.toLowerCase().includes(q) || n.kind.toLowerCase().includes(q));
+      const idSet = new Set(filteredNodes.map(n => n.id));
+      simNodes = filteredNodes.map((n, i) => {
+        const ang = (i / Math.max(1, filteredNodes.length)) * Math.PI * 2;
+        const rad = Math.min(w, h) * 0.32;
+        return { ...n, x: w / 2 + Math.cos(ang) * rad, y: h / 2 + Math.sin(ang) * rad, vx: 0, vy: 0 };
+      });
+      const byId = Object.fromEntries(simNodes.map(n => [n.id, n]));
+      simEdges = data.edges.filter(e => idSet.has(e.source) && idSet.has(e.target)).map(e => ({ ...e, s: byId[e.source], t: byId[e.target] }));
+    }
+
+    function stepSim() {
+      const n = simNodes.length;
+      for (let i = 0; i < n; i++) {
+        const a = simNodes[i];
+        for (let j = i + 1; j < n; j++) {
+          const b = simNodes[j];
+          let dx = a.x - b.x, dy = a.y - b.y;
+          let d2 = dx * dx + dy * dy + 0.01;
+          let f = 2600 / d2;
+          let d = Math.sqrt(d2);
+          let fx = (dx / d) * f, fy = (dy / d) * f;
+          a.vx += fx; a.vy += fy;
+          b.vx -= fx; b.vy -= fy;
+        }
+      }
+      for (const e of simEdges) {
+        let dx = e.t.x - e.s.x, dy = e.t.y - e.s.y;
+        let d = Math.sqrt(dx * dx + dy * dy) + 0.01;
+        let f = (d - 110) * 0.03;
+        let fx = (dx / d) * f, fy = (dy / d) * f;
+        e.s.vx += fx; e.s.vy += fy;
+        e.t.vx -= fx; e.t.vy -= fy;
+      }
+      const cx = (cv.parentElement.clientWidth || 800) / 2;
+      const cy = (cv.parentElement.clientHeight || 600) / 2;
+      for (const nd of simNodes) {
+        if (nd === draggingNode) { nd.vx = 0; nd.vy = 0; continue; }
+        nd.vx += (cx - nd.x) * 0.002;
+        nd.vy += (cy - nd.y) * 0.002;
+        nd.vx *= 0.84; nd.vy *= 0.84;
+        nd.x += nd.vx; nd.y += nd.vy;
+      }
+    }
+
+    function draw() {
+      if (viewMode === 'graph') {
+        stepSim();
+        const w = cv.parentElement.clientWidth || 800;
+        const h = cv.parentElement.clientHeight || 600;
+        ctx.clearRect(0, 0, w, h);
+        ctx.save();
+        ctx.translate(cam.x, cam.y);
+        ctx.scale(cam.z, cam.z);
+
+        ctx.strokeStyle = 'rgba(148,163,184,0.28)';
+        ctx.lineWidth = 1.2 / cam.z;
+        for (const e of simEdges) {
+          ctx.beginPath();
+          ctx.moveTo(e.s.x, e.s.y);
+          ctx.lineTo(e.t.x, e.t.y);
+          ctx.stroke();
+          const mx = (e.s.x + e.t.x) / 2, my = (e.s.y + e.t.y) / 2;
+          if (cam.z > 0.7) {
+            ctx.fillStyle = 'rgba(148,163,184,0.65)';
+            ctx.font = `${10 / cam.z}px monospace`;
+            ctx.fillText(e.label.split('/').pop(), mx + 3, my - 3);
+          }
+        }
+
+        for (const nd of simNodes) {
+          const r = nd.kind === 'Agent' ? 12 : (nd.kind.startsWith('Grant') ? 9 : 8);
+          ctx.beginPath();
+          ctx.arc(nd.x, nd.y, r, 0, Math.PI * 2);
+          ctx.fillStyle = COLORS[nd.kind] || '#64748b';
+          ctx.fill();
+          if (selectedNode && selectedNode.id === nd.id) {
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 2.5 / cam.z;
+            ctx.stroke();
+          }
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = `${11 / cam.z}px sans-serif`;
+          const shortLbl = nd.label.length > 34 ? nd.label.slice(0, 32) + '…' : nd.label;
+          ctx.fillText(shortLbl, nd.x + r + 4, nd.y + 4);
+        }
+        ctx.restore();
+      }
+      requestAnimationFrame(draw);
+    }
+
+    function toWorld(ev) {
+      const r = cv.getBoundingClientRect();
+      return { x: (ev.clientX - r.left - cam.x) / cam.z, y: (ev.clientY - r.top - cam.y) / cam.z };
+    }
+
+    cv.addEventListener('mousedown', ev => {
+      const p = toWorld(ev);
+      lastMouse = { x: ev.clientX, y: ev.clientY };
+      const hit = simNodes.find(n => Math.hypot(n.x - p.x, n.y - p.y) < 15 / cam.z);
+      if (hit) {
+        draggingNode = hit;
+        selectedNode = hit;
+        showInspector(hit);
+      } else {
+        panning = true;
+      }
+    });
+    window.addEventListener('mousemove', ev => {
+      if (draggingNode) {
+        const p = toWorld(ev);
+        draggingNode.x = p.x; draggingNode.y = p.y;
+      } else if (panning) {
+        cam.x += ev.clientX - lastMouse.x;
+        cam.y += ev.clientY - lastMouse.y;
+        lastMouse = { x: ev.clientX, y: ev.clientY };
+      }
+    });
+    window.addEventListener('mouseup', () => { draggingNode = null; panning = false; });
+    cv.addEventListener('wheel', ev => {
+      ev.preventDefault();
+      const factor = ev.deltaY < 0 ? 1.12 : 0.9;
+      cam.z = Math.max(0.25, Math.min(3.5, cam.z * factor));
+    }, { passive: false });
+
+    function showInspector(nd) {
+      document.getElementById('insp-title').textContent = nd.label;
+      document.getElementById('insp-kind').textContent = nd.kind;
+      const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const propsHtml = (nd.props || []).map(p => `
+        <div class="prop-row">
+          <div class="prop-k">${esc(p.predicate)} <span style="color:#475569;">[${esc(p.graph)}]</span></div>
+          <div class="prop-v">${esc(p.object)}</div>
+        </div>
+      `).join('');
+      document.getElementById('insp-body').innerHTML = `<div class="prop-row"><div class="prop-k">IRI / ID</div><div class="prop-v">${esc(nd.id)}</div></div>${propsHtml || '<p style="color:#94a3b8;margin-top:8px;">Referenced node (no outgoing properties).</p>'}`;
+    }
+
+    function renderQuadsTable() {
+      const q = document.getElementById('search').value.trim().toLowerCase();
+      const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const rows = (data.quads || []).filter(r => !q || r.s_label.toLowerCase().includes(q) || r.p_label.toLowerCase().includes(q) || r.o_label.toLowerCase().includes(q) || r.g_label.toLowerCase().includes(q));
+      document.getElementById('quads-body').innerHTML = rows.map(r => `<tr><td>${esc(r.g_label)}</td><td>${esc(r.s_label)}</td><td>${esc(r.p_label)}</td><td>${esc(r.o_label)}</td></tr>`).join('');
+    }
+
+    document.getElementById('btn-view').onclick = () => {
+      viewMode = viewMode === 'graph' ? 'table' : 'graph';
+      document.getElementById('btn-view').textContent = viewMode === 'graph' ? 'View: Graph' : 'View: Raw Quads';
+      document.getElementById('canvas-wrap').style.display = viewMode === 'graph' ? 'block' : 'none';
+      document.getElementById('table-wrap').style.display = viewMode === 'table' ? 'block' : 'none';
+    };
+    document.getElementById('btn-reset').onclick = () => { cam = { x: 0, y: 0, z: 1 }; };
+    document.getElementById('btn-refresh').onclick = loadData;
+    document.getElementById('search').oninput = () => { buildSimulation(); renderQuadsTable(); };
+
+    resize();
+    loadData();
+    draw();
+  </script>
+</body>
+</html>

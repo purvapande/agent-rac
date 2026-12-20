@@ -5,6 +5,21 @@ All notable changes to **Agent RAC** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-20
+
+### Added
+- **Local Terminal & Git Command Controls (`agent_rac.shell_guard`, `rac exec`, `rac compile --target git-hooks`)**: Fail-closed shell command parser normalizing commands to `infra/cmd/<binary>[/<subcommand>]` with structured argument extraction (`branch`, `force`, `no_verify`, `host`, `package`), blocking shell indirection (`eval`, `bash -c`, `$(...)`, redirections), plus a Terminal & Git Commands picker in the Local UI.
+- **Cross-Agent & Agent-Status Conditional Permissions**: `StepCondition` now supports `source_agent` and `kind="agent_status"` (`active`, `inactive`, `has_active_run`, `no_active_run`), configured in a unified 2-tab **Rules** drawer (`Parameter Limits` | `Workflow & Agent Dependencies`) in `rac ui` and preserved/signed across `edit_and_supersede_grant`.
+- **Live Runtime Approval Queue**: Approval Queue in `rac ui` now displays live paused `Review` (`require_human_approval`) runtime requests with **Approve Once** (non-replayable single call), **Approve & Switch to Auto** (immutable supersede), and **Deny** — logged directly to both the run activity graph and the hash-chained decision log.
+- **Per-Agent Data-Leak Protection**: Moved `dynamic-no-lethal-trifecta` enforcement into each agent's configuration (`data_leak_protection`), evaluated per-agent during `explain_access()`.
+- **SHACL-Aligned Structural Validation & Immutable Error Log (`agent_rac.shapes`, `shapes.ttl`, `rac doctor`)**: Pre-commit structural validation prevents malformed quads from landing on Oxigraph; persistent append-only `graph_errors.jsonl` captures SHACL shape blocks, SPARQL policy invariant blocks, and health-check warnings, surfaced in `rac doctor` and the new **Errors** tab in `rac ui` with time-range filtering.
+- **Read-Only Local RDF Graph Inspector (`agent_rac.debug`, `rac inspect`)**: Built-in localhost read-only (`pyoxigraph.Store.read_only`) interactive graph & raw-quads debugger for inspecting live permission stores without taking a write lock.
+
+### Changed & Fixed
+- **Unified 6-Step Local UI Flow & Navigation**: Added dedicated **Grant Duration** and **Review & Apply** steps (`Set Permissions` activates directly, with collapsed 5-mode connection snippets), separated **Agents** and **Permissions** (`By Agent` | `By Resource` with inline `+ Add Agent`), added clickable KPI cards, removed the `Why?` column in favor of clickable decision rows, and made all views and tables responsive for mobile viewports.
+- **Canonical RDF IRI Topology**: Grants, onboarding sessions, cross-agent step conditions, runs, and activity steps now emit canonical IRI links (`subjectNode`, `resourceNode`, `agentNode`, `sourceAgentNode`), resolving wildcard folder grants (`/*`, `/**`) to their owning directory node and removing unused legacy RBAC seed triples from `initial_graph.ttl`.
+- **Live Waiting-Age Ticker**: Pending runtime approvals in the Approval Queue now update their waiting age automatically every 15 seconds.
+
 ## [0.6.1] - 2026-12-16
 
 Initial developer preview release of **Agent RAC** — default-deny, auditable access control for AI agents.

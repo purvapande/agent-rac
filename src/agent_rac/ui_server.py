@@ -26,16 +26,16 @@ import secrets
 import threading
 import time
 import webbrowser
-from datetime import datetime
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .data_scope import DATA_SCOPE_INVALID, DataScope, coerce_data_scope, describe_permission
-from .exceptions import PermissionInvariantViolation
+from .exceptions import GraphShapeViolationError, PermissionInvariantViolation
 from .grants import DataScopeError, GrantNode, ProposalRefusedError, proposer_for
 from .graph import PermissionGraph
 from .onboarding import (
@@ -54,12 +54,13 @@ _INDEX_HTML = _STATIC_DIR / "index.html"
 _DECISION_RE = re.compile(r"^/api/decisions/(dec_[A-Za-z0-9]{1,64})$")
 _GRANT_ACTION_RE = re.compile(r"^/api/grants/([^/]+)/(approve|reject|revoke|supersede|lineage)$")
 _RUN_ACTION_RE = re.compile(r"^/api/runs/([^/]+)/(steps|check|end)$")
+_RUNTIME_APPROVAL_RE = re.compile(r"^/api/approvals/([^/]+)/([^/]+)/(approve|deny)$")
 _RUNTIME_INV_RE = re.compile(r"^/api/runtime-invariants/([^/]+)$")
 _SESSION_COOKIE = "rac_session"
 _MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
 _TELEMETRY_SCAN_PATH = "/api/telemetry/scan"
 _AGENT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
-_PROFILE_INPUT_FIELDS = ("display_name", "purpose", "owner", "runtime")
+_PROFILE_INPUT_FIELDS = ("display_name", "purpose", "owner", "runtime", "data_leak_protection")
 _RUNTIMES = ("mcp", "python", "both")
 _DEFAULT_SESSION_TTL_SECONDS = 8 * 3600
 _DEFAULT_MAX_SESSIONS = 64
@@ -79,18 +80,24 @@ def _describe_step_conditions(conds: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for c in conds:
         kind = c.get("kind")
+        who = c.get("source_agent")
+        who_prefix = f"{who} " if who and who != "self" else ("this agent " if who == "self" else "")
         if kind == "requires_step":
             parts.append(
-                f"requires {c.get('action') or '*'} {c.get('resource') or '*'} ({c.get('outcome') or 'success'})"
+                f"requires {who_prefix}{c.get('action') or '*'} {c.get('resource') or '*'} ({c.get('outcome') or 'success'})"
             )
         elif kind == "forbids_prior_step":
             target = c.get("resource") or (
                 f"sensitivity>={c.get('min_sensitivity')}" if c.get("min_sensitivity") else "*"
             )
-            parts.append(f"forbids prior {c.get('action') or '*'} {target}")
+            parts.append(f"forbids prior {who_prefix}{c.get('action') or '*'} {target}")
         elif kind == "result_binding":
             parts.append(
-                f"{c.get('bind_param')} {c.get('op')} prior({c.get('action') or '*'} {c.get('resource') or '*'}).{c.get('result_field')}"
+                f"{c.get('bind_param')} {c.get('op')} prior({who_prefix}{c.get('action') or '*'} {c.get('resource') or '*'}).{c.get('result_field')}"
+            )
+        elif kind == "agent_status":
+            parts.append(
+                f"requires {c.get('source_agent') or '?'} status = {c.get('expected_status') or 'active'}"
             )
     return " AND ".join(parts)
 
@@ -787,6 +794,19 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"grants": [_serialize_grant(g) for g in grants]})
                     return
 
+                if path == "/api/approvals/pending":
+                    self._send_json({"requests": state.graph.activity.list_pending_approvals()})
+                    return
+
+                if path == "/api/errors":
+                    limit = int((qs.get("limit") or ["200"])[0])
+                    sev = (qs.get("severity") or [None])[0]
+                    cat = (qs.get("category") or [None])[0]
+                    errors = state.graph.error_log.read(limit=limit, severity=sev, category=cat)
+                    summary = state.graph.error_log.summary()
+                    self._send_json({"errors": errors, **summary})
+                    return
+
                 if path == "/api/runs":
                     from .invariants import RUNTIME_INVARIANTS
 
@@ -810,6 +830,12 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         for sp in RUNTIME_INVARIANTS.list()
                     ]
                     self._send_json({"runs": runs_out, "runtime_invariants": invs_out})
+                    return
+
+                if path == "/api/onboarding/terminal-commands":
+                    from .shell_guard import TERMINAL_COMMAND_CATALOG
+
+                    self._send_json({"groups": TERMINAL_COMMAND_CATALOG})
                     return
 
                 if path == "/api/onboarding/catalog":
@@ -855,6 +881,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 )
             except Exception:  # noqa: BLE001  # pragma: no cover - defensive fallback
+                logger.exception("Unhandled error in POST %s", path)
                 self._send_json(
                     {"detail": "Internal server error", "code": "internal_error"},
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -870,6 +897,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
 
             parsed = urlparse(self.path)
             path = parsed.path
+            body: dict[str, Any] = {}
 
             try:
                 # The telemetry scan takes the raw trace file as its body; read it later,
@@ -922,6 +950,29 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     ) as proposer:
                         node = self._propose_from_form(body, proposer)
                     self._send_json(_serialize_grant(node), HTTPStatus.CREATED)
+                    return
+
+                ra_match = _RUNTIME_APPROVAL_RE.match(path)
+                if ra_match is not None:
+                    run_id = unquote(ra_match.group(1))
+                    step_id = unquote(ra_match.group(2))
+                    op = ra_match.group(3)
+                    if op == "approve":
+                        out = state.graph.approve_runtime_request(
+                            run_id,
+                            step_id,
+                            approver_id=state.approver_id,
+                            switch_to_auto=bool(body.get("switch_to_auto")),
+                            signer=state.approval_signer,
+                        )
+                    else:
+                        out = state.graph.deny_runtime_request(
+                            run_id,
+                            step_id,
+                            approver_id=state.approver_id,
+                            reason=str(body.get("reason") or ""),
+                        )
+                    self._send_json(out)
                     return
 
                 if path == "/api/runs/start":
@@ -1017,6 +1068,13 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         msg = f"runtime must be one of {', '.join(_RUNTIMES)}"
                         raise ValueError(msg)
                     fields = {f: body.get(f) for f in _PROFILE_INPUT_FIELDS if f in body}
+                    if "data_leak_protection" in fields:
+                        v = fields["data_leak_protection"]
+                        fields["data_leak_protection"] = (
+                            "true"
+                            if v is True or str(v or "").strip().lower() == "true"
+                            else "false"
+                        )
                     fields["runtime"] = runtime
                     sr = self._effective_scan_root()
                     if sr is not None:
@@ -1837,9 +1895,27 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             signer=state.approval_signer,
                             acknowledge_recommendation=acknowledged,
                             data_scope=_scope_from_body(body),
+                            param_constraints=body["param_constraints"] if "param_constraints" in body else None,
+                            step_conditions=body["step_conditions"] if "step_conditions" in body else None,
                         )
                         self._send_json(_serialize_grant(node))
                         return
+
+                if path == "/api/errors/audit":
+                    record_to_log = bool(body.get("record", True))
+                    violations = state.graph.audit_shapes(record_to_log=record_to_log)
+                    blocking = [v for v in violations if v.severity == "block"]
+                    warnings = [v for v in violations if v.severity == "warn"]
+                    self._send_json(
+                        {
+                            "ok": len(blocking) == 0,
+                            "blocking_count": len(blocking),
+                            "warning_count": len(warnings),
+                            "violations": [v.model_dump() for v in violations],
+                            "checked_at": datetime.now(UTC).isoformat(),
+                        }
+                    )
+                    return
 
                 self._send_json({"detail": f"Not found: {path}"}, HTTPStatus.NOT_FOUND)
             except KeyError as exc:
@@ -1848,7 +1924,26 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 )
             except LookupError as exc:
                 self._send_json({"detail": str(exc)}, HTTPStatus.NOT_FOUND)
+            except GraphShapeViolationError as exc:
+                self._send_json(
+                    {
+                        "detail": str(exc),
+                        "code": "shape_violation",
+                        "violations": [v.model_dump() for v in exc.violations],
+                    },
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                )
             except PermissionInvariantViolation as exc:
+                state.graph.error_log.record_error(
+                    shape_id="PolicyInvariant",
+                    message=str(exc),
+                    operation=path,
+                    focus_node=str(body.get("agent_id") or body.get("subject") or body.get("resource") or "")
+                    if isinstance(body, dict)
+                    else "",
+                    severity="block",
+                    category="permission",
+                )
                 self._send_json(
                     {"detail": str(exc), "code": "invariant_violation"}, HTTPStatus.CONFLICT
                 )
@@ -1869,6 +1964,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 )
             except Exception:  # noqa: BLE001  # pragma: no cover - defensive fallback
+                logger.exception("Unhandled error in POST %s", path)
                 self._send_json(
                     {"detail": "Internal server error", "code": "internal_error"},
                     HTTPStatus.INTERNAL_SERVER_ERROR,

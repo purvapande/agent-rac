@@ -1,0 +1,112 @@
+# W3C SHACL structural shapes for Agent RAC permission, onboarding, and activity graphs.
+# Enforced natively at write time and via `rac doctor` by agent_rac.shapes.
+
+@prefix sh:    <http://www.w3.org/ns/shacl#> .
+@prefix xsd:   <http://www.w3.org/2001/XMLSchema#> .
+@prefix rac:   <urn:agent-rac/> .
+@prefix gp:    <urn:agent-rac/grant/prop/> .
+@prefix onb:   <urn:agent-rac/config/onboarding/> .
+@prefix act:   <urn:agent-rac/activity/prop/> .
+@prefix run:   <urn:agent-rac/run/prop/> .
+@prefix sc:    <urn:agent-rac/stepCondition/prop/> .
+
+rac:GrantShape
+    a sh:NodeShape ;
+    sh:targetClass rac:Grant ;
+    sh:property [
+        sh:path gp:subject ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path gp:action ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path gp:resource ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path gp:resourceNode ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:pattern "^urn:agent-rac/resource/(?!.*(/%2A|/%2A%2A)$).+" ;
+    ] ;
+    sh:property [
+        sh:path gp:status ;
+        sh:minCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path gp:proposedBy ;
+        sh:minCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path gp:proposedAt ;
+        sh:minCount 1 ;
+        sh:datatype xsd:dateTime ;
+    ] .
+
+rac:OnboardingSessionShape
+    a sh:NodeShape ;
+    sh:targetSubjectsOf onb:id ;
+    sh:property [
+        sh:path onb:scope ;
+        sh:minCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path onb:agentNode ;
+        sh:minCount 1 ;
+        sh:nodeKind sh:IRI ;
+    ] ;
+    sh:property [
+        sh:path onb:createdAt ;
+        sh:minCount 1 ;
+        sh:datatype xsd:dateTime ;
+    ] ;
+    sh:property [
+        sh:path onb:expiresAt ;
+        sh:minCount 1 ;
+        sh:datatype xsd:dateTime ;
+    ] .
+
+rac:ActivityRunShape
+    a sh:NodeShape ;
+    sh:targetSubjectsOf run:runId ;
+    sh:property [
+        sh:path run:agent ;
+        sh:minCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path run:agentNode ;
+        sh:minCount 1 ;
+        sh:nodeKind sh:IRI ;
+    ] .
+
+rac:ActivityStepShape
+    a sh:NodeShape ;
+    sh:targetSubjectsOf act:stepId ;
+    sh:property [
+        sh:path act:runId ;
+        sh:minCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path act:agent ;
+        sh:minCount 1 ;
+        sh:datatype xsd:string ;
+    ] ;
+    sh:property [
+        sh:path act:agentNode ;
+        sh:minCount 1 ;
+        sh:nodeKind sh:IRI ;
+    ] .

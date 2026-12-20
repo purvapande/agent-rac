@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote as _url_quote
 
 import pyoxigraph
 from pydantic import BaseModel, Field
@@ -56,8 +57,32 @@ _XSD_DATETIME = pyoxigraph.NamedNode("http://www.w3.org/2001/XMLSchema#dateTime"
 
 # Grant node property IRIs
 P_SUBJECT = f"{_GP}/subject"
+P_SUBJECT_NODE = f"{_GP}/subjectNode"
 P_ACTION = f"{_GP}/action"
 P_RESOURCE = f"{_GP}/resource"
+P_RESOURCE_NODE = f"{_GP}/resourceNode"
+
+
+def _agent_node_iri(subject: str) -> str | None:
+    """Return canonical ``urn:agent-rac/agent/<slug>`` IRI for an agent subject."""
+    if not subject.startswith("agent:"):
+        return None
+    slug = _url_quote(subject.removeprefix("agent:"), safe="@-._~")
+    return f"{_BASE}/agent/{slug}"
+
+
+def _resource_node_iri(resource: str) -> str:
+    """Return canonical ``urn:agent-rac/resource/<key>`` IRI for any resource.
+
+    Wildcard folder patterns ending in ``/*`` or ``/**`` resolve to their
+    owning directory resource node so folder grants link directly to the
+    registered directory node instead of creating a duplicate ``%2A`` node.
+    """
+    base = resource
+    while base.endswith("/**") or base.endswith("/*"):
+        base = base.rsplit("/", 1)[0]
+    key = _url_quote(base, safe="/:@-._~")
+    return f"{_BASE}/resource/{key}"
 P_STATUS = f"{_GP}/status"
 P_EFFECTIVE_FROM = f"{_GP}/effectiveFrom"
 P_EFFECTIVE_UNTIL = f"{_GP}/effectiveUntil"
@@ -145,6 +170,7 @@ PROPOSAL_ONBOARDING_RUN_REQUIRED = "ONBOARDING_RUN_REQUIRED"
 _ONB_SESSION_NS = f"{_BASE}/config/onboarding/"
 P_ONB_ID = f"{_BASE}/config/onboarding/id"
 P_ONB_SCOPE = f"{_BASE}/config/onboarding/scope"
+P_ONB_AGENT_NODE = f"{_BASE}/config/onboarding/agentNode"
 P_ONB_CREATED_AT = f"{_BASE}/config/onboarding/createdAt"
 P_ONB_CREATED_BY = f"{_BASE}/config/onboarding/createdBy"
 P_ONB_EXPIRES_AT = f"{_BASE}/config/onboarding/expiresAt"
@@ -1284,8 +1310,26 @@ class GrantStore:
                 g_node, pyoxigraph.NamedNode(_RDF_TYPE), pyoxigraph.NamedNode(_GRANT_CLASS), graph_node
             ),
             pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_SUBJECT), _lit(norm_subject), graph_node),
+            *(
+                [
+                    pyoxigraph.Quad(
+                        g_node,
+                        pyoxigraph.NamedNode(P_SUBJECT_NODE),
+                        pyoxigraph.NamedNode(agent_iri),
+                        graph_node,
+                    )
+                ]
+                if (agent_iri := _agent_node_iri(norm_subject)) is not None
+                else []
+            ),
             pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_ACTION), _lit(norm_action), graph_node),
             pyoxigraph.Quad(g_node, pyoxigraph.NamedNode(P_RESOURCE), _lit(norm_resource), graph_node),
+            pyoxigraph.Quad(
+                g_node,
+                pyoxigraph.NamedNode(P_RESOURCE_NODE),
+                pyoxigraph.NamedNode(_resource_node_iri(norm_resource)),
+                graph_node,
+            ),
             pyoxigraph.Quad(
                 g_node, pyoxigraph.NamedNode(P_STATUS), _lit(GrantStatus.PROPOSED.value), graph_node
             ),
@@ -1403,6 +1447,13 @@ class GrantStore:
             if sc_list:
                 quads.extend(step_condition_quads(grant_id, sc_list, graph_node))
 
+        from .shapes import validate_grant_quads
+
+        validate_grant_quads(
+            [q for q in quads if q.subject == g_node],
+            operation="propose_grant",
+            error_log=getattr(self._graph, "error_log", None),
+        )
         self._add_quads_atomic(quads, check_invariants=False)
         from .hierarchy import materialize_resource_hierarchy
 
@@ -1497,14 +1548,31 @@ class GrantStore:
         )
         cfg = pyoxigraph.NamedNode(CONFIG_GRAPH_IRI)
         node = pyoxigraph.NamedNode(_ONB_SESSION_NS + hexid)
-        for pred, val in (
-            (P_ONB_ID, _lit(sess.agent_id)),
-            (P_ONB_SCOPE, _lit(scope)),
-            (P_ONB_CREATED_AT, _dt_lit(now)),
-            (P_ONB_CREATED_BY, _lit(sess.created_by)),
-            (P_ONB_EXPIRES_AT, _dt_lit(sess.expires_at)),
-        ):
-            self._store.add(pyoxigraph.Quad(node, pyoxigraph.NamedNode(pred), val, cfg))
+        agent_iri = _agent_node_iri(scope)
+        onb_quads = [
+            pyoxigraph.Quad(node, pyoxigraph.NamedNode(pred), val, cfg)
+            for pred, val in (
+                (P_ONB_ID, _lit(sess.agent_id)),
+                (P_ONB_SCOPE, _lit(scope)),
+                *(
+                    [(P_ONB_AGENT_NODE, pyoxigraph.NamedNode(agent_iri))]
+                    if agent_iri is not None
+                    else []
+                ),
+                (P_ONB_CREATED_AT, _dt_lit(now)),
+                (P_ONB_CREATED_BY, _lit(sess.created_by)),
+                (P_ONB_EXPIRES_AT, _dt_lit(sess.expires_at)),
+            )
+        ]
+        from .shapes import validate_onboarding_session_quads
+
+        validate_onboarding_session_quads(
+            onb_quads,
+            operation="start_onboarding_session",
+            error_log=getattr(self._graph, "error_log", None),
+        )
+        for q in onb_quads:
+            self._store.add(q)
         log = getattr(self._graph, "decision_log", None)
         if log is not None:
             log.write(
@@ -2010,6 +2078,8 @@ class GrantStore:
         sensitivity: SensitivityLevel | str | None = None,
         execution_mode: ExecutionMode | str | None = None,
         data_scope: DataScope | dict[str, Any] | str | None = None,
+        param_constraints: Any = None,
+        step_conditions: Any = None,
         at: datetime | None = None,
         signer: Any = None,
         acknowledge_recommendation: bool = False,
@@ -2188,11 +2258,29 @@ class GrantStore:
                 pyoxigraph.Quad(
                     new_node, pyoxigraph.NamedNode(P_SUBJECT), _lit(existing.subject), graph_node
                 ),
+                *(
+                    [
+                        pyoxigraph.Quad(
+                            new_node,
+                            pyoxigraph.NamedNode(P_SUBJECT_NODE),
+                            pyoxigraph.NamedNode(agent_iri),
+                            graph_node,
+                        )
+                    ]
+                    if (agent_iri := _agent_node_iri(existing.subject)) is not None
+                    else []
+                ),
                 pyoxigraph.Quad(
                     new_node, pyoxigraph.NamedNode(P_ACTION), _lit(new_action), graph_node
                 ),
                 pyoxigraph.Quad(
                     new_node, pyoxigraph.NamedNode(P_RESOURCE), _lit(new_resource), graph_node
+                ),
+                pyoxigraph.Quad(
+                    new_node,
+                    pyoxigraph.NamedNode(P_RESOURCE_NODE),
+                    pyoxigraph.NamedNode(_resource_node_iri(new_resource)),
+                    graph_node,
                 ),
                 pyoxigraph.Quad(
                     new_node,
@@ -2271,6 +2359,37 @@ class GrantStore:
                     graph_node,
                 )
             )
+        eff_param_constraints = (
+            existing.param_constraints if param_constraints is None else param_constraints
+        )
+        if eff_param_constraints:
+            from .param_constraints import coerce_param_constraints, constraints_to_json
+
+            pc_list = coerce_param_constraints(eff_param_constraints)
+            if pc_list:
+                quads.append(
+                    pyoxigraph.Quad(
+                        new_node,
+                        pyoxigraph.NamedNode(P_PARAM_CONSTRAINTS),
+                        _lit(constraints_to_json(pc_list)),
+                        graph_node,
+                    )
+                )
+        eff_step_conditions = (
+            existing.step_conditions if step_conditions is None else step_conditions
+        )
+        sc_canon: str | None = None
+        if eff_step_conditions:
+            from .activity import (
+                canonical_step_conditions_json,
+                coerce_step_conditions,
+                step_condition_quads,
+            )
+
+            sc_list = coerce_step_conditions(eff_step_conditions)
+            if sc_list:
+                quads.extend(step_condition_quads(new_id, sc_list, graph_node))
+                sc_canon = canonical_step_conditions_json(sc_list)
         quads.append(
             pyoxigraph.Quad(
                 new_node,
@@ -2305,6 +2424,7 @@ class GrantStore:
                 store_id=self._graph.store_id,
                 execution_mode=new_exec_mode.value,
                 data_scope=new_scope.to_json() if new_scope is not None else None,
+                step_conditions=sc_canon,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -2323,6 +2443,13 @@ class GrantStore:
                     ),
                 ]
             )
+        from .shapes import validate_grant_quads
+
+        validate_grant_quads(
+            [q for q in quads if q.subject == new_node],
+            operation="edit_and_supersede_grant",
+            error_log=getattr(self._graph, "error_log", None),
+        )
         self._add_quads_atomic(quads, check_invariants=True)
         self._materialize_approved_resource(new_resource, signed=eff_signer is not None)
         if existing.status == GrantStatus.APPROVED and eff_signer is not None:
@@ -2632,15 +2759,23 @@ class GrantStore:
                 dl.RULE_CONTROL_PLANE_PROTECTED,
                 f"Agents cannot {action.value} protected control-plane resource {clean_res}",
             )
-        # Org-wide dynamic runtime invariants over the active run's ephemeral activity graph.
+        # Dynamic runtime invariants over the active run's ephemeral activity graph.
         if run_id is not None and not _is_human_subject(norm_subject):
+            eff_rt_overrides = set(getattr(self._graph, "_enabled_runtime_invariants", None) or ())
+            if norm_subject.startswith("agent:"):
+                try:
+                    prof = self._graph.get_agent_profile(norm_subject)
+                    if str(prof.get("data_leak_protection") or "").lower() == "true":
+                        eff_rt_overrides.add("dynamic-no-lethal-trifecta")
+                except Exception:
+                    pass
             ok_rt, rt_violation = RUNTIME_INVARIANTS.evaluate(
                 self._store,
                 run_id=run_id,
                 agent_id=norm_subject,
                 action=action.value,
                 resource=clean_res,
-                enabled_overrides=getattr(self._graph, "_enabled_runtime_invariants", None),
+                enabled_overrides=eff_rt_overrides,
             )
             if not ok_rt:
                 return stop(
@@ -2765,6 +2900,27 @@ class GrantStore:
                 CandidateOutcome(code=dl.CAND_NO_GRANTS, detail="Subject holds no candidate grant")
             )
         decision = "approval_required" if saw_approval_required else ("allow" if saw_allow else "deny")
+        if decision == "approval_required" and run_id is not None:
+            approved_step = self._graph.activity.consume_one_time_approval(
+                run_id,
+                agent_id=norm_subject,
+                action=action.value,
+                resource=clean_res,
+                at=t,
+            )
+            if approved_step is not None:
+                return SubjectDecision(
+                    subject=norm_subject,
+                    decision="allow",
+                    rule="ONE_TIME_HUMAN_APPROVAL",
+                    rule_detail=(
+                        f"Approved once by {approved_step.approved_by} at "
+                        f"{approved_step.approved_at.isoformat() if approved_step.approved_at else '-'} "
+                        f"(step {approved_step.step_id})"
+                    ),
+                    candidates=candidates,
+                    matched_grants=matched,
+                )
         return SubjectDecision(
             subject=norm_subject,
             decision=decision,

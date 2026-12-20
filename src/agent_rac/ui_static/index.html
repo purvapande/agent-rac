@@ -112,7 +112,10 @@
       border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: 14px 16px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
     }
+    .stat-card:hover { border-color: var(--accent); background: rgba(99, 102, 241, 0.08); }
     .stat-card .label { font-size: 12px; color: var(--muted); }
     .stat-card .val { font-size: 24px; font-weight: 700; margin-top: 2px; }
 
@@ -356,6 +359,104 @@
     }
     .mode-pill.mode-auto { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.5); color: #34d399; }
     .mode-pill.mode-review { background: rgba(245, 158, 11, 0.2); border-color: rgba(245, 158, 11, 0.75); color: #fcd34d; }
+
+    /* Responsive & overflow-safe layout (desktop + mobile) */
+    html, body { max-width: 100%; overflow-x: hidden; }
+    main { width: 100%; overflow-x: hidden; }
+    .card, .grant-item, .dir-row, .modal, .banner {
+      max-width: 100%;
+    }
+    .grant-item, .modal, .banner, #dec-detail, #act-detail {
+      overflow-wrap: break-word;
+      word-break: normal;
+    }
+    #dec-detail code, #act-detail code, .grant-item code {
+      overflow-wrap: anywhere;
+    }
+    pre {
+      max-width: 100%;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .table-scroll,
+    #perm-table-wrap,
+    #dec-detail,
+    #act-detail,
+    #scan-results,
+    #wiz-durations-wrap,
+    #wiz-review-table-wrap,
+    #errors-table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+    .table-scroll table,
+    #perm-table-wrap table,
+    #errors-table-wrap table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .table-scroll th, .table-scroll td,
+    #perm-table-wrap th, #perm-table-wrap td,
+    #errors-table-wrap th, #errors-table-wrap td {
+      padding: 8px 10px;
+      vertical-align: top;
+      word-break: normal;
+      overflow-wrap: break-word;
+    }
+    .tabs {
+      overflow-x: auto;
+      flex-wrap: nowrap;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: thin;
+    }
+    .tab-btn { white-space: nowrap; flex-shrink: 0; }
+    .row-chevron {
+      color: var(--muted);
+      font-size: 11px;
+      margin-left: 6px;
+      opacity: 0.75;
+    }
+    tr.dec-row:hover .row-chevron,
+    tr.dec-row.dec-selected .row-chevron {
+      color: #a5b4fc;
+      opacity: 1;
+    }
+    @media (max-width: 768px) {
+      main { padding: 12px; }
+      .header-inner { padding: 12px 14px; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .card { padding: 12px; }
+      .table-scroll table { min-width: 680px; }
+      #perm-table-wrap table,
+      #errors-table-wrap table { min-width: 820px; }
+      .dir-row > div:first-child {
+        flex-direction: column !important;
+        align-items: flex-start !important;
+      }
+      .dir-row > div:first-child > div {
+        min-width: 0 !important;
+        width: 100%;
+        justify-content: flex-start !important;
+      }
+      .card-header input, .card-header select {
+        min-width: 0 !important;
+        max-width: 100%;
+        flex: 1 1 140px;
+      }
+      .modal {
+        width: 96vw !important;
+        max-width: 96vw !important;
+        max-height: 92vh;
+        padding: 14px;
+      }
+    }
+    @media (max-width: 480px) {
+      .stat-card { padding: 10px 12px; }
+      .stat-card .val { font-size: 20px; }
+      .tab-btn { padding: 9px 11px; font-size: 13px; }
+    }
   </style>
 </head>
 <body>
@@ -364,11 +465,8 @@
       <div class="brand">
         <div class="brand-logo">R</div>
         <h1>Agent RAC</h1>
-        <span class="tag">Open Source · Local UI</span>
-        <span class="tag hidden" id="approver-badge"></span>
       </div>
       <div class="header-actions">
-        <button data-action="openAddPermissions">+ Add Permissions</button>
         <button class="primary" data-action="openWizard">+ Onboard Agent</button>
       </div>
     </div>
@@ -378,29 +476,30 @@
     <div id="banner" class="banner hidden"></div>
 
     <div class="stats">
-      <div class="stat-card">
-        <div class="label">Pending Proposals</div>
+      <div class="stat-card" data-action="statJump" data-arg="queue" title="Open Approval Queue">
+        <div class="label">Pending Approvals</div>
         <div class="val" id="stat-proposed" style="color: var(--amber)">0</div>
       </div>
-      <div class="stat-card">
-        <div class="label">Active Grants</div>
+      <div class="stat-card" data-action="statJump" data-arg="permissions" title="View &amp; manage all Active Permissions">
+        <div class="label">Active Permissions</div>
         <div class="val" id="stat-approved" style="color: var(--green)">0</div>
       </div>
-      <div class="stat-card">
+      <div class="stat-card" data-action="statJump" data-arg="history" title="View Revoked &amp; Rejected history">
         <div class="label">Revoked / Rejected</div>
         <div class="val" id="stat-closed" style="color: var(--muted)">0</div>
       </div>
-      <div class="stat-card">
+      <div class="stat-card" data-action="statJump" data-arg="agents" title="View all Agents">
         <div class="label">Unique Agents</div>
         <div class="val" id="stat-agents">0</div>
       </div>
     </div>
 
     <div class="tabs">
-      <button class="tab-btn active" data-tab="queue" data-action="switchTab" data-arg="queue">Approval Queue</button>
+      <button class="tab-btn active" data-tab="queue" data-action="switchTab" data-arg="queue" style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;">Approval Queue <span id="tab-queue-count" class="badge medium hidden" style="font-size:10px;padding:1px 6px;">0</span></button>
       <button class="tab-btn" data-tab="agents" data-action="switchTab" data-arg="agents">Agents</button>
+      <button class="tab-btn" data-tab="permissions" data-action="switchTab" data-arg="permissions">Permissions</button>
       <button class="tab-btn" data-tab="activity" data-action="switchTab" data-arg="activity">Activity &amp; History</button>
-      <button class="tab-btn" data-tab="runs" data-action="switchTab" data-arg="runs">Runs &amp; Simulator</button>
+      <button class="tab-btn" data-tab="errors" data-action="switchTab" data-arg="errors" style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;">Errors <span id="tab-errors-count" class="badge high hidden" style="font-size:10px;padding:1px 6px;">0</span></button>
     </div>
 
     <!-- Approval Queue -->
@@ -408,43 +507,61 @@
       <div id="queue-list"></div>
     </section>
 
-    <!-- Agents (By Agent | By Resource) -->
+    <!-- Agents -->
     <section id="tab-agents" class="hidden">
+      <div class="card-header">
+        <input id="agents-filter" placeholder="Filter agents by ID, name, or owner..." data-input-action="renderActiveAgents" style="min-width: 260px;" />
+        <button class="sm" data-action="refreshAll">Refresh</button>
+      </div>
+      <div id="agents-list"></div>
+    </section>
+
+    <!-- Permissions (By Agent | By Resource) -->
+    <section id="tab-permissions" class="hidden">
       <div style="display:flex;gap:6px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
-        <button id="agents-sub-btn-agent" class="sm primary" data-action="switchAgentsSub" data-arg="agent">By Agent</button>
-        <button id="agents-sub-btn-resource" class="sm" data-action="switchAgentsSub" data-arg="resource">By Resource</button>
+        <button id="perms-sub-btn-agent" class="sm primary" data-action="switchPermissionsSub" data-arg="agent">By Agent</button>
+        <button id="perms-sub-btn-resource" class="sm" data-action="switchPermissionsSub" data-arg="resource">By Resource</button>
       </div>
 
-      <div id="agents-sub-agent">
-        <div class="card-header">
-          <input id="agents-filter" placeholder="Filter agents by ID, name, or owner..." data-input-action="renderActiveAgents" style="min-width: 260px;" />
-          <button class="sm" data-action="refreshAll">Refresh</button>
+      <div id="perms-sub-agent">
+        <div class="card">
+          <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <select id="perm-table-agent-filter" data-change-action="renderActivePermissionsTable" style="min-width:190px;">
+                <option value="">All agents</option>
+              </select>
+              <input id="perm-table-search" placeholder="Filter by resource, tool, or condition..." data-input-action="renderActivePermissionsTable" style="min-width:240px;" />
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="sm primary" data-action="openAddPermissions">+ Add Permissions</button>
+              <button class="sm" data-action="refreshAll">Refresh</button>
+            </div>
+          </div>
+          <div id="active-perms-table-wrap" style="overflow-x:auto;"></div>
         </div>
-        <div id="agents-list"></div>
       </div>
 
-      <div id="agents-sub-resource" class="hidden">
-        <div class="card-header">
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <input id="tree-subject-filter" placeholder="Filter by agent (optional)..." data-input-action="loadTree" style="min-width: 240px;" />
-            <span style="font-size:12px;color:var(--muted);">Reverse lookup: see which agents hold access to each resource.</span>
+      <div id="perms-sub-resource" class="hidden">
+        <div class="card">
+          <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input id="res-perms-search" placeholder="Filter resources (e.g. cloudflare, git, orders)..." data-input-action="renderPermissionsByResource" style="min-width:260px;" />
+              <span style="font-size:12px;color:var(--muted);">See which agents can access each resource and grant or revoke access inline.</span>
+            </div>
+            <button class="sm" data-action="refreshAll">Refresh</button>
           </div>
-          <div style="display:flex;gap:6px;">
-            <button class="sm" data-action="expandAllTree">Expand All</button>
-            <button class="sm" data-action="collapseAllTree">Collapse All</button>
-            <button class="sm" data-action="loadTree">Refresh</button>
-          </div>
+          <div id="res-perms-wrap"></div>
         </div>
-        <div id="tree-list"></div>
       </div>
     </section>
 
-    <!-- Activity & History (Agent Activity | Decisions | History & Time-Travel) -->
+    <!-- Activity & History (Agent Activity | Decisions | History & Time-Travel | Live Runs) -->
     <section id="tab-activity" class="hidden">
       <div style="display:flex;gap:6px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
         <button id="act-sub-btn-activity" class="sm primary" data-action="switchActivitySub" data-arg="activity">Agent Activity</button>
         <button id="act-sub-btn-decisions" class="sm" data-action="switchActivitySub" data-arg="decisions">Decisions</button>
         <button id="act-sub-btn-history" class="sm" data-action="switchActivitySub" data-arg="history">History &amp; Time-Travel</button>
+        <button id="act-sub-btn-runs" class="sm" data-action="switchActivitySub" data-arg="runs">Live Runs</button>
       </div>
 
       <div id="act-sub-activity">
@@ -565,50 +682,62 @@
 
         <div class="card">
           <div class="card-header">
-            <strong>Append-Only Grant Ledger</strong>
+            <strong>Permission History Ledger</strong>
             <input id="history-filter" placeholder="Filter by agent or resource..." data-input-action="renderHistory" />
           </div>
           <div id="history-list"></div>
         </div>
       </div>
+
+      <div id="act-sub-runs" class="hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <strong>Live Agent Runs</strong>
+              <div style="font-size:12px;color:var(--muted);">Active execution sessions currently being tracked by Agent RAC.</div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="sm" data-action="sweepExpiredRuns">Clean Up Expired</button>
+              <button class="sm" data-action="loadRuns">Refresh</button>
+            </div>
+          </div>
+          <div id="active-runs-list"></div>
+        </div>
+      </div>
     </section>
 
-    <!-- Ephemeral Activity Runs & Simulator -->
-    <section id="tab-runs" class="hidden">
-      <div class="card" style="margin-bottom:14px;">
-        <div class="card-header">
-          <strong>Org-Wide Runtime Invariants</strong>
-          <span style="font-size:12px;color:var(--muted);">Evaluated over each active run's ephemeral Oxigraph graph</span>
+    <!-- Errors & Validation Log -->
+    <section id="tab-errors" class="hidden">
+      <div class="card">
+        <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <select id="errors-time-filter" data-change-action="renderErrorsTable" style="min-width:135px;">
+              <option value="24h" selected>Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+              <option value="all">All time</option>
+            </select>
+            <select id="errors-severity-filter" data-change-action="renderErrorsTable" style="min-width:140px;">
+              <option value="">All severities</option>
+              <option value="block">Blocked</option>
+              <option value="warn">Warnings</option>
+            </select>
+            <select id="errors-category-filter" data-change-action="renderErrorsTable" style="min-width:145px;">
+              <option value="">All categories</option>
+              <option value="permission">Policy Invariant</option>
+              <option value="validation">Shape Validation</option>
+              <option value="audit">Health Check</option>
+            </select>
+            <input id="errors-search" placeholder="Filter by rule, target, or message..." data-input-action="renderErrorsTable" style="min-width:220px;" />
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button class="sm primary" data-action="runHealthAudit">Run Health Check</button>
+            <button class="sm" data-action="loadErrors">Refresh</button>
+          </div>
         </div>
-        <div id="runtime-invariants-list" style="display:flex;flex-direction:column;gap:8px;padding-top:6px;"></div>
+        <div id="errors-summary-bar" style="font-size:12px;color:var(--muted);margin-bottom:10px;"></div>
+        <div id="errors-table-wrap"></div>
       </div>
-
-      <div class="card" style="margin-bottom:14px;">
-        <div class="card-header">
-          <strong>Start Ephemeral Run</strong>
-          <div style="display:flex;gap:8px;">
-            <button class="sm" data-action="sweepExpiredRuns">Sweep Expired Runs</button>
-            <button class="sm" data-action="loadRuns">Refresh</button>
-          </div>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:8px;">
-          <div class="field" style="flex:1;min-width:180px;">
-            <label>Agent ID</label>
-            <input id="run-start-agent" placeholder="agent:billing-bot" />
-          </div>
-          <div class="field" style="width:180px;">
-            <label>Run ID (optional)</label>
-            <input id="run-start-id" placeholder="auto-generated" />
-          </div>
-          <div class="field" style="width:110px;">
-            <label>Max Steps</label>
-            <input id="run-start-max-steps" type="number" value="500" min="1" />
-          </div>
-          <button class="primary" data-action="startNewRun">Start Run</button>
-        </div>
-      </div>
-
-      <div id="active-runs-list"></div>
     </section>
   </main>
 
@@ -618,7 +747,7 @@
       <div class="modal-header">
         <div>
           <strong id="wiz-modal-title">Onboard an Agent</strong>
-          <div id="wiz-modal-subtitle" style="font-size:12px;color:var(--muted);">Default-deny: the agent gets only what you choose here, and only after each grant is approved in the Approval Queue.</div>
+          <div id="wiz-modal-subtitle" style="font-size:12px;color:var(--muted);">Your selections are saved automatically as you go and take effect when you click Set Permissions.</div>
         </div>
         <button class="sm" data-action="closeWizard">Close</button>
       </div>
@@ -628,7 +757,8 @@
           <span class="step-pill" id="sp-2" style="cursor:pointer;" data-action="wizJumpStep" data-arg="2">2. MCP Connectors</span>
           <span class="step-pill" id="sp-3" style="cursor:pointer;" data-action="wizJumpStep" data-arg="3">3. Files &amp; Folders</span>
           <span class="step-pill" id="sp-4" style="cursor:pointer;" data-action="wizJumpStep" data-arg="4">4. Codebases</span>
-          <span class="step-pill" id="sp-5" style="cursor:pointer;" data-action="wizJumpStep" data-arg="5">5. Review &amp; Apply</span>
+          <span class="step-pill" id="sp-5" style="cursor:pointer;" data-action="wizJumpStep" data-arg="5">5. Grant Duration</span>
+          <span class="step-pill" id="sp-6" style="cursor:pointer;" data-action="wizJumpStep" data-arg="6">6. Review &amp; Apply</span>
         </div>
 
         <!-- Step 1: agent -->
@@ -652,6 +782,15 @@
                 <label>Owner</label>
                 <input id="wiz-agent-owner" placeholder="payments-team or a person" />
               </div>
+            </div>
+            <div style="margin-top:12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.4);">
+              <label style="display:flex;gap:10px;align-items:flex-start;cursor:pointer;">
+                <input type="checkbox" id="wiz-agent-dlp" style="margin-top:2px;" />
+                <span>
+                  <strong style="font-size:13px;">Data-Leak Protection</strong>
+                  <div style="font-size:12px;color:var(--muted);margin-top:2px;">Block outbound HTTP, API, or messaging calls if this agent read secrets or confidential data earlier in the same run.</div>
+                </span>
+              </label>
             </div>
             <div id="wiz-agent-existing" style="margin-top:10px;"></div>
           </div>
@@ -754,19 +893,52 @@
           </div>
 
           <div id="wiz-code-tree" style="margin-top:10px;"></div>
+
+          <div class="card" style="margin-top:14px;">
+            <div class="card-header">
+              <div>
+                <strong>Terminal &amp; Git Commands</strong>
+                <div style="font-size:12px;color:var(--muted);">Allow specific local Git, test, or CLI commands (all other shell commands remain denied by default).</div>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="wiz-custom-cmd" placeholder="Custom command (e.g. make, cargo test)" style="font-size:12px;padding:4px 8px;width:210px;" />
+                <button type="button" class="sm" data-action="wizAddCustomCmd">+ Add</button>
+              </div>
+            </div>
+            <div id="wiz-term-list" style="margin-top:8px;"></div>
+          </div>
         </div>
 
-        <!-- Step 5: review -->
+        <!-- Step 5: grant duration -->
         <div id="wiz-step-5" class="hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+            <div style="font-size:13px;color:var(--muted);">
+              Choose how long each permission stays active for <code id="wiz-dur-agent" class="mono-pill"></code>.
+            </div>
+            <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+              <span style="font-size:12px;color:var(--muted);margin-right:4px;">Apply to all:</span>
+              <button type="button" class="sm" data-action="wizApplyAllDur" data-arg="900">15m</button>
+              <button type="button" class="sm" data-action="wizApplyAllDur" data-arg="3600">1h</button>
+              <button type="button" class="sm" data-action="wizApplyAllDur" data-arg="86400">24h</button>
+              <button type="button" class="sm" data-action="wizApplyAllDur" data-arg="604800">7d</button>
+              <button type="button" class="sm" data-action="wizApplyAllDur" data-arg="2592000">30d</button>
+              <button type="button" class="sm" data-action="wizApplyAllDur" data-arg="indefinite">No expiry</button>
+            </div>
+          </div>
+          <div id="wiz-dur-list" style="max-height:360px;overflow-y:auto;"></div>
+        </div>
+
+        <!-- Step 6: review & apply -->
+        <div id="wiz-step-6" class="hidden">
           <div id="wiz-review-before">
             <p style="font-size:13px;color:var(--muted);margin-bottom:10px;">
-              <strong id="wiz-total-count">0</strong> grant request(s) for <code id="wiz-review-agent" class="mono-pill"></code>. They go to the Approval Queue; nothing is active until approved.
+              <strong id="wiz-total-count">0</strong> permission(s) ready for <code id="wiz-review-agent" class="mono-pill"></code>. Clicking <strong>Set Permissions</strong> activates clean permissions immediately with their selected durations; any flagged or invariant-blocked items stay in the Approval Queue.
             </p>
             <div id="wiz-warnings" class="banner warn hidden"></div>
             <div id="wiz-review-list" style="max-height:340px;overflow-y:auto;"></div>
           </div>
           <div id="wiz-review-done" class="hidden">
-            <div class="banner success">Requests filed. Approve them in the Approval Queue, then connect the agent:</div>
+            <div id="wiz-done-banner" class="banner success">Permissions set and active.</div>
             <div id="wiz-onboarding-agent" style="font-size:12px;margin:6px 0;"></div>
             <div id="wiz-refused" style="font-size:12px;margin:6px 0;"></div>
             <div id="wiz-snippets"></div>
@@ -774,64 +946,15 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button id="wiz-back" data-action="wizNav" data-arg="-1">Back</button>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <button id="wiz-back" data-action="wizNav" data-arg="-1">Back</button>
+          <span id="wiz-draft-status" style="font-size:11px;color:var(--muted);"></span>
+        </div>
         <div style="display:flex;gap:8px;">
           <button id="wiz-next" class="primary" data-action="wizNav" data-arg="1">Next</button>
-          <button id="wiz-stage" class="primary hidden" data-action="stageOnboarding">File Grant Requests</button>
-          <button id="wiz-finish" class="primary hidden" data-action="closeWizard">Go to Approval Queue</button>
+          <button id="wiz-stage" class="primary hidden" data-action="stageOnboarding">Set Permissions</button>
+          <button id="wiz-finish" class="primary hidden" data-action="closeWizard">Done</button>
         </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Propose Grant Modal -->
-  <div id="propose-modal" class="modal-backdrop hidden">
-    <div class="modal" style="max-width:560px;">
-      <div class="modal-header">
-        <strong>Propose Permission Grant</strong>
-        <button class="sm" data-action="closeProposeModal">Close</button>
-      </div>
-      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
-        <div id="prop-exclusion-callout" class="banner warn hidden"></div>
-        <div class="field"><label>Agent ID</label><input id="prop-subject" placeholder="agent:billing-bot" /></div>
-        <div class="field">
-          <label>Action</label>
-          <select id="prop-action" data-change-action="syncPropExecMode">
-            <option value="read">read</option><option value="propose">propose</option>
-            <option value="execute">execute</option><option value="write">write</option>
-            <option value="delete">delete</option><option value="admin">admin</option>
-          </select>
-        </div>
-        <div class="field"><label>Resource</label><input id="prop-resource" placeholder="table/orders" data-input-action="syncPropScope" /></div>
-        <div class="field">
-          <label>Risk Level</label>
-          <select id="prop-risk" data-change-action="syncPropExecMode">
-            <option value="low">low</option><option value="medium" selected>medium</option>
-            <option value="high">high</option><option value="critical">critical</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>Execution Policy</label>
-          <select id="prop-exec-mode">
-            <option value="standing">Allow Automatically (Standing Grant within TTL)</option>
-            <option value="require_human_approval">Require Human Approval (Stop List — confirm every call)</option>
-          </select>
-          <div id="prop-exec-hint" style="font-size:11px;color:var(--muted);">Recommended for write/delete/high-risk: Require Human Approval.</div>
-        </div>
-        <div id="prop-scope-box"></div>
-        <div class="field"><label>Reasoning</label><input id="prop-reasoning" placeholder="Why does this agent need access?" /></div>
-        <div class="field" style="border-top:1px solid var(--border);padding-top:10px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <label style="margin:0;">Step Dependencies (Run Conditions)</label>
-            <button type="button" class="sm" data-action="addPropStepCond">+ Add dependency</button>
-          </div>
-          <div id="prop-step-conds" style="display:flex;flex-direction:column;gap:8px;"></div>
-          <div style="font-size:11px;color:var(--muted);margin-top:4px;">All dependencies are AND'd and evaluated via SPARQL against the active run's ephemeral graph.</div>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button data-action="closeProposeModal">Cancel</button>
-        <button class="primary" data-action="submitProposal">Stage Proposal</button>
       </div>
     </div>
   </div>
@@ -840,7 +963,7 @@
   <div id="lineage-modal" class="modal-backdrop hidden">
     <div class="modal" style="max-width:640px;">
       <div class="modal-header">
-        <strong>Grant Supersedes Lineage</strong>
+        <strong>Permission Change History</strong>
         <button class="sm" data-action="closeLineageModal">Close</button>
       </div>
       <div class="modal-body" id="lineage-body"></div>
@@ -872,6 +995,8 @@
 
   <script>
     let allGrants = [];
+    let allErrors = [];
+    let pendingRuntimeApprovals = [];
     let treeRoots = [];
     let collapsedNodes = new Set();
     let catalogTools = [];
@@ -962,11 +1087,6 @@
       try {
         const sess = await api('/api/session');
         csrfToken = sess.csrf_token || '';
-        const badge = document.getElementById('approver-badge');
-        if (sess.approver_id) {
-          badge.textContent = `Approver: ${sess.approver_id}`;
-          badge.classList.remove('hidden');
-        }
         document.getElementById('lock-modal').classList.add('hidden');
         await refreshAll();
       } catch (_err) {
@@ -994,64 +1114,330 @@
 
     let allAgentsSummary = [];
 
-    function switchAgentsSub(sub) {
+    let resAddOpenKey = null;
+
+    function switchPermissionsSub(sub) {
       const mode = sub === 'resource' ? 'resource' : 'agent';
-      document.getElementById('agents-sub-agent').classList.toggle('hidden', mode !== 'agent');
-      document.getElementById('agents-sub-resource').classList.toggle('hidden', mode !== 'resource');
-      document.getElementById('agents-sub-btn-agent').classList.toggle('primary', mode === 'agent');
-      document.getElementById('agents-sub-btn-resource').classList.toggle('primary', mode === 'resource');
-      if (mode === 'resource') loadTree();
+      ['agent', 'resource'].forEach(k => {
+        document.getElementById(`perms-sub-${k}`).classList.toggle('hidden', k !== mode);
+        document.getElementById(`perms-sub-btn-${k}`).classList.toggle('primary', k === mode);
+      });
+      if (mode === 'agent') renderActivePermissionsTable();
+      if (mode === 'resource') renderPermissionsByResource();
     }
 
     function switchActivitySub(sub) {
-      const mode = ['activity', 'decisions', 'history'].includes(sub) ? sub : 'activity';
-      ['activity', 'decisions', 'history'].forEach(k => {
+      const mode = ['activity', 'decisions', 'history', 'runs'].includes(sub) ? sub : 'activity';
+      ['activity', 'decisions', 'history', 'runs'].forEach(k => {
         document.getElementById(`act-sub-${k}`).classList.toggle('hidden', k !== mode);
         document.getElementById(`act-sub-btn-${k}`).classList.toggle('primary', k === mode);
       });
       if (mode === 'activity') loadAgents();
       if (mode === 'decisions') loadDecisions();
       if (mode === 'history') renderHistory();
+      if (mode === 'runs') loadRuns();
+    }
+
+    function statJump(target) {
+      if (target === 'queue') {
+        switchTab('queue');
+      } else if (target === 'permissions') {
+        switchTab('permissions');
+        switchPermissionsSub('agent');
+      } else if (target === 'history') {
+        switchTab('activity');
+        switchActivitySub('history');
+      } else if (target === 'agents') {
+        switchTab('agents');
+      }
     }
 
     function switchTab(tab) {
-      // Map legacy tab names cleanly to the 3 top-level tabs + sub-views
       let top = tab;
-      if (tab === 'active') { top = 'agents'; switchAgentsSub('agent'); }
-      else if (tab === 'tree') { top = 'agents'; switchAgentsSub('resource'); }
+      if (tab === 'active') { top = 'permissions'; switchPermissionsSub('agent'); }
+      else if (tab === 'tree') { top = 'permissions'; switchPermissionsSub('resource'); }
       else if (tab === 'decisions') { top = 'activity'; switchActivitySub('decisions'); }
       else if (tab === 'history') { top = 'activity'; switchActivitySub('history'); }
+      else if (tab === 'runs') { top = 'activity'; switchActivitySub('runs'); }
 
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === top));
-      ['queue', 'agents', 'activity', 'runs'].forEach(t => {
+      ['queue', 'agents', 'permissions', 'activity', 'errors'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== top);
       });
+      if (top === 'permissions' && tab === 'permissions') {
+        renderActivePermissionsTable();
+        renderPermissionsByResource();
+      }
       if (top === 'activity' && tab === 'activity') {
         loadAgents();
       }
-      if (top === 'runs') {
-        loadRuns();
+      if (top === 'errors') {
+        loadErrors();
       }
     }
 
     async function refreshAll() {
       try {
-        const [data, agentsData] = await Promise.all([
+        const [data, agentsData, approvalsData, errorsData] = await Promise.all([
           api('/api/grants'),
           api('/api/agents/summary'),
+          api('/api/approvals/pending'),
+          api('/api/errors?limit=200').catch(() => ({ errors: [], total: 0, block_count: 0, warn_count: 0 })),
         ]);
         allGrants = data.grants || [];
         allAgentsSummary = agentsData.agents || [];
+        pendingRuntimeApprovals = approvalsData.requests || [];
+        allErrors = errorsData.errors || [];
         renderStats();
         renderQueue();
         renderActiveAgents();
+        renderActivePermissionsTable();
+        renderPermissionsByResource();
         renderHistory();
-        if (
-          !document.getElementById('tab-agents').classList.contains('hidden') &&
-          !document.getElementById('agents-sub-resource').classList.contains('hidden')
-        ) {
-          await loadTree();
+        renderErrorsTable();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function _resourceCategoryLabel(resource) {
+      const r = resource || '';
+      if (r.startsWith('mcp/')) return 'MCP Connectors';
+      if (r.startsWith('infra/cmd/')) return 'Terminal & Git Commands';
+      if (r.startsWith('code/github/')) return 'Codebases';
+      if (r.startsWith('code/')) return 'Files & Folders';
+      if (r.startsWith('table/')) return 'Database Tables';
+      return 'Other Resources';
+    }
+
+    function renderPermissionsByResource() {
+      const wrap = document.getElementById('res-perms-wrap');
+      if (!wrap) return;
+      const q = (document.getElementById('res-perms-search')?.value || '').trim().toLowerCase();
+      const active = (allGrants || []).filter(g => g.status === 'approved');
+      // Group active grants by (resource, action)
+      const byRes = new Map();
+      for (const g of active) {
+        const key = `${g.action}::${g.resource}`;
+        if (!byRes.has(key)) byRes.set(key, { action: g.action, resource: g.resource, grants: [] });
+        byRes.get(key).grants.push(g);
+      }
+      const filtered = Array.from(byRes.values()).filter(item => {
+        if (!q) return true;
+        return item.resource.toLowerCase().includes(q)
+          || item.action.toLowerCase().includes(q)
+          || item.grants.some(g => (g.subject || '').toLowerCase().includes(q));
+      });
+      if (!filtered.length) {
+        wrap.innerHTML = `<div class="empty-state" style="padding:24px;">
+          <h3>No active resources${q ? ' match this filter' : ''}</h3>
+          <p>Onboard an agent or add permissions to see which agents have access to each resource.</p>
+        </div>`;
+        return;
+      }
+      const grouped = new Map();
+      for (const item of filtered) {
+        const cat = _resourceCategoryLabel(item.resource);
+        if (!grouped.has(cat)) grouped.set(cat, []);
+        grouped.get(cat).push(item);
+      }
+      const allKnownAgents = Array.from(new Set([
+        ...(allAgentsSummary || []).filter(a => a.status !== 'inactive').map(a => a.agent_id),
+        ...active.map(g => g.subject),
+      ])).sort();
+
+      const sections = Array.from(grouped.entries()).map(([cat, items]) => {
+        items.sort((a, b) => a.resource.localeCompare(b.resource));
+        const rows = items.map(item => {
+          const key = `${item.action}::${item.resource}`;
+          const safeId = key.replace(/[^A-Za-z0-9_-]/g, '_');
+          const heldAgents = new Set(item.grants.map(g => g.subject));
+          const availAgents = allKnownAgents.filter(a => !heldAgents.has(a));
+          const chipsHtml = item.grants.map(g => {
+            const isRev = g.execution_mode === 'require_human_approval';
+            const modeTag = isRev ? 'Review' : 'Auto';
+            const bg = isRev ? 'rgba(245,158,11,0.16);border-color:rgba(245,158,11,0.5);color:#fcd34d;' : 'rgba(16,185,129,0.14);border-color:rgba(16,185,129,0.45);color:#6ee7b7;';
+            return `<span style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;border:1px solid;font-size:12px;${bg}">
+              <span>${esc(g.subject)}</span>
+              <span style="opacity:0.8;font-size:10px;">(${modeTag})</span>
+              <button type="button" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;line-height:1;" data-action="revokeGrant" data-arg="${esc(g.grant_id)}" title="Revoke ${esc(g.subject)} access">&times;</button>
+            </span>`;
+          }).join('');
+          const isOpen = resAddOpenKey === key;
+          const addFormHtml = isOpen
+            ? `<div style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:rgba(15,23,42,0.55);display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <select id="res-add-agent-${safeId}" style="font-size:12px;padding:4px 8px;min-width:170px;">
+                  ${availAgents.length
+                    ? availAgents.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('')
+                    : '<option value="">All active agents already have access</option>'}
+                </select>
+                <select id="res-add-mode-${safeId}" style="font-size:12px;padding:4px 8px;">
+                  <option value="standing">Auto</option>
+                  <option value="require_human_approval">Review</option>
+                </select>
+                <select id="res-add-dur-${safeId}" style="font-size:12px;padding:4px 8px;">
+                  <option value="900">15 minutes</option>
+                  <option value="3600">1 hour</option>
+                  <option value="86400" selected>24 hours</option>
+                  <option value="604800">7 days</option>
+                  <option value="2592000">30 days</option>
+                  <option value="indefinite">No expiry</option>
+                </select>
+                <button type="button" class="sm primary" ${availAgents.length ? '' : 'disabled'} data-action="grantAgentOnResource" data-action-verb="${esc(item.action)}" data-resource="${esc(item.resource)}" data-arg="${esc(safeId)}">Add</button>
+                <button type="button" class="sm" data-action="toggleResAddForm" data-arg="${esc(key)}">Cancel</button>
+              </div>`
+            : '';
+          return `<div class="dir-row" style="flex-direction:column;align-items:stretch;padding:9px 12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div style="min-width:220px;font-size:13px;">${formatHumanPermission(item.action, item.resource)}</div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;justify-content:flex-end;">
+                ${chipsHtml}
+                <button type="button" class="sm" data-action="toggleResAddForm" data-arg="${esc(key)}" title="Grant another agent access to this resource">+ Add Agent</button>
+              </div>
+            </div>
+            ${addFormHtml}
+          </div>`;
+        }).join('');
+        return `<div style="margin-bottom:14px;">
+          <h4 style="margin:8px 0 6px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;">${esc(cat)} (${items.length})</h4>
+          <div style="display:flex;flex-direction:column;gap:4px;">${rows}</div>
+        </div>`;
+      }).join('');
+      wrap.innerHTML = sections;
+    }
+
+    function toggleResAddForm(key) {
+      resAddOpenKey = resAddOpenKey === key ? null : key;
+      renderPermissionsByResource();
+    }
+
+    async function grantAgentOnResource(safeId, actionVerb, resource) {
+      const agentId = (document.getElementById(`res-add-agent-${safeId}`)?.value || '').trim();
+      const execMode = (document.getElementById(`res-add-mode-${safeId}`)?.value || 'standing').trim();
+      const durVal = (document.getElementById(`res-add-dur-${safeId}`)?.value || '86400').trim();
+      if (!agentId) { showBanner('Select an agent first.', 'warn'); return; }
+      try {
+        const staged = await api('/api/onboarding/stage', {
+          method: 'POST',
+          body: JSON.stringify({
+            agent_id: agentId,
+            grants: [{
+              action: actionVerb,
+              resource,
+              risk_level: 'medium',
+              execution_mode: execMode,
+              evidence: 'by-resource-inline-grant',
+              reasoning: `Granted ${actionVerb} ${resource} from Permissions → By Resource`,
+            }],
+          }),
+        });
+        const g = (staged.grants || [])[0];
+        if (g) {
+          const approveBody = { execution_mode: execMode };
+          if (durVal && durVal !== 'indefinite') approveBody.ttl_seconds = Number(durVal);
+          await api(`/api/grants/${encodeURIComponent(g.grant_id)}/approve`, {
+            method: 'POST',
+            body: JSON.stringify(approveBody),
+          });
         }
+        resAddOpenKey = null;
+        showBanner(`Granted ${agentId} access to ${resource}.`, 'success');
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function renderActivePermissionsTable() {
+      const wrap = document.getElementById('active-perms-table-wrap');
+      const agentSel = document.getElementById('perm-table-agent-filter');
+      if (!wrap) return;
+      const active = (allGrants || []).filter(g => g.status === 'approved');
+      if (agentSel) {
+        const prev = agentSel.value;
+        const subjects = Array.from(new Set(active.map(g => g.subject))).sort();
+        agentSel.innerHTML = '<option value="">All agents (' + subjects.length + ')</option>'
+          + subjects.map(s => `<option value="${esc(s)}" ${s === prev ? 'selected' : ''}>${esc(s)}</option>`).join('');
+      }
+      const chosenAgent = agentSel ? agentSel.value : '';
+      const q = (document.getElementById('perm-table-search')?.value || '').trim().toLowerCase();
+      const filtered = active.filter(g => {
+        if (chosenAgent && g.subject !== chosenAgent) return false;
+        if (!q) return true;
+        return (g.subject || '').toLowerCase().includes(q)
+          || (g.resource || '').toLowerCase().includes(q)
+          || (g.action || '').toLowerCase().includes(q)
+          || (g.param_constraints_summary || '').toLowerCase().includes(q)
+          || (g.step_conditions_summary || '').toLowerCase().includes(q);
+      });
+      if (!filtered.length) {
+        wrap.innerHTML = `<div class="empty-state" style="padding:24px;">
+          <h3>No active permissions${chosenAgent || q ? ' match this filter' : ''}</h3>
+          <p>Click <strong>+ Add Permissions</strong> to grant an agent access to tools, files, or codebases.</p>
+        </div>`;
+        return;
+      }
+      const rows = filtered.map(g => {
+        const isRev = g.execution_mode === 'require_human_approval';
+        const modeCls = isRev ? 'mode-review' : 'mode-auto';
+        const modeLabel = isRev ? 'Review' : 'Auto';
+        const modeTip = isRev
+          ? 'Requires human review before every call — click to switch to Auto'
+          : 'Runs automatically — click to require Human Review';
+        const conds = [];
+        if (g.param_constraints_summary) conds.push(esc(g.param_constraints_summary));
+        if (g.step_conditions_summary) conds.push(esc(g.step_conditions_summary));
+        if (g.scope_summary) conds.push(esc(g.scope_summary));
+        const condCell = conds.length
+          ? conds.map(c => `<div style="font-size:11px;color:var(--muted);">${c}</div>`).join('')
+          : '<span style="font-size:12px;color:var(--muted);">None</span>';
+        const expCell = g.effective_until
+          ? `<span style="font-size:12px;" title="${esc(g.effective_until)}">${fmtTime(g.effective_until)}</span>`
+          : '<span style="font-size:12px;color:var(--muted);">No expiry</span>';
+        return `<tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
+          <td style="padding:8px 10px;white-space:nowrap;"><code class="mono-pill">${esc(g.subject)}</code></td>
+          <td style="padding:8px 10px;">${formatHumanPermission(g.action, g.resource)}</td>
+          <td style="padding:8px 10px;white-space:nowrap;">
+            <button type="button" class="mode-pill ${modeCls}" data-action="quickToggleGrantMode" data-arg="${esc(g.grant_id)}" title="${esc(modeTip)}">${modeLabel}</button>
+          </td>
+          <td style="padding:8px 10px;">${condCell}</td>
+          <td style="padding:8px 10px;white-space:nowrap;">${expCell}</td>
+          <td style="padding:8px 10px;white-space:nowrap;text-align:right;">
+            <button type="button" class="sm" data-action="viewLineage" data-arg="${esc(g.grant_id)}" title="View change history">History</button>
+            <button type="button" class="danger sm" data-action="revokeGrant" data-arg="${esc(g.grant_id)}" title="Disable &amp; revoke this permission">Disable</button>
+          </td>
+        </tr>`;
+      }).join('');
+      wrap.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:0.04em;">
+            <th align="left" style="padding:8px 10px;">Agent</th>
+            <th align="left" style="padding:8px 10px;">Permission</th>
+            <th align="left" style="padding:8px 10px;">Mode</th>
+            <th align="left" style="padding:8px 10px;">Conditions</th>
+            <th align="left" style="padding:8px 10px;">Expires</th>
+            <th align="right" style="padding:8px 10px;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    }
+
+    async function quickToggleGrantMode(grantId) {
+      const g = (allGrants || []).find(x => x.grant_id === grantId);
+      if (!g) return;
+      const nextMode = g.execution_mode === 'require_human_approval' ? 'standing' : 'require_human_approval';
+      try {
+        await api(`/api/grants/${encodeURIComponent(grantId)}/supersede`, {
+          method: 'POST',
+          body: JSON.stringify({
+            execution_mode: nextMode,
+            reasoning: `Switched mode to ${nextMode === 'require_human_approval' ? 'Review' : 'Auto'} from Active Permissions table`,
+            acknowledge_recommendation: true,
+          }),
+        });
+        showBanner(`Switched ${g.resource} to ${nextMode === 'require_human_approval' ? 'Human Review' : 'Auto'}.`, 'success');
+        await refreshAll();
       } catch (err) {
         showBanner(err.message, 'error');
       }
@@ -1105,6 +1491,7 @@
                 <strong style="font-size:15px;">${esc(p.display_name || a.slug)}</strong>
                 <code class="mono-pill">${esc(a.agent_id)}</code>
                 ${isInactive ? '<span class="badge high">inactive</span>' : ''}
+                ${p.data_leak_protection === 'true' ? '<span class="badge low" title="Blocks outbound calls after reading sensitive data in the same run">Data-Leak Protection</span>' : ''}
                 ${activeCount ? `<span class="badge low">${activeCount} active</span>` : '<span class="badge">0 active</span>'}
                 ${pendingCount ? `<span class="badge medium">${pendingCount} pending</span>` : ''}
                 ${a.highest_risk ? `<span class="badge ${esc(a.highest_risk)}">max risk: ${esc(a.highest_risk)}</span>` : ''}
@@ -1163,116 +1550,101 @@
     }
 
     function renderStats() {
-      const proposed = allGrants.filter(g => g.status === 'proposed').length;
+      const pendingApprovals = (pendingRuntimeApprovals || []).length;
       const approved = allGrants.filter(g => g.status === 'approved').length;
       const closed = allGrants.filter(g => g.status === 'revoked' || g.status === 'rejected').length;
-      const agents = new Set(allGrants.map(g => g.subject)).size;
-      document.getElementById('stat-proposed').textContent = proposed;
+      const agentSet = new Set([
+        ...(allAgentsSummary || []).map(a => a.agent_id),
+        ...allGrants.map(g => g.subject),
+      ]);
+      const agents = agentSet.size;
+      document.getElementById('stat-proposed').textContent = pendingApprovals;
+      const tabBadge = document.getElementById('tab-queue-count');
+      if (tabBadge) {
+        tabBadge.textContent = pendingApprovals;
+        tabBadge.classList.toggle('hidden', !pendingApprovals);
+      }
       document.getElementById('stat-approved').textContent = approved;
       document.getElementById('stat-closed').textContent = closed;
       document.getElementById('stat-agents').textContent = agents;
     }
 
     function renderQueue() {
-      const list = allGrants.filter(g => g.status === 'proposed');
+      const list = pendingRuntimeApprovals || [];
       const el = document.getElementById('queue-list');
       if (!list.length) {
-        el.innerHTML = `<div class="card empty-state">
+        el.innerHTML = `<div class="card empty-state" style="padding:28px;">
           <h3>Approval Queue is clear</h3>
-          <p>Click <strong>+ Onboard Agent</strong> to stage proposed permissions.</p>
+          <p style="max-width:480px;margin:6px auto 14px;color:var(--muted);">When an active agent run triggers a permission set to <strong>Review</strong>, the run pauses and appears here for your approval.</p>
+          <div style="display:flex;gap:8px;justify-content:center;">
+            <button class="sm" data-action="refreshAll">Refresh</button>
+            <button class="sm" data-action="statJump" data-arg="permissions">View Active Permissions</button>
+          </div>
         </div>`;
         return;
       }
-      el.innerHTML = list.map(g => {
-        const defaultMode = (g.execution_mode === 'require_human_approval' || g.requested_execution_mode === 'require_human_approval')
-          ? 'require_human_approval'
-          : defaultExecModeFor(g.action, g.risk_level, g.resource);
-        const recStepUp = defaultMode === 'require_human_approval';
-        const rec = g.recommendation || 'review';
-        const recReasons = (g.recommendation_reasons || []).map(r => `<li>${esc(r)}</li>`).join('');
-        const recBanner = rec === 'blocked'
-          ? `<div class="rec-flag rec-blocked" style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);font-size:12px;"><strong>&#10007; Cannot be approved</strong>: a permanent rule refuses this for an agent.<ul style="margin:4px 0 0 16px;">${recReasons}</ul></div>`
-          : rec === 'reject'
-            ? `<div class="rec-flag rec-reject" style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.45);font-size:12px;"><strong>&#10007; Not recommended</strong>: you decide, but read why first.<ul style="margin:4px 0 0 16px;">${recReasons}</ul></div>`
-            : '';
-        return `
-        <div class="grant-item">
-          <div class="grant-meta">
-            <div class="grant-title">
-              <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
-              <span class="badge">${esc(g.sensitivity || 'internal')}</span>
-              <span class="mono-pill">${esc(g.subject)}</span>
-              <span>${esc(g.action)}</span>
-              <span class="mono-pill">${esc(g.resource)}</span>
-              ${recStepUp ? '<span class="badge step-up">Recommended: Require Human Approval</span>' : ''}
+
+      const rows = list.map(req => {
+        const argsEntries = Object.entries(req.arguments || {});
+        const argsHtml = argsEntries.length
+          ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">${argsEntries.map(([k, v]) =>
+              `<span style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;border:1px solid var(--border);background:rgba(15,23,42,0.6);font-size:12px;"><span style="color:var(--muted);">${esc(k)}:</span> <code>${esc(v)}</code></span>`
+            ).join('')}</div>`
+          : '';
+        return `<div class="card" style="margin-bottom:12px;border-left:3px solid var(--amber);padding:14px 16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <code class="mono-pill" style="font-size:12px;">${esc(req.agent_id)}</code>
+              <span style="font-size:12px;padding:2px 8px;border-radius:999px;background:rgba(99,102,241,0.14);border:1px solid rgba(99,102,241,0.35);color:#c7d2fe;font-family:monospace;">${esc(req.run_id)}</span>
             </div>
-            <div class="grant-sub">
-              ${g.reasoning ? `<div>${esc(g.reasoning)}</div>` : ''}
-              ${isTableResource(g.resource) ? `<div class="scope-summary" style="margin:6px 0;padding:8px 10px;border-radius:6px;background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.4);font-size:13px;color:var(--text,inherit);"><strong>${esc(g.scope_summary || '')}</strong></div>
-              <div class="scope-form" style="margin:6px 0;">${scopeFormHtml('q-' + g.grant_id, true)}</div>` : ''}
-              <div>Requested: <code>${fmtTime(g.proposed_at)}</code> (waiting ${esc(ageSince(g.proposed_at))}) · Proposed by <code>${esc(g.proposed_by)}</code> · Start: <code>${g.effective_from ? fmtTime(g.effective_from) : 'Immediate'}</code>${g.evidence ? ` · Evidence: <code>${esc(g.evidence)}</code>` : ''}</div>
-              ${recBanner}
+            <span data-age-ts="${esc(req.timestamp)}" style="font-size:12px;color:var(--amber);font-weight:500;">Waiting ${esc(ageSince(req.timestamp))}</span>
+          </div>
+          <div style="font-size:15px;line-height:1.4;">${formatHumanPermission(req.action, req.resource)}</div>
+          ${argsHtml}
+          <div style="font-size:11px;color:var(--muted);margin-top:8px;">
+            Requested ${fmtTime(req.timestamp)}${req.decision_id ? ` · Decision <code>${esc(req.decision_id)}</code>` : ''}
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="sm" style="background:#16a34a;border-color:#16a34a;color:#fff;font-weight:600;padding:6px 12px;" data-action="approveRuntimeOnce" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" title="Allow only this single call in this run">Approve Once</button>
+              <button type="button" class="sm" style="padding:6px 12px;" data-action="approveRuntimeAndAuto" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" title="Allow this call and switch this permission from Review to Auto">Approve &amp; Switch to Auto</button>
             </div>
+            <button type="button" class="danger sm" style="padding:6px 12px;" data-action="denyRuntimeReq" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" title="Deny this call">Deny</button>
           </div>
-          <div class="grant-actions">
-            <select class="sm grant-exec-select" data-grant-id="${esc(g.grant_id)}" style="padding:5px 7px;font-size:12px;" title="Execution Policy">
-              <option value="standing" ${defaultMode === 'standing' ? 'selected' : ''}>Allow Automatically</option>
-              <option value="require_human_approval" ${defaultMode === 'require_human_approval' ? 'selected' : ''}>Require Human Approval</option>
-            </select>
-            <select class="sm grant-ttl-select" data-grant-id="${esc(g.grant_id)}" style="padding:5px 7px;font-size:12px;">
-              <option value="">Indefinite</option>
-              <option value="900">15m TTL</option>
-              <option value="3600" selected>1h TTL</option>
-              <option value="86400">24h TTL</option>
-            </select>
-            <button class="success sm" data-action="approveGrant" data-arg="${esc(g.grant_id)}" ${rec === 'blocked' ? 'disabled title="A permanent rule refuses this grant"' : ''}>${rec === 'reject' ? 'Approve anyway' : 'Approve'}</button>
-            <button class="danger sm" data-action="rejectGrant" data-arg="${esc(g.grant_id)}">Reject</button>
-          </div>
-        </div>
-      `;
+        </div>`;
       }).join('');
-      prefillQueueScopes();
+
+      el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <div style="font-size:13px;color:var(--muted);"><strong>${list.length}</strong> live agent request(s) waiting for human review.</div>
+        <button class="sm" data-action="refreshAll">Refresh</button>
+      </div>` + rows;
     }
 
-    function renderActive() {
-      const q = (document.getElementById('active-filter').value || '').toLowerCase();
-      const list = allGrants.filter(g => g.status === 'approved' && (
-        !q || g.subject.toLowerCase().includes(q) || g.resource.toLowerCase().includes(q) || g.action.toLowerCase().includes(q)
-      ));
-      const el = document.getElementById('active-list');
-      if (!list.length) {
-        el.innerHTML = `<div class="card empty-state"><h3>No active grants</h3><p>Approved grants appear here and are enforced immediately.</p></div>`;
-        return;
+    async function resolveRuntimeApproval(runId, stepId, mode) {
+      try {
+        if (mode === 'deny') {
+          await api(`/api/approvals/${encodeURIComponent(runId)}/${encodeURIComponent(stepId)}/deny`, {
+            method: 'POST',
+            body: JSON.stringify({ reason: 'Denied by human reviewer in Approval Queue' }),
+          });
+          showBanner(`Denied request in run ${runId}.`, 'info');
+        } else {
+          const switchToAuto = mode === 'auto';
+          const res = await api(`/api/approvals/${encodeURIComponent(runId)}/${encodeURIComponent(stepId)}/approve`, {
+            method: 'POST',
+            body: JSON.stringify({ switch_to_auto: switchToAuto }),
+          });
+          showBanner(
+            res.switched_to_auto
+              ? `Approved run ${runId} and switched permission to Auto.`
+              : `Approved this instance in run ${runId} (permission remains on Review).`,
+            'success'
+          );
+        }
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, 'error');
       }
-      el.innerHTML = list.map(g => {
-        const isStepUp = g.execution_mode === 'require_human_approval';
-        return `
-        <div class="grant-item">
-          <div class="grant-meta">
-            <div class="grant-title">
-              ${isStepUp
-                ? '<span class="badge step-up">Active · Requires Human Approval</span>'
-                : '<span class="badge auto-allow">Active · Auto-Allow</span>'}
-              <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
-              <span class="mono-pill">${esc(g.subject)}</span>
-              <span>${esc(g.action)}</span>
-              <span class="mono-pill">${esc(g.resource)}</span>
-            </div>
-            <div class="grant-sub">
-              ${g.data_scope ? `<div class="scope-summary" style="margin-bottom:4px;"><strong>${esc(g.scope_summary || '')}</strong></div>` : ''}
-              Requested: <code>${fmtTime(g.proposed_at)}</code>
-              · Approved: <code>${fmtTime(g.approved_at)}</code> by <code>${esc(g.approved_by || '-')}</code>
-              · From: <code>${fmtTime(g.effective_from)}</code>
-              · Until: <code>${g.effective_until ? fmtTime(g.effective_until) : 'Indefinite'}</code>
-            </div>
-          </div>
-          <div class="grant-actions">
-            <button class="sm" data-action="viewLineage" data-arg="${esc(g.grant_id)}">Lineage</button>
-            <button class="danger sm" data-action="revokeGrant" data-arg="${esc(g.grant_id)}">Revoke</button>
-          </div>
-        </div>
-      `;
-      }).join('');
     }
 
     function renderHistory() {
@@ -1444,13 +1816,11 @@
 
     async function approveGrant(id) {
       const ttlEl = Array.from(document.querySelectorAll('.grant-ttl-select')).find(el => el.dataset.grantId === id);
-      const execEl = Array.from(document.querySelectorAll('.grant-exec-select')).find(el => el.dataset.grantId === id);
       const ttlVal = ttlEl ? ttlEl.value : '';
       const body = {};
       if (ttlVal) body.ttl_seconds = Number(ttlVal);
-      // execution_mode is mandatory server-side; never fall back to the proposer's request
-      body.execution_mode = (execEl && execEl.value) ? execEl.value : 'require_human_approval';
       const g = allGrants.find(x => x.grant_id === id);
+      body.execution_mode = g ? getQueueMode(g) : 'require_human_approval';
       if (g && g.recommendation === 'blocked') {
         showBanner('A permanent rule refuses this grant for an agent.', 'error');
         return;
@@ -1608,16 +1978,15 @@
           list.innerHTML = '<div class="empty-state"><p>No decisions recorded yet.</p></div>';
           return;
         }
-        list.innerHTML = `<table style="width:100%;font-size:12px;"><thead><tr>
-            <th align="left">Time</th><th align="left">Outcome</th><th align="left">Agent</th><th align="left">Request</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
-          recs.map(r => `<tr class="dec-row${r.decision_id === selectedDecisionId ? ' dec-selected' : ''}" data-dec-id="${esc(r.decision_id)}" data-action="showDecision" data-arg="${esc(r.decision_id)}" aria-selected="${r.decision_id === selectedDecisionId}">
-            <td>${fmtTime(r.timestamp)}</td>
-            <td style="color:${decisionColor(r.decision)};font-weight:600;">${esc(r.decision)}</td>
-            <td>${esc(r.agent_id)}</td>
+        list.innerHTML = `<div class="table-scroll"><table style="font-size:12px;"><thead><tr style="border-bottom:1px solid var(--border);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:0.04em;">
+            <th align="left">Time</th><th align="left">Outcome</th><th align="left">Agent</th><th align="left">Request</th><th align="left">Rule</th></tr></thead><tbody>${
+          recs.map(r => `<tr class="dec-row${r.decision_id === selectedDecisionId ? ' dec-selected' : ''}" data-dec-id="${esc(r.decision_id)}" data-action="showDecision" data-arg="${esc(r.decision_id)}" aria-selected="${r.decision_id === selectedDecisionId}" title="Click to inspect full decision details" style="border-bottom:1px solid var(--border);">
+            <td style="white-space:nowrap;">${fmtTime(r.timestamp)}</td>
+            <td style="color:${decisionColor(r.decision)};font-weight:600;white-space:nowrap;">${esc(r.decision)}</td>
+            <td style="white-space:nowrap;">${esc(r.agent_id)}</td>
             <td>${esc(r.action)} <code>${esc(r.resource)}</code></td>
-            <td><code>${esc(decisionCodes(r).join(', '))}</code></td>
-            <td><button class="sm" data-action="showDecision" data-arg="${esc(r.decision_id)}">Why?</button></td></tr>`).join('')
-        }</tbody></table>`;
+            <td><code>${esc(decisionCodes(r).join(', '))}</code><span class="row-chevron" aria-hidden="true">&#9656;</span></td></tr>`).join('')
+        }</tbody></table></div>`;
       } catch (err) {
         showBanner(err.message, 'error');
       }
@@ -1706,79 +2075,8 @@
       });
     }
 
-    // Propose modal
-    function syncPropExecMode() {
-      const action = document.getElementById('prop-action').value;
-      const risk = document.getElementById('prop-risk').value;
-      const resEl = document.getElementById('prop-resource');
-      document.getElementById('prop-exec-mode').value = defaultExecModeFor(action, risk, resEl ? resEl.value : '');
-    }
-
-    function syncPropScope() {
-      const box = document.getElementById('prop-scope-box');
-      const res = document.getElementById('prop-resource').value.trim();
-      if (!isTableResource(res)) { box.innerHTML = ''; return; }
-      if (!box.firstChild) { box.innerHTML = scopeFormHtml('prop', false); scopeChanged('prop'); }
-    }
-
-    function openProposeModal() {
-      syncPropScope();
-      const callout = document.getElementById('prop-exclusion-callout');
-      callout.classList.add('hidden');
-      callout.textContent = '';
-      syncPropExecMode();
-      document.getElementById('propose-modal').classList.remove('hidden');
-    }
-
-    function openProposeForResource(resource, excludedCsv, stdCount) {
-      document.getElementById('prop-resource').value = resource || '';
-      const subjFilter = (document.getElementById('tree-subject-filter')?.value || '').trim();
-      if (subjFilter && !document.getElementById('prop-subject').value.trim()) {
-        document.getElementById('prop-subject').value = subjFilter;
-      }
-      const callout = document.getElementById('prop-exclusion-callout');
-      const excluded = (excludedCsv || '').split(',').map(s => s.trim()).filter(Boolean);
-      if (excluded.length) {
-        callout.innerHTML = `This grant covers <strong>${Number(stdCount) || 0}</strong> standard items under <code>${esc(resource)}</code>. <strong>${excluded.length}</strong> item(s) detected as sensitive/protected by name (<code>${esc(excluded.join(', '))}</code>) are excluded and will remain denied unless approved individually. Detection is best-effort and name-based, so review the folder contents before granting.`;
-        callout.classList.remove('hidden');
-      } else {
-        callout.classList.add('hidden');
-      }
-      syncPropExecMode();
-      syncPropScope();
-      document.getElementById('propose-modal').classList.remove('hidden');
-    }
-
-    function closeProposeModal() { document.getElementById('propose-modal').classList.add('hidden'); }
-    async function submitProposal() {
-      try {
-        const resource = document.getElementById('prop-resource').value.trim();
-        const scope = isTableResource(resource) ? readScope('prop', true) : null;
-        const stepConds = readPropStepConditions();
-        const payload = {
-            subject: document.getElementById('prop-subject').value.trim(),
-            action: document.getElementById('prop-action').value,
-            resource: document.getElementById('prop-resource').value.trim(),
-            risk_level: document.getElementById('prop-risk').value,
-            execution_mode: document.getElementById('prop-exec-mode').value,
-            reasoning: document.getElementById('prop-reasoning').value.trim() || null,
-        };
-        if (scope) payload.data_scope = scope;
-        if (stepConds.length) payload.step_conditions = stepConds;
-        await api('/api/grants/propose', { method: 'POST', body: JSON.stringify(payload) });
-        closeProposeModal();
-        document.getElementById('prop-scope-box').innerHTML = '';
-        document.getElementById('prop-step-conds').innerHTML = '';
-        showBanner('Grant proposal staged in Approval Queue.', 'success');
-        switchTab('queue');
-        await refreshAll();
-      } catch (err) {
-        showBanner(err.message, 'error');
-      }
-    }
-
     // Guided Onboarding Wizard
-    const WIZ_STEPS = 5;
+    const WIZ_STEPS = 6;
     let wiz = null;
 
     let defaultScanRoot = null;
@@ -1788,17 +2086,25 @@
         mode,                   // 'onboard' | 'add' | 'review'
         agentSlug: '',          // used in 'add' and 'review' modes
         existingGrants: [],     // active grants for the agent in 'review' mode
-        pendingGrants: [],      // pending grants for the agent in 'review' mode
+        pendingGrants: [],      // pending proposed grants loaded from RDF (resumable!)
         revokeIds: new Set(),   // grant_ids marked for revocation in 'review' mode
         modeChanges: {},        // grant_id -> 'standing'|'require_human_approval' (immutable supersede)
+        stepCondChanges: {},    // grant_id -> StepCondition[] (immutable supersede)
         execModes: {},          // itemKey -> 'standing'|'require_human_approval'
+        durations: {},          // grantKey -> '900'|'3600'|'86400'|'604800'|'2592000'|'indefinite'
+        stagedByKey: {},        // "action::resource" -> grant_id (auto-saved RDF drafts)
+        stepConditions: {},     // itemKey -> StepCondition[]
+        stepCondOpen: {},       // itemKey -> bool
+        closeTab: 'agents',     // tab to land on when closing wizard
         servers: [],            // discovered MCP servers
+        serverCollapsed: {},    // server_id -> bool (collapse loaded tool table)
         platforms: [],          // detected agentic platforms on this machine
         listings: {},           // server_id -> tool listing
         toolSel: {},            // "sid::tool" -> action (single-purpose tools)
         toolOpSel: {},          // "sid::tool" -> Set(['read','create','update','delete'])
         toolConstraints: {},    // "sid::tool" -> [{param, op, value}]
         toolCondOpen: {},       // "sid::tool" -> bool
+        toolRuleTab: {},        // "sid::tool" -> 'params'|'deps'
         wholeServer: {},        // server_id -> true
         workspaces: [],         // [{path, name}] added in Step 3
         wsExpanded: {},         // "ws::rel" -> true
@@ -1816,6 +2122,8 @@
         tableSel: {},           // "<sourceKey>::<table>" -> {access, allowedCols: Set, expanded: bool, table}
         codeTree: null,
         codeSel: {},            // key -> grant object
+        termCatalog: [],        // loaded from /api/onboarding/terminal-commands
+        termSel: {},            // resource -> {label, resource, risk, default_mode, egress}
         workspace: null,
       };
     }
@@ -1828,7 +2136,11 @@
         const el = document.getElementById(id);
         if (el) el.value = '';
       });
+      const dlpEl = document.getElementById('wiz-agent-dlp');
+      if (dlpEl) dlpEl.checked = false;
       document.getElementById('wiz-agent-existing').innerHTML = '';
+      const dsEl = document.getElementById('wiz-draft-status');
+      if (dsEl) dsEl.textContent = '';
       document.getElementById('wiz-review-before').classList.remove('hidden');
       document.getElementById('wiz-review-done').classList.add('hidden');
       ['wiz-platforms', 'wiz-servers', 'wiz-files-list', 'wiz-files-plan', 'wiz-code-dirs', 'wiz-gh-status', 'wiz-gh-repo-list', 'wiz-gh-selected', 'wiz-code-tree', 'wiz-snippets'].forEach(id => {
@@ -1882,7 +2194,7 @@
         wiz.existingGrants = summary ? (summary.active_grants || []) : [];
         wiz.pendingGrants = summary ? (summary.pending_grants || []) : [];
         titleEl.textContent = `Review Permissions — agent:${wiz.agentSlug}`;
-        subEl.textContent = 'Inspect active permissions, revoke what is no longer needed, or add new permissions using the same steps.';
+        subEl.textContent = 'Review active permissions, switch Auto/Review mode, edit conditions, or revoke access. Click Next to add more, or jump to Review & Apply to save changes.';
         renderCurrentPermsReview(summary);
       }
 
@@ -1921,6 +2233,12 @@
           <span class="badge low">${c.approved || 0} active</span>
           ${c.proposed ? `<span class="badge medium">${c.proposed} pending</span>` : ''}
         </div>
+      </div>
+      <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+        <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;font-size:12px;">
+          <input type="checkbox" ${p.data_leak_protection === 'true' ? 'checked' : ''} data-change-action="wizToggleAgentDlp" data-arg="${esc(wiz.agentSlug)}" style="margin-top:2px;" />
+          <span><strong>Data-Leak Protection</strong> — <span style="color:var(--muted);">Block outbound HTTP, API, or messaging calls if this agent read secrets or confidential data earlier in the same run.</span></span>
+        </label>
       </div>`;
 
       const groups = { 'MCP Connectors': [], 'Files & Folders': [], 'Codebases': [], 'Databases & Tables': [], 'Other': [] };
@@ -1940,36 +2258,45 @@
           const origMode = g.execution_mode === 'require_human_approval' ? 'require_human_approval' : 'standing';
           const curMode = wiz.modeChanges[g.grant_id] || origMode;
           const changed = curMode !== origMode;
+          const condKey = `existing::${g.grant_id}`;
+          const curStepConds = wiz.stepCondChanges[g.grant_id] !== undefined ? wiz.stepCondChanges[g.grant_id] : (g.step_conditions || []);
+          const condChanged = wiz.stepCondChanges[g.grant_id] !== undefined;
           const modeLabel = curMode === 'require_human_approval' ? 'Review' : 'Auto';
           const modeCls = curMode === 'require_human_approval' ? 'mode-review' : 'mode-auto';
           const modeTip = curMode === 'require_human_approval'
-            ? 'Requires human review before execution — click to switch to Auto (creates a superseding grant with timestamp)'
-            : 'Auto-allow at runtime — click to require Human Review (creates a superseding grant with timestamp)';
-          return `<div class="dir-row" style="padding:5px 8px;${marked ? 'opacity:0.65;text-decoration:line-through;' : ''}">
-            <span style="display:flex;align-items:center;gap:6px;font-size:12px;">
-              <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
-              <strong>${esc(g.action)}</strong>
-              <code>${esc(g.resource)}</code>
-              ${changed ? '<span class="badge medium">mode changed</span>' : ''}
-            </span>
-            <span style="display:flex;align-items:center;gap:8px;">
-              <button type="button" class="mode-pill ${modeCls}" ${marked ? 'disabled' : ''} data-action="wizToggleExistingMode" data-arg="${esc(g.grant_id)}" title="${esc(modeTip)}">${modeLabel}</button>
-              <label style="font-size:12px;color:${marked ? 'var(--red)' : 'var(--muted)'};cursor:pointer;display:flex;align-items:center;gap:4px;">
-                <input type="checkbox" ${marked ? 'checked' : ''} data-change-action="wizToggleRevokeExisting" data-arg="${esc(g.grant_id)}" /> Revoke
-              </label>
-            </span>
+            ? 'Requires human review before execution — click to switch to Auto (change recorded in history)'
+            : 'Runs automatically — click to require Human Review (change recorded in history)';
+          return `<div class="dir-row" style="flex-direction:column;align-items:stretch;padding:7px 10px;${marked ? 'opacity:0.55;text-decoration:line-through;' : ''}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="display:flex;align-items:center;gap:8px;font-size:13px;flex-wrap:wrap;">
+                <span>${formatHumanPermission(g.action, g.resource)}</span>
+                ${g.effective_until ? `<span style="font-size:11px;color:var(--muted);">until ${fmtTime(g.effective_until)}</span>` : '<span style="font-size:11px;color:var(--muted);">no expiry</span>'}
+                ${changed ? '<span class="badge medium">mode updated</span>' : ''}
+                ${condChanged ? '<span class="badge medium">conditions updated</span>' : ''}
+              </span>
+              <span style="display:flex;align-items:center;gap:6px;">
+                ${!marked ? renderStepCondTrigger(condKey, 'existing', curStepConds.length) : ''}
+                <button type="button" class="mode-pill ${modeCls}" ${marked ? 'disabled' : ''} data-action="wizToggleExistingMode" data-arg="${esc(g.grant_id)}" title="${esc(modeTip)}">${modeLabel}</button>
+                <label style="font-size:12px;color:${marked ? 'var(--red)' : 'var(--muted)'};cursor:pointer;display:flex;align-items:center;gap:4px;">
+                  <input type="checkbox" ${marked ? 'checked' : ''} data-change-action="wizToggleRevokeExisting" data-arg="${esc(g.grant_id)}" /> Revoke
+                </label>
+              </span>
+            </div>
+            ${!marked ? renderStepCondChips(condKey, 'existing', curStepConds) : ''}
+            ${!marked ? renderStepCondDrawer(condKey, 'existing') : ''}
           </div>`;
         }).join('')}
       `).join('');
 
       const pendingSection = wiz.pendingGrants.length
-        ? `<h4 style="margin:10px 0 4px;font-size:13px;color:var(--amber);">Pending in Approval Queue (${wiz.pendingGrants.length})</h4>`
-          + wiz.pendingGrants.map(g => `<div class="dir-row" style="padding:4px 8px;font-size:12px;color:var(--muted);">
-              <span><span class="badge medium">proposed</span> ${esc(g.action)} <code>${esc(g.resource)}</code></span>
+        ? `<h4 style="margin:12px 0 4px;font-size:13px;color:var(--amber);">Saved Drafts (${wiz.pendingGrants.length})</h4>
+           <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Not active yet — continue to <strong>Grant Duration</strong> and <strong>Review &amp; Apply</strong> to activate them.</div>`
+          + wiz.pendingGrants.map(g => `<div class="dir-row" style="padding:5px 10px;font-size:12px;color:var(--muted);">
+              <span><span class="badge medium">draft</span> ${formatHumanPermission(g.action, g.resource)}</span>
             </div>`).join('')
         : '';
 
-      listEl.innerHTML = (sections || '<div class="empty-state" style="padding:14px;"><p>No active grants yet for this agent. Click <strong>Next</strong> to add permissions.</p></div>') + pendingSection;
+      listEl.innerHTML = (sections || '<div class="empty-state" style="padding:14px;"><p>No active permissions yet for this agent. Click <strong>Next</strong> to add MCP tools, files, or codebases.</p></div>') + pendingSection;
     }
 
     function wizToggleRevokeExisting(grantId, checked) {
@@ -2012,12 +2339,302 @@
       else if (target === 'files') renderWorkspaceTrees();
       else if (target === 'local') renderCodeWorkspaces();
       else if (target === 'github') renderSelectedGithubRepos();
+      else if (target === 'terminal') renderTerminalCommands();
+      else if (target === 'duration') renderDurationStep();
       else if (target === 'review') renderReview();
+    }
+
+    // ── Unified Workflow & Cross-Agent Conditional Permissions Builder ──
+    function getStepCondsForKey(key) {
+      if (!wiz) return [];
+      if (key.startsWith('existing::')) {
+        const gid = key.slice('existing::'.length);
+        if (wiz.stepCondChanges && wiz.stepCondChanges[gid] !== undefined) return wiz.stepCondChanges[gid];
+        const g = (wiz.existingGrants || []).find(x => x.grant_id === gid);
+        return (g && g.step_conditions) ? g.step_conditions : [];
+      }
+      return (wiz.stepConditions && wiz.stepConditions[key]) || [];
+    }
+
+    function setStepCondsForKey(key, list) {
+      if (key.startsWith('existing::')) {
+        const gid = key.slice('existing::'.length);
+        wiz.stepCondChanges[gid] = list;
+        return;
+      }
+      if (list.length) wiz.stepConditions[key] = list;
+      else delete wiz.stepConditions[key];
+    }
+
+    function rerenderStepCondTarget(target) {
+      if (target === 'existing') {
+        const summary = allAgentsSummary.find(a => a.slug === wiz.agentSlug);
+        renderCurrentPermsReview(summary);
+      } else if (target === 'mcp') renderServers();
+      else if (target === 'terminal') renderTerminalCommands();
+      else if (target === 'duration') renderDurationStep();
+      else if (target === 'review') renderReview();
+    }
+
+    function formatStepCondChip(c) {
+      const who = c.source_agent === 'self' ? 'this agent' : (c.source_agent || 'any agent');
+      if (c.kind === 'agent_status') {
+        const statusLabels = { active: 'is active', inactive: 'is inactive', has_active_run: 'has active run', no_active_run: 'has no active run' };
+        return `requires ${c.source_agent} ${statusLabels[c.expected_status] || c.expected_status}`;
+      }
+      if (c.kind === 'requires_step') {
+        return `requires ${who}: ${c.action || '*'} ${c.resource || '*'} (${c.outcome || 'success'})`;
+      }
+      if (c.kind === 'forbids_prior_step') {
+        const what = c.resource || (c.min_sensitivity ? `sensitivity >= ${c.min_sensitivity}` : '*');
+        return `forbids prior ${who}: ${c.action || '*'} ${what}`;
+      }
+      if (c.kind === 'result_binding') {
+        return `${c.bind_param} ${c.op} prior(${who}: ${c.resource || '*'}).${c.result_field}`;
+      }
+      return c.kind || 'condition';
+    }
+
+    function getKnownAgentOptions() {
+      const set = new Set();
+      for (const a of (allAgentsSummary || [])) { if (a.agent_id) set.add(a.agent_id); }
+      for (const g of (allGrants || [])) { if (g.subject && g.subject.startsWith('agent:')) set.add(g.subject); }
+      const curSlug = wizAgentSlug();
+      if (curSlug) set.delete(`agent:${curSlug}`);
+      return Array.from(set).sort();
+    }
+
+    function getKnownResourceOptions() {
+      const set = new Set();
+      for (const srv of ((wiz && wiz.servers) || [])) {
+        for (const t of (((wiz.listings || {})[srv.id] || {}).tools || [])) {
+          if (t.resource) set.add(t.resource);
+        }
+      }
+      for (const g of (allGrants || [])) { if (g.resource) set.add(g.resource); }
+      return Array.from(set).sort().slice(0, 120);
+    }
+
+    function renderStepCondTrigger(key, target, countOverride = null) {
+      const conds = getStepCondsForKey(key);
+      const count = countOverride !== null ? countOverride : conds.length;
+      const isOpen = !!(wiz && wiz.stepCondOpen && wiz.stepCondOpen[key]);
+      const tip = isOpen
+        ? 'Hide workflow / agent dependency conditions'
+        : (count
+            ? `${count} workflow/agent condition(s) — click to add or edit`
+            : 'Add workflow or cross-agent dependency condition (e.g. requires another agent or prior tool run)');
+      const branchIcon = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M6 9v6"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
+      const activeStyle = (isOpen || count)
+        ? 'display:inline-flex;align-items:center;gap:3px;padding:2px 6px;border-color:rgba(16,185,129,0.65);color:#6ee7b7;background:rgba(16,185,129,0.14);'
+        : 'display:inline-flex;align-items:center;gap:3px;padding:2px 6px;';
+      return `<button type="button" class="sm" style="${activeStyle}" data-action="wizToggleStepCond" data-target="${esc(target)}" data-arg="${esc(key)}" title="${esc(tip)}" aria-label="${esc(tip)}">${branchIcon}${count ? `<span style="font-size:10px;font-weight:700;">${count}</span>` : ''}</button>`;
+    }
+
+    function renderStepCondChips(key, target, condsOverride = null) {
+      const conds = condsOverride !== null ? condsOverride : getStepCondsForKey(key);
+      if (!conds.length) return '';
+      return `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;">${conds.map((c, idx) =>
+        `<span class="badge low" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;">${esc(formatStepCondChip(c))} <button type="button" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;" data-action="wizRemoveStepCond" data-target="${esc(target)}" data-idx="${idx}" data-arg="${esc(key)}" title="Remove condition">&times;</button></span>`
+      ).join('')}</div>`;
+    }
+
+    function renderStepCondFormBody(key, target, showCloseBtn = true) {
+      const safeId = key.replace(/[^A-Za-z0-9_-]/g, '_');
+      const otherAgents = getKnownAgentOptions();
+      const resources = getKnownResourceOptions();
+      const datalistId = `sc-res-list-${safeId}`;
+      const agentOptionsHtml = [
+        `<option value="self">This agent (self)</option>`,
+        ...otherAgents.map(a => `<option value="${esc(a)}">${esc(a)}</option>`),
+        `<option value="">Any agent in run</option>`,
+        `<option value="__custom__">Other agent ID...</option>`,
+      ].join('');
+      return `<div style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Rule Type
+            <select id="sc-kind-${safeId}" data-change-action="wizStepCondKindChange" data-arg="${safeId}" style="font-size:12px;padding:4px 6px;">
+              <option value="requires_step">Requires prior tool / step</option>
+              <option value="agent_status">Requires another agent's status</option>
+              <option value="forbids_prior_step">Forbids prior tool / step</option>
+              <option value="result_binding">Match param to prior result</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Agent
+            <select id="sc-agent-${safeId}" data-change-action="wizStepCondAgentChange" data-arg="${safeId}" style="font-size:12px;padding:4px 6px;">
+              ${agentOptionsHtml}
+            </select>
+            <input id="sc-agent-custom-${safeId}" class="hidden" placeholder="agent:other-agent" style="font-size:12px;padding:4px 6px;margin-top:4px;" />
+          </label>
+        </div>
+        <div id="sc-status-row-${safeId}" class="hidden">
+          <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);max-width:240px;">
+            Required Agent Status
+            <select id="sc-exp-status-${safeId}" style="font-size:12px;padding:4px 6px;">
+              <option value="active">is Active</option>
+              <option value="inactive">is Inactive</option>
+              <option value="has_active_run">has an active run</option>
+              <option value="no_active_run">has no active run</option>
+            </select>
+          </label>
+        </div>
+        <div id="sc-step-row-${safeId}" style="display:grid;grid-template-columns:110px 1fr 130px;gap:8px;align-items:end;">
+          <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Action
+            <select id="sc-action-${safeId}" style="font-size:12px;padding:4px 6px;">
+              <option value="">any</option>
+              <option value="execute" selected>execute</option>
+              <option value="read">read</option>
+              <option value="write">write</option>
+              <option value="delete">delete</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Prior Tool or Resource
+            <input id="sc-resource-${safeId}" list="${datalistId}" placeholder="e.g. mcp/stripe/get_order, table/orders" style="font-size:12px;padding:4px 6px;" />
+            <datalist id="${datalistId}">${resources.map(r => `<option value="${esc(r)}"></option>`).join('')}</datalist>
+          </label>
+          <label id="sc-outcome-wrap-${safeId}" style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Outcome
+            <select id="sc-outcome-${safeId}" style="font-size:12px;padding:4px 6px;">
+              <option value="success" selected>succeeded</option>
+              <option value="error">errored</option>
+              <option value="denied">was denied</option>
+              <option value="approval_required">awaiting approval</option>
+            </select>
+          </label>
+          <label id="sc-sens-wrap-${safeId}" class="hidden" style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Min Sensitivity
+            <select id="sc-min-sens-${safeId}" style="font-size:12px;padding:4px 6px;">
+              <option value="">any</option>
+              <option value="internal">internal+</option>
+              <option value="confidential">confidential+</option>
+              <option value="restricted">restricted+</option>
+            </select>
+          </label>
+        </div>
+        <div id="sc-bind-row-${safeId}" class="hidden" style="display:grid;grid-template-columns:1fr 90px 1fr;gap:8px;">
+          <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Current Parameter
+            <input id="sc-bind-param-${safeId}" placeholder="e.g. amount" style="font-size:12px;padding:4px 6px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Operator
+            <select id="sc-bind-op-${safeId}" style="font-size:12px;padding:4px 6px;">
+              <option value="lte">&lt;=</option><option value="lt">&lt;</option>
+              <option value="eq">==</option><option value="neq">!=</option>
+              <option value="gte">&gt;=</option><option value="gt">&gt;</option>
+              <option value="contains">contains</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+            Prior Result Field
+            <input id="sc-res-field-${safeId}" placeholder="e.g. refundable_total" style="font-size:12px;padding:4px 6px;" />
+          </label>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button type="button" class="sm primary" data-action="wizAddStepCond" data-target="${esc(target)}" data-arg="${esc(key)}">+ Add dependency</button>
+          ${showCloseBtn ? `<button type="button" class="sm" data-action="wizToggleStepCond" data-target="${esc(target)}" data-arg="${esc(key)}">Done</button>` : ''}
+        </div>
+      </div>`;
+    }
+
+    function renderStepCondDrawer(key, target) {
+      if (!(wiz && wiz.stepCondOpen && wiz.stepCondOpen[key])) return '';
+      return `<div style="margin-top:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.55);">
+        <div style="font-size:12px;font-weight:600;margin-bottom:8px;">Workflow &amp; Agent Dependencies</div>
+        ${renderStepCondFormBody(key, target, true)}
+      </div>`;
+    }
+
+    function wizToggleStepCond(key, target) {
+      wiz.stepCondOpen[key] = !wiz.stepCondOpen[key];
+      rerenderStepCondTarget(target);
+    }
+
+    function wizStepCondKindChange(safeId, kind) {
+      const statusRow = document.getElementById(`sc-status-row-${safeId}`);
+      const stepRow = document.getElementById(`sc-step-row-${safeId}`);
+      const bindRow = document.getElementById(`sc-bind-row-${safeId}`);
+      const outcomeWrap = document.getElementById(`sc-outcome-wrap-${safeId}`);
+      const sensWrap = document.getElementById(`sc-sens-wrap-${safeId}`);
+      const agentSel = document.getElementById(`sc-agent-${safeId}`);
+      if (statusRow) statusRow.classList.toggle('hidden', kind !== 'agent_status');
+      if (stepRow) stepRow.classList.toggle('hidden', kind === 'agent_status');
+      if (bindRow) bindRow.classList.toggle('hidden', kind !== 'result_binding');
+      if (outcomeWrap) outcomeWrap.classList.toggle('hidden', kind === 'forbids_prior_step');
+      if (sensWrap) sensWrap.classList.toggle('hidden', kind !== 'forbids_prior_step');
+      if (agentSel && kind === 'agent_status' && (agentSel.value === 'self' || agentSel.value === '')) {
+        const otherOpt = [...agentSel.options].find(o => o.value.startsWith('agent:'));
+        agentSel.value = otherOpt ? otherOpt.value : '__custom__';
+        wizStepCondAgentChange(safeId, agentSel.value);
+      }
+    }
+
+    function wizStepCondAgentChange(safeId, val) {
+      const customEl = document.getElementById(`sc-agent-custom-${safeId}`);
+      if (customEl) customEl.classList.toggle('hidden', val !== '__custom__');
+    }
+
+    function wizAddStepCond(key, target) {
+      const safeId = key.replace(/[^A-Za-z0-9_-]/g, '_');
+      const kind = (document.getElementById(`sc-kind-${safeId}`)?.value || 'requires_step').trim();
+      let sourceAgent = (document.getElementById(`sc-agent-${safeId}`)?.value || '').trim();
+      if (sourceAgent === '__custom__') {
+        sourceAgent = (document.getElementById(`sc-agent-custom-${safeId}`)?.value || '').trim();
+      }
+      if (sourceAgent && sourceAgent !== 'self' && !sourceAgent.startsWith('agent:')) {
+        sourceAgent = `agent:${sourceAgent}`;
+      }
+      const cond = { kind };
+      if (sourceAgent) cond.source_agent = sourceAgent;
+      if (kind === 'agent_status') {
+        if (!sourceAgent || sourceAgent === 'self') {
+          showBanner('Choose another agent for an agent status condition.', 'warn');
+          return;
+        }
+        cond.expected_status = document.getElementById(`sc-exp-status-${safeId}`)?.value || 'active';
+      } else {
+        const action = (document.getElementById(`sc-action-${safeId}`)?.value || '').trim();
+        const resource = (document.getElementById(`sc-resource-${safeId}`)?.value || '').trim();
+        if (action) cond.action = action;
+        if (resource) cond.resource = resource;
+        if (kind === 'requires_step') {
+          if (!action && !resource) { showBanner('Specify at least a tool/resource or action.', 'warn'); return; }
+          cond.outcome = document.getElementById(`sc-outcome-${safeId}`)?.value || 'success';
+        } else if (kind === 'forbids_prior_step') {
+          const sens = (document.getElementById(`sc-min-sens-${safeId}`)?.value || '').trim();
+          if (sens) cond.min_sensitivity = sens;
+          if (!action && !resource && !sens) { showBanner('Specify a resource, action, or sensitivity.', 'warn'); return; }
+        } else if (kind === 'result_binding') {
+          const bindParam = (document.getElementById(`sc-bind-param-${safeId}`)?.value || '').trim();
+          const op = (document.getElementById(`sc-bind-op-${safeId}`)?.value || 'lte').trim();
+          const resField = (document.getElementById(`sc-res-field-${safeId}`)?.value || '').trim();
+          if (!resource && !action) { showBanner('Specify the prior tool or resource.', 'warn'); return; }
+          if (!bindParam || !resField) { showBanner('Enter both the current parameter and prior result field.', 'warn'); return; }
+          cond.outcome = document.getElementById(`sc-outcome-${safeId}`)?.value || 'success';
+          cond.bind_param = bindParam;
+          cond.op = op;
+          cond.result_field = resField;
+        }
+      }
+      const list = [...getStepCondsForKey(key), cond];
+      setStepCondsForKey(key, list);
+      rerenderStepCondTarget(target);
+    }
+
+    function wizRemoveStepCond(key, idx, target) {
+      const list = [...getStepCondsForKey(key)];
+      list.splice(Number(idx), 1);
+      setStepCondsForKey(key, list);
+      rerenderStepCondTarget(target);
     }
 
     function closeWizard() {
       document.getElementById('wizard-modal').classList.add('hidden');
-      switchTab('queue');
+      switchTab((wiz && wiz.closeTab) || 'agents');
       refreshAll();
     }
 
@@ -2051,6 +2668,8 @@
           if (p.display_name && !document.getElementById('wiz-agent-name').value) document.getElementById('wiz-agent-name').value = p.display_name;
           if (p.purpose && !document.getElementById('wiz-agent-purpose').value) document.getElementById('wiz-agent-purpose').value = p.purpose;
           if (p.owner && !document.getElementById('wiz-agent-owner').value) document.getElementById('wiz-agent-owner').value = p.owner;
+          const dlpEl = document.getElementById('wiz-agent-dlp');
+          if (dlpEl) dlpEl.checked = p.data_leak_protection === 'true';
         } catch (err) {
           out.innerHTML = `<div class="banner warn">${esc(err.message)}</div>`;
         }
@@ -2064,6 +2683,7 @@
         return false;
       }
       if (wiz && (wiz.mode === 'add' || wiz.mode === 'review')) {
+        wiz.pendingGrants = (allGrants || []).filter(g => g.subject === `agent:${slug}` && g.status === 'proposed');
         return true;
       }
       try {
@@ -2075,8 +2695,10 @@
             purpose: document.getElementById('wiz-agent-purpose').value,
             owner: document.getElementById('wiz-agent-owner').value,
             runtime: wizRuntime(),
+            data_leak_protection: !!document.getElementById('wiz-agent-dlp')?.checked,
           }),
         });
+        wiz.pendingGrants = (allGrants || []).filter(g => g.subject === `agent:${slug}` && g.status === 'proposed');
         return true;
       } catch (err) {
         showBanner(err.message, 'error');
@@ -2169,57 +2791,83 @@
               const opCls = { read: 'on-read', create: 'on-write', update: 'on-write', delete: 'on-delete' };
               const opLabel = { read: 'Read', create: 'Create', update: 'Update', delete: 'Delete' };
               const conds = wiz.toolConstraints[key] || [];
+              const stepConds = getStepCondsForKey(`mcp::${key}`);
+              const totalRules = conds.length + stepConds.length;
               const condOpen = !!wiz.toolCondOpen[key];
               const params = t.parameters || [];
               const safeId = key.replace(/[^A-Za-z0-9_-]/g, '_');
+              const activeRuleTab = wiz.toolRuleTab[key] || (params.length ? 'params' : 'deps');
               const pillsHtml = hasOps
                 ? `<div class="perm-pills" style="margin-top:4px;">${ops.map(op => {
                     const active = selOps.has(op);
                     return `<button type="button" class="perm-pill ${active ? opCls[op] : ''}" ${whole ? 'disabled' : ''} data-action="wizToolOpPill" data-op="${esc(op)}" data-arg="${esc(key)}" title="Allow ${esc(opLabel[op] || op)} on ${esc(t.name)}">${esc(opLabel[op] || op)}</button>`;
                   }).join('')}</div>`
                 : '';
-              const condChips = conds.length
-                ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;">${conds.map((c, idx) => `<span class="badge medium" style="display:inline-flex;align-items:center;gap:4px;">if <code>${esc(c.param)}</code> ${esc(c.op)} <code>${esc(c.value)}</code> <button type="button" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;" data-action="wizRemoveToolCond" data-idx="${idx}" data-arg="${esc(key)}">&times;</button></span>`).join('')}</div>`
-                : '';
-              const paramSelectHtml = params.length
-                ? `<select id="cond-param-${safeId}" data-change-action="wizCondParamChange" data-arg="${safeId}" style="min-width:160px;font-size:11px;padding:3px 6px;">
-                    ${params.map(p => `<option value="${esc(p.name)}" title="${esc(p.description || '')}">${esc(p.name)} (${esc(p.type)}${p.required ? ', required' : ''})</option>`).join('')}
-                    <option value="__custom__">Custom parameter...</option>
-                  </select>
-                  <input id="cond-param-custom-${safeId}" class="hidden" placeholder="custom param name" style="width:130px;font-size:11px;padding:3px 6px;" />`
-                : `<input id="cond-param-${safeId}" placeholder="parameter name" style="width:140px;font-size:11px;padding:3px 6px;" />`;
-              const condEditor = condOpen
-                ? `<div style="margin-top:6px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:rgba(99,102,241,0.06);">
-                    <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">
-                      ${paramSelectHtml}
-                      <select id="cond-op-${safeId}" style="font-size:11px;padding:3px 6px;">
-                        <option value="eq">== equals</option>
-                        <option value="neq">!= not equals</option>
-                        <option value="lte">&lt;= at most (max)</option>
-                        <option value="lt">&lt; less than</option>
-                        <option value="gte">&gt;= at least (min)</option>
-                        <option value="gt">&gt; greater than</option>
-                        <option value="contains">contains</option>
-                        <option value="not_contains">does not contain</option>
-                        <option value="starts_with">starts with</option>
-                        <option value="ends_with">ends with</option>
-                      </select>
-                      <input id="cond-val-${safeId}" placeholder="value (e.g. 20, my-worker)" style="width:140px;font-size:11px;padding:3px 6px;" />
-                      <button type="button" class="sm primary" data-action="wizAddToolCond" data-arg="${esc(key)}">Add</button>
-                      <button type="button" class="sm" data-action="wizToggleToolCond" data-arg="${esc(key)}" title="Collapse condition editor">Close</button>
-                    </div>
+              const allRuleChips = (conds.length || stepConds.length)
+                ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:5px;">
+                    ${conds.map((c, idx) => `<span class="badge medium" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;">if <code>${esc(c.param)}</code> ${esc(c.op)} <code>${esc(c.value)}</code> <button type="button" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;" data-action="wizRemoveToolCond" data-idx="${idx}" data-arg="${esc(key)}" title="Remove rule">&times;</button></span>`).join('')}
+                    ${stepConds.map((c, idx) => `<span class="badge low" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;">${esc(formatStepCondChip(c))} <button type="button" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;" data-action="wizRemoveStepCond" data-target="mcp" data-idx="${idx}" data-arg="${esc(`mcp::${key}`)}" title="Remove dependency">&times;</button></span>`).join('')}
                   </div>`
                 : '';
-              const showCondBtn = params.length > 0 && (sel || conds.length > 0 || condOpen);
-              const condTip = condOpen
-                ? 'Hide parameter conditions'
-                : (conds.length
-                    ? `${conds.length} parameter condition(s) — click to add or remove`
-                    : 'Add parameter conditions (e.g. max amount, specific worker)');
+              const paramSelectHtml = params.length
+                ? `<select id="cond-param-${safeId}" data-change-action="wizCondParamChange" data-arg="${safeId}" style="font-size:12px;padding:4px 6px;width:100%;">
+                    ${params.map(p => `<option value="${esc(p.name)}" title="${esc(p.description || '')}">${esc(p.name)} (${esc(p.type)}${p.required ? ', req' : ''})</option>`).join('')}
+                    <option value="__custom__">Custom parameter...</option>
+                  </select>
+                  <input id="cond-param-custom-${safeId}" class="hidden" placeholder="custom param name" style="font-size:12px;padding:4px 6px;margin-top:4px;width:100%;" />`
+                : `<input id="cond-param-${safeId}" placeholder="e.g. amount, worker_name" style="font-size:12px;padding:4px 6px;width:100%;" />`;
+              const paramTabBody = `<div style="display:flex;flex-direction:column;gap:8px;">
+                <div style="display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:8px;align-items:start;">
+                  <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                    Parameter
+                    ${paramSelectHtml}
+                  </label>
+                  <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                    Condition
+                    <select id="cond-op-${safeId}" style="font-size:12px;padding:4px 6px;">
+                      <option value="eq">== equals</option>
+                      <option value="neq">!= not equals</option>
+                      <option value="lte">&lt;= at most (max)</option>
+                      <option value="lt">&lt; less than</option>
+                      <option value="gte">&gt;= at least (min)</option>
+                      <option value="gt">&gt; greater than</option>
+                      <option value="contains">contains</option>
+                      <option value="not_contains">does not contain</option>
+                      <option value="starts_with">starts with</option>
+                      <option value="ends_with">ends with</option>
+                    </select>
+                  </label>
+                  <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                    Value
+                    <input id="cond-val-${safeId}" placeholder="e.g. 20, my-worker" style="font-size:12px;padding:4px 6px;" />
+                  </label>
+                </div>
+                <div>
+                  <button type="button" class="sm primary" data-action="wizAddToolCond" data-arg="${esc(key)}">+ Add limit</button>
+                </div>
+              </div>`;
+              const unifiedRuleDrawer = condOpen
+                ? `<div style="margin-top:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.55);">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">
+                      <div style="display:flex;gap:6px;">
+                        <button type="button" class="sm ${activeRuleTab === 'params' ? 'primary' : ''}" data-action="wizToolRuleTab" data-tab="params" data-arg="${esc(key)}">Parameter Limits${conds.length ? ` (${conds.length})` : ''}</button>
+                        <button type="button" class="sm ${activeRuleTab === 'deps' ? 'primary' : ''}" data-action="wizToolRuleTab" data-tab="deps" data-arg="${esc(key)}">Workflow &amp; Agent Dependencies${stepConds.length ? ` (${stepConds.length})` : ''}</button>
+                      </div>
+                      <button type="button" class="sm" data-action="wizToggleToolCond" data-arg="${esc(key)}">Done</button>
+                    </div>
+                    ${activeRuleTab === 'params' ? paramTabBody : renderStepCondFormBody(`mcp::${key}`, 'mcp', false)}
+                  </div>`
+                : '';
+              const showRulesBtn = sel && !whole;
+              const rulesTip = condOpen
+                ? 'Hide tool rules'
+                : (totalRules
+                    ? `${totalRules} rule(s) set — click to edit parameter limits or workflow/agent dependencies`
+                    : 'Add rules (parameter limits or workflow/agent dependencies)');
               const slidersIcon = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2" fill="currentColor"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2" fill="currentColor"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>';
-              const condBtnStyle = condOpen || conds.length
-                ? 'display:inline-flex;align-items:center;gap:3px;padding:2px 5px;border-color:rgba(99,102,241,0.7);color:#a5b4fc;background:rgba(99,102,241,0.16);'
-                : 'display:inline-flex;align-items:center;gap:3px;padding:2px 5px;';
+              const rulesBtnStyle = condOpen || totalRules
+                ? 'display:inline-flex;align-items:center;gap:3px;padding:2px 6px;border-color:rgba(99,102,241,0.7);color:#a5b4fc;background:rgba(99,102,241,0.16);'
+                : 'display:inline-flex;align-items:center;gap:3px;padding:2px 6px;';
               const mcpDefaultMode = (t.destructive_hint || t.suggested_risk === 'high' || t.suggested_risk === 'critical' || selOps.has('delete'))
                 ? 'require_human_approval'
                 : 'standing';
@@ -2229,22 +2877,34 @@
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     <code>${esc(t.name)}</code>
                     ${sel && !whole ? renderExecModePill(`mcp::${key}`, mcpDefaultMode, 'mcp') : ''}
-                    ${showCondBtn ? `<button type="button" class="sm" style="${condBtnStyle}" data-action="wizToggleToolCond" data-arg="${esc(key)}" title="${esc(condTip)}" aria-label="${esc(condTip)}">${slidersIcon}${conds.length ? `<span style="font-size:10px;font-weight:700;">${conds.length}</span>` : ''}</button>` : ''}
+                    ${showRulesBtn ? `<button type="button" class="sm" style="${rulesBtnStyle}" data-action="wizToggleToolCond" data-arg="${esc(key)}" title="${esc(rulesTip)}" aria-label="${esc(rulesTip)}">${slidersIcon}${totalRules ? `<span style="font-size:10px;font-weight:700;">${totalRules}</span>` : ''}</button>` : ''}
                   </div>
-                  ${pillsHtml}${condChips}${condEditor}
+                  ${pillsHtml}${allRuleChips}${unifiedRuleDrawer}
                 </td>
                 <td style="vertical-align:top;"><span class="badge ${esc(t.suggested_risk)}">${esc(t.suggested_risk)}</span></td>
                 <td style="vertical-align:top;color:var(--muted);">${esc(hints || '-')}</td>
                 <td style="vertical-align:top;color:var(--muted);">${esc((t.description || '').slice(0, 140))}</td></tr>`;
             }).join('')}</tbody></table>`;
         }
+        const hasLoaded = !!(listing && !listing.loading && !listing.error && (listing.tools || []).length >= 0);
+        const collapsed = !!(wiz.serverCollapsed && wiz.serverCollapsed[srv.id]);
+        const prefix = `${srv.id}::`;
+        let selCount = 0;
+        if (wiz.wholeServer[srv.id]) selCount = ((listing && listing.tools) || []).length || 1;
+        else {
+          for (const k of Object.keys(wiz.toolSel || {})) { if (k.startsWith(prefix)) selCount += 1; }
+          for (const [k, s] of Object.entries(wiz.toolOpSel || {})) { if (k.startsWith(prefix) && s && s.size) selCount += 1; }
+        }
         return `<div class="card" style="margin-bottom:8px;">
           <div class="card-header">
-            <div><strong>${esc(srv.name)}</strong> <span class="badge medium">${esc(srv.transport)}</span>${srv.platform_label ? ` <span class="badge">${esc(srv.platform_label)}</span>` : ''}${srv.cached_tool_count ? ` <span class="badge low">${srv.cached_tool_count} tools cached</span>` : ''}${srv.untrusted ? ' <span class="badge high">project config</span>' : ''}
+            <div><strong>${esc(srv.name)}</strong> <span class="badge medium">${esc(srv.transport)}</span>${srv.platform_label ? ` <span class="badge">${esc(srv.platform_label)}</span>` : ''}${srv.cached_tool_count ? ` <span class="badge low">${srv.cached_tool_count} tools</span>` : ''}${selCount ? ` <span class="badge low" style="background:rgba(16,185,129,0.2);color:#6ee7b7;">${wiz.wholeServer[srv.id] ? 'all selected' : `${selCount} selected`}</span>` : ''}${srv.untrusted ? ' <span class="badge high">project config</span>' : ''}
               <div style="font-size:11px;color:var(--muted);word-break:break-all;"><code>${esc(where)}</code></div>
               <div style="font-size:11px;color:var(--muted);">from ${esc(srv.source_file)}${details ? ' &middot; ' + details : ''}</div>${untrusted}</div>
-            <button class="sm ${listing && !listing.error ? '' : 'primary'}" data-action="wizConnect" data-arg="${esc(srv.id)}">${listing && !listing.error && !listing.loading ? 'Reload tools' : 'Load tools'}</button>
-          </div>${body}</div>`;
+            <div style="display:flex;gap:6px;align-items:center;">
+              ${hasLoaded ? `<button type="button" class="sm" data-action="wizToggleServerCollapse" data-arg="${esc(srv.id)}">${collapsed ? 'Expand' : 'Collapse'}</button>` : ''}
+              <button class="sm ${hasLoaded ? '' : 'primary'}" data-action="wizConnect" data-arg="${esc(srv.id)}">${hasLoaded ? 'Reload' : 'Load tools'}</button>
+            </div>
+          </div>${collapsed ? '' : body}</div>`;
       }).join('');
     }
 
@@ -3144,9 +3804,87 @@
       if (checked) { const it = codeItem(key); if (it && it.grantable !== false) wiz.codeSel[key] = it; } else delete wiz.codeSel[key];
     }
 
+    // ── Step 4b: Terminal & Git Commands ──
+    async function wizLoadTerminalCommands() {
+      if (!wiz.termCatalog.length) {
+        try {
+          const res = await api('/api/onboarding/terminal-commands');
+          wiz.termCatalog = res.groups || [];
+        } catch (_) {
+          wiz.termCatalog = [];
+        }
+      }
+      renderTerminalCommands();
+    }
+
+    function renderTerminalCommands() {
+      const box = document.getElementById('wiz-term-list');
+      if (!box) return;
+      const customItems = Object.values(wiz.termSel || {}).filter(x => x._custom);
+      const groups = [...(wiz.termCatalog || [])];
+      if (customItems.length) groups.push({ group: 'Custom Commands', items: customItems });
+      box.innerHTML = groups.map(grp => `
+        <div style="margin-bottom:10px;">
+          <div style="font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;margin-bottom:4px;">${esc(grp.group)}</div>
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            ${grp.items.map(it => {
+              const res = it.resource;
+              const checked = !!(wiz.termSel && wiz.termSel[res]);
+              const condKey = `grant::execute ${res}`;
+              return `<div class="dir-row" style="flex-direction:column;align-items:stretch;padding:5px 8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
+                    <input type="checkbox" ${checked ? 'checked' : ''} data-change-action="wizTermToggle" data-arg="${esc(res)}" />
+                    <span>${esc(it.label)}</span>
+                    <code style="font-size:11px;color:var(--muted);">${esc(res)}</code>
+                  </label>
+                  ${checked ? `<span style="display:flex;align-items:center;gap:6px;">
+                    ${renderStepCondTrigger(condKey, 'terminal')}
+                    ${renderExecModePill(condKey, it.default_mode || 'standing', 'terminal')}
+                  </span>` : ''}
+                </div>
+                ${checked ? renderStepCondChips(condKey, 'terminal') : ''}
+                ${checked ? renderStepCondDrawer(condKey, 'terminal') : ''}
+              </div>`;
+            }).join('')}
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function wizTermToggle(resource, checked) {
+      if (checked) {
+        let found = null;
+        for (const grp of (wiz.termCatalog || [])) {
+          found = (grp.items || []).find(i => i.resource === resource);
+          if (found) break;
+        }
+        wiz.termSel[resource] = found || { label: resource.replace(/^infra\/cmd\//, '').replace(/\//g, ' '), resource, risk: 'medium', default_mode: 'require_human_approval', _custom: true };
+      } else {
+        delete wiz.termSel[resource];
+      }
+      renderTerminalCommands();
+    }
+
+    function wizAddCustomCmd() {
+      const inp = document.getElementById('wiz-custom-cmd');
+      if (!inp) return;
+      const raw = inp.value.trim().toLowerCase();
+      if (!raw) return;
+      const parts = raw.split(/\s+/).filter(Boolean).slice(0, 3);
+      if (!parts.every(p => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(p))) {
+        showBanner('Use simple command names like "make" or "cargo test".', 'warn');
+        return;
+      }
+      const resource = `infra/cmd/${parts.join('/')}`;
+      wiz.termSel[resource] = { label: parts.join(' '), resource, risk: 'medium', default_mode: 'require_human_approval', _custom: true };
+      inp.value = '';
+      renderTerminalCommands();
+    }
+
     // ── Step 5: review ──
     function collectWizardGrants() {
-      const groups = { mcp: [], templates: [], files: [], code: [], tables: [] };
+      const groups = { mcp: [], templates: [], files: [], code: [], tables: [], terminal: [] };
       const byId = Object.fromEntries(wiz.servers.map(s => [s.id, s]));
       for (const sid of Object.keys(wiz.wholeServer)) {
         const srv = byId[sid]; if (!srv) continue;
@@ -3158,6 +3896,9 @@
         const srv = byId[sid];
         if (!srv || !t || wiz.wholeServer[sid]) continue;
         const conds = wiz.toolConstraints[key] || [];
+        const stepConds = getStepCondsForKey(`grant::execute ${t.resource}`).length
+          ? getStepCondsForKey(`grant::execute ${t.resource}`)
+          : getStepCondsForKey(`mcp::${key}`);
         const mcpDef = (t.destructive_hint || t.suggested_risk === 'high' || t.suggested_risk === 'critical') ? 'require_human_approval' : 'standing';
         groups.mcp.push({
           action: 'execute',
@@ -3169,7 +3910,9 @@
           reasoning: (t.description || '').slice(0, 200) || `Tool ${t.name} on ${srv.name}`,
           execution_mode: getExecMode(`grant::execute ${t.resource}`, getExecMode(`mcp::${key}`, mcpDef)),
           param_constraints: conds.length ? conds : undefined,
+          step_conditions: stepConds.length ? stepConds : undefined,
           _scope_note: _fmtConds(conds),
+          _step_cond_key: `mcp::${key}`,
         });
       }
       const opRisk = { read: 'low', create: 'medium', update: 'medium', delete: 'high' };
@@ -3180,6 +3923,9 @@
         const conds = wiz.toolConstraints[key] || [];
         for (const op of ['read', 'create', 'update', 'delete']) {
           if (!opSet.has(op)) continue;
+          const opStepConds = getStepCondsForKey(`grant::execute ${t.resource}/${op}`).length
+            ? getStepCondsForKey(`grant::execute ${t.resource}/${op}`)
+            : getStepCondsForKey(`mcp::${key}`);
           groups.mcp.push({
             action: 'execute',
             risk_level: opRisk[op] || 'medium',
@@ -3193,7 +3939,9 @@
               getExecMode(`mcp::${key}`, op === 'delete' ? 'require_human_approval' : 'standing')
             ),
             param_constraints: conds.length ? conds : undefined,
+            step_conditions: opStepConds.length ? opStepConds : undefined,
             _scope_note: _fmtConds(conds),
+            _step_cond_key: `mcp::${key}`,
           });
         }
       }
@@ -3301,6 +4049,21 @@
           _scope_note: scopeNote,
         });
       }
+      for (const it of Object.values(wiz.termSel || {})) {
+        const gkey = `grant::execute ${it.resource}`;
+        const stepConds = getStepCondsForKey(gkey);
+        groups.terminal.push({
+          action: 'execute',
+          resource: it.resource,
+          risk_level: it.risk || 'medium',
+          sensitivity: it.egress ? 'confidential' : 'internal',
+          egress: !!it.egress,
+          evidence: `terminal-cmd:${it.label}`,
+          reasoning: `Allow local command: ${it.label}`,
+          execution_mode: getExecMode(gkey, it.default_mode || 'standing'),
+          step_conditions: stepConds.length ? stepConds : undefined,
+        });
+      }
       const all = [];
       const seen = new Set();
       for (const g of [...groups.mcp, ...groups.templates, ...groups.files, ...groups.code, ...groups.tables]) {
@@ -3315,55 +4078,254 @@
       return { groups, all };
     }
 
+    function getGrantDuration(gkey) {
+      return (wiz && wiz.durations && wiz.durations[gkey]) || '86400';
+    }
+
+    function formatDurationLabel(val) {
+      const map = { '900': '15 min', '3600': '1 hour', '86400': '24 hours', '604800': '7 days', '2592000': '30 days', 'indefinite': 'Indefinite' };
+      return map[val] || '24 hours';
+    }
+
+    function wizSetGrantDuration(gkey, val) {
+      wiz.durations[gkey] = val || '86400';
+      if (wizStep === 6) renderReview();
+    }
+
+    function wizSetAllDurations(val) {
+      if (!val) return;
+      const allItems = collectAllPendingAndNew();
+      for (const item of allItems) {
+        wiz.durations[`grant::${item.action} ${item.resource}`] = val;
+      }
+      renderDurationStep();
+    }
+
+    function collectAllPendingAndNew() {
+      const { all } = collectWizardGrants();
+      for (const g of all) {
+        const gkey = `grant::${g.action} ${g.resource}`;
+        const directConds = getStepCondsForKey(gkey);
+        if (directConds.length) g.step_conditions = directConds;
+      }
+      const seen = new Set(all.map(g => `${g.action}::${g.resource}`));
+      const resumed = [];
+      for (const pg of (wiz.pendingGrants || [])) {
+        const k = `${pg.action}::${pg.resource}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        resumed.push({
+          action: pg.action,
+          resource: pg.resource,
+          risk_level: pg.risk_level || 'medium',
+          sensitivity: pg.sensitivity || 'internal',
+          execution_mode: getExecMode(`grant::${pg.action} ${pg.resource}`, pg.requested_execution_mode || pg.execution_mode || 'standing'),
+          step_conditions: getStepCondsForKey(`grant::${pg.action} ${pg.resource}`).length
+            ? getStepCondsForKey(`grant::${pg.action} ${pg.resource}`)
+            : (pg.step_conditions || undefined),
+          data_scope: pg.requested_data_scope || pg.data_scope || undefined,
+          _resumed_grant_id: pg.grant_id,
+          _scope_note: pg.param_constraints_summary || '',
+        });
+      }
+      return [...all, ...resumed];
+    }
+
+    async function wizSaveDraftProgress() {
+      const slug = wizAgentSlug();
+      if (!slug || !wiz) return;
+      try { if (Object.keys(wiz.files).length) await wizPlanFiles(); } catch (_) {}
+      const { all } = collectWizardGrants();
+      const pendingKeys = new Set((wiz.pendingGrants || []).map(g => `${g.action}::${g.resource}`));
+      const toStage = [];
+      for (const g of all) {
+        const key = `${g.action}::${g.resource}`;
+        if (wiz.stagedByKey[key] || pendingKeys.has(key)) continue;
+        const gkey = `grant::${g.action} ${g.resource}`;
+        const directConds = getStepCondsForKey(gkey);
+        if (directConds.length) g.step_conditions = directConds;
+        toStage.push(g);
+      }
+      if (!toStage.length) return;
+      const statusEl = document.getElementById('wiz-draft-status');
+      if (statusEl) statusEl.textContent = 'Saving draft...';
+      try {
+        const res = await api('/api/onboarding/stage', {
+          method: 'POST',
+          body: JSON.stringify({ agent_id: `agent:${slug}`, grants: toStage }),
+        });
+        for (const sg of (res.grants || [])) {
+          wiz.stagedByKey[`${sg.action}::${sg.resource}`] = sg.grant_id;
+        }
+        if (statusEl) {
+          const totalDrafts = Object.keys(wiz.stagedByKey).length + (wiz.pendingGrants || []).length;
+          statusEl.textContent = `Draft saved (${totalDrafts} pending)`;
+        }
+      } catch (_) {
+        if (statusEl) statusEl.textContent = '';
+      }
+    }
+
+    function formatHumanPermission(action, resource) {
+      const res = resource || '';
+      if (res.startsWith('mcp/')) {
+        const parts = res.slice(4).split('/');
+        if (parts.length >= 3) {
+          return `<strong>${esc(parts[0])}</strong> &rarr; <code>${esc(parts[1])}</code> <span style="color:var(--muted);">(${esc(parts.slice(2).join('/'))})</span>`;
+        }
+        if (parts.length === 2) {
+          return `<strong>${esc(parts[0])}</strong> &rarr; <code>${esc(parts[1])}</code>`;
+        }
+      }
+      if (res.startsWith('table/')) {
+        return `<strong>table</strong> &rarr; <code>${esc(res.slice(6))}</code> <span style="color:var(--muted);">(${esc(action)})</span>`;
+      }
+      if (res.startsWith('infra/cmd/')) {
+        return `<strong>cmd</strong> &rarr; <code>${esc(res.slice(10).replace(/\//g, ' '))}</code>`;
+      }
+      if (res.startsWith('code/github/')) {
+        return `<strong>github</strong> &rarr; <code>${esc(res.slice(12))}</code> <span style="color:var(--muted);">(${esc(action)})</span>`;
+      }
+      if (res.startsWith('code/')) {
+        return `<code>${esc(res.slice(5))}</code> <span style="color:var(--muted);">(${esc(action)})</span>`;
+      }
+      return `<strong>${esc(action)}</strong> <code>${esc(res)}</code>`;
+    }
+
+    async function renderDurationStep() {
+      try { if (Object.keys(wiz.files).length) await wizPlanFiles(); } catch (_) {}
+      const slug = wizAgentSlug();
+      document.getElementById('wiz-dur-agent').textContent = `agent:${slug}`;
+      const items = collectAllPendingAndNew();
+      const el = document.getElementById('wiz-dur-list');
+      if (!items.length) {
+        el.innerHTML = '<div class="banner warn">No new or pending permissions selected yet. Go back to Steps 2–4 to choose tools, files, or codebases, or click Next if you are only updating existing permissions.</div>';
+        return;
+      }
+      const durOptions = [
+        ['900', '15 minutes'],
+        ['3600', '1 hour'],
+        ['86400', '24 hours'],
+        ['604800', '7 days'],
+        ['2592000', '30 days'],
+        ['indefinite', 'No expiry'],
+      ];
+      const rows = items.map(g => {
+        const gkey = `grant::${g.action} ${g.resource}`;
+        const curDur = getGrantDuration(gkey);
+        return `<tr>
+          <td style="padding:8px 10px;">
+            ${formatHumanPermission(g.action, g.resource)}
+            ${g._resumed_grant_id ? '<span class="badge medium" style="margin-left:6px;font-size:10px;">draft</span>' : ''}
+          </td>
+          <td style="padding:8px 10px;width:90px;">${renderExecModePill(gkey, g.execution_mode || 'standing', 'duration')}</td>
+          <td style="padding:8px 10px;width:155px;text-align:right;">
+            <select data-change-action="wizSetGrantDuration" data-arg="${esc(gkey)}" style="font-size:12px;padding:4px 8px;width:140px;">
+              ${durOptions.map(([v, lbl]) => `<option value="${v}" ${curDur === v ? 'selected' : ''}>${lbl}</option>`).join('')}
+            </select>
+          </td>
+        </tr>`;
+      }).join('');
+      el.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:0.04em;">
+            <th align="left" style="padding:6px 10px;">Permission</th>
+            <th align="left" style="padding:6px 10px;">Mode</th>
+            <th align="right" style="padding:6px 10px;">Expires After</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    }
+
     async function renderReview() {
       try { if (Object.keys(wiz.files).length) await wizPlanFiles(); } catch (err) { showBanner(err.message, 'error'); }
       const { groups, all } = collectWizardGrants();
+      for (const g of all) {
+        const gkey = `grant::${g.action} ${g.resource}`;
+        const directConds = getStepCondsForKey(gkey);
+        if (directConds.length) g.step_conditions = directConds;
+      }
+      const allCombined = collectAllPendingAndNew();
+      const resumedOnly = allCombined.filter(g => g._resumed_grant_id);
+      if (resumedOnly.length) groups.resumed = resumedOnly;
       const revokeList = (wiz.existingGrants || []).filter(g => wiz.revokeIds && wiz.revokeIds.has(g.grant_id));
-      const modeUpdateList = (wiz.existingGrants || []).filter(
-        g => wiz.modeChanges && wiz.modeChanges[g.grant_id] && !(wiz.revokeIds && wiz.revokeIds.has(g.grant_id))
+      const supersedeList = (wiz.existingGrants || []).filter(
+        g => !(wiz.revokeIds && wiz.revokeIds.has(g.grant_id))
+          && ((wiz.modeChanges && wiz.modeChanges[g.grant_id]) || (wiz.stepCondChanges && wiz.stepCondChanges[g.grant_id] !== undefined))
       );
       document.getElementById('wiz-review-agent').textContent = `agent:${wizAgentSlug()}`;
-      document.getElementById('wiz-total-count').textContent = all.length;
-      const labels = { mcp: 'MCP connectors', templates: 'Templates', files: 'Files and folders', code: 'Codebases', tables: 'Database tables' };
-      const row = g => {
-        const gkey = `grant::${g.action} ${g.resource}`;
-        return `<div class="grant-item" style="padding:6px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <div class="grant-title" style="font-size:13px;">
-            <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span><span>${esc(g.action)}</span><span class="mono-pill">${esc(g.resource)}</span>${g._scope_note ? `<span style="font-size:11px;color:var(--muted);">(${esc(g._scope_note)})</span>` : ''}
-          </div>
-          ${renderExecModePill(gkey, g.execution_mode || 'standing', 'review')}
-        </div>`;
-      };
-      const addHtml = Object.entries(groups).filter(([, v]) => v.length).map(([k, v]) => `<h4 style="margin:10px 0 4px;">New: ${labels[k]} (${v.length})</h4>${v.map(row).join('')}`).join('');
-      const modeHtml = modeUpdateList.length
-        ? `<h4 style="margin:10px 0 4px;color:var(--amber);">Execution Mode Updates via Supersede (${modeUpdateList.length})</h4>`
-          + modeUpdateList.map(g => {
-              const nm = wiz.modeChanges[g.grant_id];
-              const lbl = nm === 'require_human_approval' ? 'Auto → Human Review' : 'Human Review → Auto';
+      document.getElementById('wiz-total-count').textContent = allCombined.length;
+      const labels = { mcp: 'MCP Connectors', templates: 'Templates', files: 'Files & Folders', code: 'Codebases', tables: 'Database Tables', terminal: 'Terminal & Git Commands', resumed: 'Resumed Drafts' };
+      const buildTable = (list) => `<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:8px;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:0.04em;">
+            <th align="left" style="padding:5px 10px;">Permission</th>
+            <th align="left" style="padding:5px 10px;width:85px;">Mode</th>
+            <th align="left" style="padding:5px 10px;width:100px;">Duration</th>
+            <th align="left" style="padding:5px 10px;">Conditions</th>
+          </tr>
+        </thead>
+        <tbody>${list.map(g => {
+          const gkey = `grant::${g.action} ${g.resource}`;
+          const stepConds = g.step_conditions || getStepCondsForKey(gkey);
+          const durLbl = formatDurationLabel(getGrantDuration(gkey));
+          const modeVal = getExecMode(gkey, g.execution_mode || 'standing');
+          const modeBadge = modeVal === 'require_human_approval'
+            ? '<span class="mode-pill mode-review" style="cursor:default;">Review</span>'
+            : '<span class="mode-pill mode-auto" style="cursor:default;">Auto</span>';
+          const condParts = [];
+          if (g._scope_note) condParts.push(esc(g._scope_note));
+          for (const c of stepConds) condParts.push(esc(formatStepCondChip(c)));
+          const condCell = condParts.length
+            ? condParts.map(t => `<div style="font-size:11px;color:var(--muted);">${t}</div>`).join('')
+            : '<span style="font-size:12px;color:var(--muted);">None</span>';
+          return `<tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
+            <td style="padding:7px 10px;">${formatHumanPermission(g.action, g.resource)}</td>
+            <td style="padding:7px 10px;">${modeBadge}</td>
+            <td style="padding:7px 10px;font-size:12px;">${esc(durLbl)}</td>
+            <td style="padding:7px 10px;">${condCell}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table>`;
+      const addHtml = Object.entries(groups).filter(([, v]) => v.length).map(([k, v]) =>
+        `<h4 style="margin:10px 0 4px;font-size:13px;">${labels[k]} (${v.length})</h4>${buildTable(v)}`
+      ).join('');
+      const modeHtml = supersedeList.length
+        ? `<h4 style="margin:10px 0 4px;font-size:13px;color:var(--amber);">Updates to Existing Permissions (${supersedeList.length})</h4>`
+          + supersedeList.map(g => {
+              const nm = wiz.modeChanges && wiz.modeChanges[g.grant_id];
+              const scUpdated = wiz.stepCondChanges && wiz.stepCondChanges[g.grant_id] !== undefined;
+              const notes = [];
+              if (nm) notes.push(nm === 'require_human_approval' ? 'Auto → Review' : 'Review → Auto');
+              if (scUpdated) {
+                const cnt = (wiz.stepCondChanges[g.grant_id] || []).length;
+                notes.push(cnt ? `${cnt} condition(s)` : 'conditions cleared');
+              }
               return `<div class="grant-item" style="padding:6px 12px;border-color:rgba(245,158,11,0.45);"><div class="grant-title" style="font-size:13px;">
-                <span class="badge medium">supersede</span><span>${esc(g.action)}</span><span class="mono-pill">${esc(g.resource)}</span><span style="font-size:11px;color:var(--amber);">(${esc(lbl)})</span></div></div>`;
+                <span class="badge medium">update</span>${formatHumanPermission(g.action, g.resource)}<span style="font-size:11px;color:var(--amber);">(${esc(notes.join(' · '))})</span></div></div>`;
             }).join('')
         : '';
       const revHtml = revokeList.length
-        ? `<h4 style="margin:10px 0 4px;color:var(--red);">To Revoke via Graph (${revokeList.length})</h4>`
+        ? `<h4 style="margin:10px 0 4px;font-size:13px;color:var(--red);">Permissions to Revoke (${revokeList.length})</h4>`
           + revokeList.map(g => `<div class="grant-item" style="padding:6px 12px;border-color:rgba(239,68,68,0.4);"><div class="grant-title" style="font-size:13px;">
-              <span class="badge high">revoke</span><span>${esc(g.action)}</span><span class="mono-pill">${esc(g.resource)}</span></div></div>`).join('')
+              <span class="badge high">revoke</span>${formatHumanPermission(g.action, g.resource)}</div></div>`).join('')
         : '';
-      document.getElementById('wiz-review-list').innerHTML = (addHtml + modeHtml + revHtml) || '<div class="banner warn">No changes selected yet. Go back and pick tools, files, code, or update an existing grant.</div>';
+      document.getElementById('wiz-review-list').innerHTML = (addHtml + modeHtml + revHtml) || '<div class="banner warn">No changes selected yet. Go back and pick tools, files, code, or update an existing permission.</div>';
       const stageBtn = document.getElementById('wiz-stage');
       if (stageBtn) {
         const parts = [];
-        if (all.length) parts.push(`${all.length} Propose`);
-        if (modeUpdateList.length) parts.push(`${modeUpdateList.length} Supersede`);
+        if (allCombined.length) parts.push(`${allCombined.length} Active`);
+        if (supersedeList.length) parts.push(`${supersedeList.length} Update`);
         if (revokeList.length) parts.push(`${revokeList.length} Revoke`);
-        stageBtn.textContent = parts.length > 1 || modeUpdateList.length || revokeList.length
-          ? `Apply (${parts.join(', ')})`
-          : 'File Grant Requests';
+        stageBtn.textContent = parts.length > 1 || supersedeList.length || revokeList.length
+          ? `Set Permissions (${parts.join(', ')})`
+          : 'Set Permissions';
       }
-      const sensitive = all.some(g => ['restricted', 'confidential'].includes(g.sensitivity) || (g.resource || '').startsWith('secret/'));
-      const egress = all.some(g => g.egress || (['execute', 'write', 'delete'].includes(g.action) && /^(api|http|queue|channel)\//.test(g.resource || '')));
+      const sensitive = allCombined.some(g => ['restricted', 'confidential'].includes(g.sensitivity) || (g.resource || '').startsWith('secret/'));
+      const egress = allCombined.some(g => g.egress || (['execute', 'write', 'delete'].includes(g.action) && /^(api|http|queue|channel)\//.test(g.resource || '')));
       const warn = document.getElementById('wiz-warnings');
-      warn.textContent = 'Sensitive data access combined with a way to send data out lets a prompt-injected agent leak that data. Approval of such a pair is blocked by the lethal-trifecta rule; consider dropping one side.';
+      warn.textContent = 'Sensitive data access combined with outbound egress is blocked by the lethal-trifecta safety rule; consider dropping one side.';
       warn.classList.toggle('hidden', !(sensitive && egress));
     }
 
@@ -3391,12 +4353,19 @@
         document.getElementById('wiz-code-enabled').classList.toggle('hidden', !scanRootConfigured);
         wizSetCodeMode(wiz.codeMode || 'local');
         if (scanRootConfigured) renderCodeWorkspaces();
+        wizLoadTerminalCommands();
+      }
+      if (wizStep === 5) {
+        renderDurationStep();
       }
       if (wizStep === WIZ_STEPS && !done) renderReview();
     }
 
     async function wizNav(delta) {
       if (delta > 0 && wizStep === 1 && !(await wizSaveAgent())) return;
+      if (delta > 0 && wizStep >= 2 && wizStep <= 5) {
+        await wizSaveDraftProgress();
+      }
       wizStep = Math.max(1, Math.min(WIZ_STEPS, wizStep + delta));
       updateWizardUI();
     }
@@ -3408,36 +4377,94 @@
         showBanner('Select or enter an agent first.', 'warn');
         return;
       }
+      if (targetStep > wizStep && wizStep >= 2) {
+        await wizSaveDraftProgress();
+      }
       wizStep = Math.max(1, Math.min(WIZ_STEPS, targetStep));
       updateWizardUI();
     }
 
     async function stageOnboarding() {
       const slug = wizAgentSlug();
-      const { all } = collectWizardGrants();
+      const allCombined = collectAllPendingAndNew();
+      const activeKeys = new Set(allCombined.map(g => `${g.action}::${g.resource}`));
       const revokeIds = Array.from(wiz.revokeIds || []);
-      const modeEntries = Object.entries(wiz.modeChanges || {}).filter(([gid]) => !wiz.revokeIds.has(gid));
-      if (!all.length && !revokeIds.length && !modeEntries.length) {
-        showBanner('Choose at least one new permission, mode change, or grant to revoke.', 'warn');
+      const supersedeIds = Array.from(new Set([
+        ...Object.keys(wiz.modeChanges || {}),
+        ...Object.keys(wiz.stepCondChanges || {}),
+      ])).filter(gid => !wiz.revokeIds.has(gid));
+      if (!allCombined.length && !revokeIds.length && !supersedeIds.length) {
+        showBanner('Choose at least one new permission, update, or grant to revoke.', 'warn');
         return;
       }
       try {
+        // 1. Stage any selections not yet saved as drafts in RDF
+        const toStage = allCombined.filter(g => !g._resumed_grant_id && !wiz.stagedByKey[`${g.action}::${g.resource}`]);
         let stagedRes = null;
-        if (all.length) {
+        if (toStage.length) {
           stagedRes = await api('/api/onboarding/stage', {
             method: 'POST',
-            body: JSON.stringify({ agent_id: `agent:${slug}`, grants: all }),
+            body: JSON.stringify({ agent_id: `agent:${slug}`, grants: toStage }),
           });
+          for (const sg of (stagedRes.grants || [])) {
+            wiz.stagedByKey[`${sg.action}::${sg.resource}`] = sg.grant_id;
+          }
         }
+        // 2. Cleanly reject any earlier auto-staged drafts that were later unchecked
+        for (const [k, gid] of Object.entries(wiz.stagedByKey || {})) {
+          if (!activeKeys.has(k)) {
+            try {
+              await api(`/api/grants/${encodeURIComponent(gid)}/reject`, {
+                method: 'POST',
+                body: JSON.stringify({ reason: 'Deselected before completing onboarding' }),
+              });
+            } catch (_) {}
+          }
+        }
+        // 3. Approve each selected grant with its individual duration & execution mode
+        let approvedCount = 0;
+        const heldForReview = [];
+        for (const g of allCombined) {
+          const gid = g._resumed_grant_id || wiz.stagedByKey[`${g.action}::${g.resource}`];
+          if (!gid) continue;
+          const gkey = `grant::${g.action} ${g.resource}`;
+          const durVal = getGrantDuration(gkey);
+          const approveBody = {
+            execution_mode: getExecMode(gkey, g.execution_mode || 'standing'),
+          };
+          if (durVal && durVal !== 'indefinite') {
+            approveBody.ttl_seconds = Number(durVal);
+          }
+          if (g.data_scope) {
+            approveBody.data_scope = g.data_scope;
+          }
+          try {
+            await api(`/api/grants/${encodeURIComponent(gid)}/approve`, {
+              method: 'POST',
+              body: JSON.stringify(approveBody),
+            });
+            approvedCount += 1;
+          } catch (err) {
+            heldForReview.push({ action: g.action, resource: g.resource, detail: err.message });
+          }
+        }
+        // 4. Apply supersede updates & revocations on existing active grants
         let supersededCount = 0;
-        for (const [gid, newMode] of modeEntries) {
+        for (const gid of supersedeIds) {
+          const orig = (wiz.existingGrants || []).find(x => x.grant_id === gid);
+          const effMode = (wiz.modeChanges && wiz.modeChanges[gid])
+            || (orig && orig.execution_mode === 'require_human_approval' ? 'require_human_approval' : 'standing');
+          const supBody = {
+            execution_mode: effMode,
+            reasoning: 'Updated execution mode / conditional dependencies during permission review',
+            acknowledge_recommendation: true,
+          };
+          if (wiz.stepCondChanges && wiz.stepCondChanges[gid] !== undefined) {
+            supBody.step_conditions = wiz.stepCondChanges[gid];
+          }
           await api(`/api/grants/${encodeURIComponent(gid)}/supersede`, {
             method: 'POST',
-            body: JSON.stringify({
-              execution_mode: newMode,
-              reasoning: `Execution mode changed to ${newMode} during permission review`,
-              acknowledge_recommendation: true,
-            }),
+            body: JSON.stringify(supBody),
           });
           supersededCount += 1;
         }
@@ -3452,29 +4479,73 @@
         document.getElementById('wiz-review-before').classList.add('hidden');
         document.getElementById('wiz-review-done').classList.remove('hidden');
         const parts = [];
-        if (stagedRes) {
-          parts.push(`Filed ${stagedRes.staged_count} request(s) by onboarding agent <code>${esc(stagedRes.onboarding_agent_id || '-')}</code> for <code>${esc(stagedRes.agent_id)}</code>.`);
+        if (approvedCount) {
+          parts.push(`Activated <strong>${approvedCount}</strong> permission(s) for <code>agent:${esc(slug)}</code>.`);
         }
         if (supersededCount) {
-          parts.push(`Superseded ${supersededCount} active grant(s) via PermissionGraph.edit_and_supersede_grant (full RDF history & timestamp recorded).`);
+          parts.push(`Updated <strong>${supersededCount}</strong> existing permission(s) (previous versions recorded in history).`);
         }
         if (revokedCount) {
-          parts.push(`Revoked ${revokedCount} active grant(s) via PermissionGraph.revoke_grant.`);
+          parts.push(`Revoked <strong>${revokedCount}</strong> permission(s).`);
         }
-        document.getElementById('wiz-onboarding-agent').innerHTML = parts.join(' ');
-        const refused = (stagedRes && stagedRes.refused) || [];
+        if (heldForReview.length) {
+          parts.push(`<strong>${heldForReview.length}</strong> permission(s) were held in the Approval Queue due to safety checks or review flags.`);
+        }
+        const doneBanner = document.getElementById('wiz-done-banner');
+        if (doneBanner) {
+          doneBanner.textContent = heldForReview.length
+            ? `Permissions set (${approvedCount} active, ${heldForReview.length} held in Approval Queue for review).`
+            : 'Permissions are set and active.';
+        }
+        wiz.closeTab = heldForReview.length ? 'queue' : 'agents';
+        document.getElementById('wiz-onboarding-agent').innerHTML = parts.join('<br/>');
+        const refused = [...((stagedRes && stagedRes.refused) || []), ...heldForReview];
         document.getElementById('wiz-refused').innerHTML = refused.length
-          ? `<div class="banner error">Not filed (never permitted): ${refused.map(r => `${esc(r.action)} <code>${esc(r.resource)}</code> (${esc(r.code)}, decision <code>${esc(r.decision_id || '-')}</code>)`).join('; ')}</div>`
+          ? `<div class="banner warn"><strong>Held / Refused (${refused.length}):</strong> ${refused.map(r => `${esc(r.action)} <code>${esc(r.resource)}</code> (${esc(r.detail || r.code || 'Held in Approval Queue')})`).join('; ')}</div>`
           : '';
-        if (all.length) {
-          const usedServers = new Set([...Object.keys(wiz.wholeServer), ...Object.keys(wiz.toolSel).map(k => k.split('::')[0])]);
-          const snip = await api('/api/onboarding/snippets', { method: 'POST', body: JSON.stringify({ agent_id: slug, runtime: wizRuntime(), server_ids: Array.from(usedServers) }) });
-          const block = (title, text) => text ? `<strong style="font-size:13px;">${esc(title)}</strong><pre class="snippet">${esc(text)}</pre>` : '';
-          const note = text => text ? `<div style="font-size:12px;color:var(--muted);margin:4px 0 8px;">${esc(text)}</div>` : '';
-          document.getElementById('wiz-snippets').innerHTML =
-            block('MCP client config (shadow mode first)', snip.mcp_config_json) + note(snip.mcp_config_note) + note(snip.remote_servers_note)
-            + block('Python: guard your framework tools', snip.python_sdk)
-            + note(snip.workspace_note);
+        if (allCombined.length) {
+          const usedServers = new Set([
+            ...Object.keys(wiz.wholeServer),
+            ...Object.keys(wiz.toolSel).map(k => k.split('::')[0]),
+            ...Object.keys(wiz.toolOpSel || {}).map(k => k.split('::')[0]),
+          ]);
+          let snip = {};
+          try {
+            snip = await api('/api/onboarding/snippets', { method: 'POST', body: JSON.stringify({ agent_id: slug, runtime: wizRuntime(), server_ids: Array.from(usedServers) }) });
+          } catch (_) {}
+          const mcpCode = snip.mcp_config_json || JSON.stringify({
+            mcpServers: {
+              "my-server": {
+                command: "rac",
+                args: ["mcp-proxy", "--agent", `agent:${slug}`, "--server", "my-server", "--mode", "enforce", "--", "npx", "-y", "<upstream-mcp-server>"]
+              }
+            }
+          }, null, 2);
+          const fwCode = snip.python_sdk || `from agent_rac import PermissionGraph, RacGuard\nfrom agent_rac.integrations import guard_tools, make_adk_before_tool_callback, make_openai_tool_guardrail\n\ngraph = PermissionGraph(store_path="./perm-store")\nrac = RacGuard(graph, agent_id="agent:${slug}", mode="enforce")\n\n# LangChain / LangGraph, CrewAI, OpenAI, or PydanticAI\nsafe_tools = guard_tools(my_tools, graph, agent_id="agent:${slug}")\n\n# Google ADK / OpenAI Agents SDK\nadk_cb = make_adk_before_tool_callback(rac)\nopenai_guard = make_openai_tool_guardrail(rac)`;
+          const customPyCode = `from agent_rac import PermissionGraph, RacGuard, extract_sql_resource, extract_file_resource, extract_http_resource\n\ngraph = PermissionGraph(store_path="./perm-store")\nrac = RacGuard(graph, agent_id="agent:${slug}", mode="enforce")\n\n@rac.guard(extractor=extract_sql_resource())\ndef run_query(query: str):\n    return execute_sql(query)`;
+          const sqlCode = `from agent_rac import PermissionGraph\nfrom agent_rac.column_scope import ScopedSession\n\ngraph = PermissionGraph(store_path="./perm-store")\nsession = ScopedSession(db_conn, graph=graph, agent_id="agent:${slug}")\nrows = session.run("SELECT id, status FROM orders WHERE id = %s", (42,))\n\n# Or compile a least-privilege PostgreSQL role & column DDL:\n# rac compile --agent ${slug} --target postgres --store ./perm-store --out ${slug}.sql`;
+          const cliCode = `# Check access from any language (TS, Go, Rust, Java, C#, Bash) — exits 0=ALLOW, 1=DENY\nrac check --agent ${slug} --action execute --resource mcp/my-server/my-tool --store ./perm-store\n\n# Compile native egress allowlist JSON or Docker bind mounts:\nrac compile --agent ${slug} --target egress --store ./perm-store\nrac compile --agent ${slug} --target docker-mounts --workspace-root . --store ./perm-store`;
+          wiz.connectSnippets = {
+            mcp: { label: 'MCP Proxy', note: 'Swap your MCP client server command to rac mcp-proxy (Antigravity, Claude, Cursor, OpenClaw, Grokbot, Codex CLI, Windsurf).', code: mcpCode },
+            frameworks: { label: 'Python Frameworks', note: 'Wrap tool lists in 2 lines for LangChain/LangGraph, CrewAI, OpenAI Agents SDK, PydanticAI, or Google ADK.', code: fwCode },
+            custom_py: { label: 'Custom Python', note: 'Decorate custom Python tool functions with @rac.guard and deterministic argument extractors.', code: customPyCode },
+            sql: { label: 'SQL / Database', note: 'Enforce table & column allowlists on PostgreSQL/DB-API connections or compile least-privilege Postgres DDL.', code: sqlCode },
+            cli: { label: 'CLI / Polyglot', note: 'Check permissions from non-Python runtimes or compile native egress allowlists and Docker bind mounts.', code: cliCode },
+          };
+          const tabsHtml = Object.entries(wiz.connectSnippets).map(([id, item], idx) =>
+            `<button type="button" class="sm ${idx === 0 ? 'primary' : ''}" data-snip-tab="${id}" data-action="wizSnippetTab" data-arg="${id}">${esc(item.label)}</button>`
+          ).join('');
+          document.getElementById('wiz-snippets').innerHTML = `
+            <details style="margin-top:12px;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+              <summary style="cursor:pointer;font-size:13px;font-weight:600;">How to connect this agent (optional)</summary>
+              <div style="font-size:12px;color:var(--muted);margin:6px 0 8px;">Your permissions are active in Agent RAC. Choose your agent's runtime to wire enforcement:</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+                <div style="display:flex;gap:4px;flex-wrap:wrap;">${tabsHtml}</div>
+                <button type="button" class="sm" data-action="wizCopySnippet">Copy</button>
+              </div>
+              <div id="wiz-snip-note" style="font-size:12px;color:var(--muted);margin-bottom:6px;">${esc(wiz.connectSnippets.mcp.note)}</div>
+              <pre id="wiz-snip-code" class="snippet" style="max-height:220px;overflow:auto;">${esc(wiz.connectSnippets.mcp.code)}</pre>
+            </details>`;
         } else {
           document.getElementById('wiz-snippets').innerHTML = '';
         }
@@ -3531,15 +4602,14 @@
           list.innerHTML = '<div class="empty-state"><p>No decisions recorded for this agent.</p></div>';
           return;
         }
-        list.innerHTML = `<table style="width:100%;font-size:12px;"><thead><tr>
-            <th align="left">Time</th><th align="left">Outcome</th><th align="left">Request</th><th align="left">Reasons</th><th></th></tr></thead><tbody>${
-          recs.slice(0, 500).map(r => `<tr>
-            <td>${fmtTime(r.timestamp)}</td>
-            <td style="color:${decisionColor(r.decision)};font-weight:600;">${esc(r.decision)}</td>
+        list.innerHTML = `<div class="table-scroll"><table style="font-size:12px;"><thead><tr style="border-bottom:1px solid var(--border);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:0.04em;">
+            <th align="left">Time</th><th align="left">Outcome</th><th align="left">Request</th><th align="left">Rule</th></tr></thead><tbody>${
+          recs.slice(0, 500).map(r => `<tr class="dec-row" data-action="showActivityDecision" data-arg="${esc(r.decision_id)}" title="Click to inspect full decision details" style="border-bottom:1px solid var(--border);">
+            <td style="white-space:nowrap;">${fmtTime(r.timestamp)}</td>
+            <td style="color:${decisionColor(r.decision)};font-weight:600;white-space:nowrap;">${esc(r.decision)}</td>
             <td>${esc(r.action)} <code>${esc(r.resource)}</code></td>
-            <td><code>${esc(decisionCodes(r).join(', '))}</code></td>
-            <td><button class="sm" data-action="showActivityDecision" data-arg="${esc(r.decision_id)}">Why?</button></td></tr>`).join('')
-        }</tbody></table>`;
+            <td><code>${esc(decisionCodes(r).join(', '))}</code><span class="row-chevron" aria-hidden="true">&#9656;</span></td></tr>`).join('')
+        }</tbody></table></div>`;
       } catch (err) {
         showBanner(err.message, 'error');
       }
@@ -3648,12 +4718,9 @@
     function proposeFromTelemetry(idx) {
       const d = ((telemetryReport || {}).denied || [])[Number(idx)];
       if (!d) return;
-      document.getElementById('prop-subject').value = (telemetryReport.summary || {}).agent_id || '';
-      const actSel = document.getElementById('prop-action');
-      if ([...actSel.options].some(o => o.value === d.action)) actSel.value = d.action;
-      document.getElementById('prop-resource').value = d.resource;
-      document.getElementById('prop-reasoning').value = `Seen ${d.calls} time(s) in traces and denied (${(d.codes || []).join(', ')}).`;
-      openProposeModal();
+      const slug = ((telemetryReport.summary || {}).agent_id || '').replace(/^agent:/, '');
+      openWizard('add', slug || null);
+      showBanner(`Add permission for ${d.action} ${d.resource} using the unified permission editor.`, 'info');
     }
 
 
@@ -3663,8 +4730,7 @@
       if (!btn) return;
       const act = btn.dataset.action;
       const arg = btn.dataset.arg;
-      if (act === 'openProposeModal') openProposeModal();
-      else if (act === 'openAddPermissions') openWizard('add', null);
+      if (act === 'openAddPermissions') openWizard('add', null);
       else if (act === 'openAddPermissionsFor') openWizard('add', arg);
       else if (act === 'openReviewAgent') openWizard('review', arg);
       else if (act === 'deactivateAgent') deactivateAgent(arg);
@@ -3673,7 +4739,11 @@
       else if (act === 'openWizard') openWizard('onboard', null);
       else if (act === 'wizJumpStep') wizJumpStep(Number(arg));
       else if (act === 'switchTab') switchTab(arg);
-      else if (act === 'switchAgentsSub') switchAgentsSub(arg);
+      else if (act === 'statJump') statJump(arg);
+      else if (act === 'quickToggleGrantMode') quickToggleGrantMode(arg);
+      else if (act === 'switchPermissionsSub') switchPermissionsSub(arg);
+      else if (act === 'toggleResAddForm') toggleResAddForm(arg);
+      else if (act === 'grantAgentOnResource') grantAgentOnResource(arg, btn.dataset.actionVerb, btn.dataset.resource);
       else if (act === 'switchActivitySub') switchActivitySub(arg);
       else if (act === 'refreshAll') refreshAll();
       else if (act === 'runSimulation') runSimulation();
@@ -3681,8 +4751,35 @@
       else if (act === 'applyPreset') applyPreset(arg);
       else if (act === 'wizLoadServers') wizLoadServers();
       else if (act === 'wizConnect') wizConnect(arg);
+      else if (act === 'wizToggleServerCollapse') {
+        wiz.serverCollapsed[arg] = !wiz.serverCollapsed[arg];
+        renderServers();
+      }
       else if (act === 'wizToggleExecMode') wizToggleExecMode(arg, btn.dataset.default, btn.dataset.target);
       else if (act === 'wizToggleExistingMode') wizToggleExistingMode(arg);
+      else if (act === 'wizToggleStepCond') wizToggleStepCond(arg, btn.dataset.target || '');
+      else if (act === 'wizAddStepCond') wizAddStepCond(arg, btn.dataset.target || '');
+      else if (act === 'wizRemoveStepCond') wizRemoveStepCond(arg, btn.dataset.idx, btn.dataset.target || '');
+      else if (act === 'wizToolRuleTab') {
+        wiz.toolRuleTab[arg] = btn.dataset.tab || 'params';
+        renderServers();
+      }
+      else if (act === 'wizApplyAllDur') wizSetAllDurations(arg);
+      else if (act === 'wizSnippetTab') {
+        const map = (wiz && wiz.connectSnippets) || {};
+        const entry = map[arg];
+        const pre = document.getElementById('wiz-snip-code');
+        const note = document.getElementById('wiz-snip-note');
+        if (entry && pre) pre.textContent = entry.code;
+        if (entry && note) note.textContent = entry.note;
+        document.querySelectorAll('[data-snip-tab]').forEach(b => b.classList.toggle('primary', b.dataset.snipTab === arg));
+      }
+      else if (act === 'wizCopySnippet') {
+        const pre = document.getElementById('wiz-snip-code');
+        if (pre && navigator.clipboard) {
+          navigator.clipboard.writeText(pre.textContent || '').then(() => showBanner('Snippet copied to clipboard.', 'success'));
+        }
+      }
       else if (act === 'wizToolOpPill') wizToolOpPill(arg, btn.dataset.op);
       else if (act === 'wizToggleToolCond') wizToggleToolCond(arg);
       else if (act === 'wizAddToolCond') wizAddToolCond(arg);
@@ -3706,13 +4803,15 @@
       else if (act === 'wizDiscoverSchema') wizDiscoverSchema(btn.dataset.source, arg);
       else if (act === 'wizToggleTableNode') wizToggleTableNode(arg);
       else if (act === 'wizTableColPreset') wizTableColPreset(arg, btn.dataset.mode);
+      else if (act === 'wizAddCustomCmd') wizAddCustomCmd();
       else if (act === 'wizNav') wizNav(Number(arg));
       else if (act === 'stageOnboarding') stageOnboarding();
-      else if (act === 'closeProposeModal') closeProposeModal();
-      else if (act === 'submitProposal') submitProposal();
       else if (act === 'closeLineageModal') document.getElementById('lineage-modal').classList.add('hidden');
       else if (act === 'unlockSession') unlockSession();
       else if (act === 'dismissBanner') btn.parentElement.classList.add('hidden');
+      else if (act === 'approveRuntimeOnce') resolveRuntimeApproval(btn.dataset.run, btn.dataset.step, 'once');
+      else if (act === 'approveRuntimeAndAuto') resolveRuntimeApproval(btn.dataset.run, btn.dataset.step, 'auto');
+      else if (act === 'denyRuntimeReq') resolveRuntimeApproval(btn.dataset.run, btn.dataset.step, 'deny');
       else if (act === 'approveGrant') approveGrant(arg);
       else if (act === 'rejectGrant') rejectGrant(arg);
       else if (act === 'revokeGrant') revokeGrant(arg);
@@ -3728,162 +4827,91 @@
       else if (act === 'showActivityDecision') showActivityDecision(arg);
       else if (act === 'runTelemetryScan') runTelemetryScan();
       else if (act === 'proposeFromTelemetry') proposeFromTelemetry(arg);
-      else if (act === 'openProposeForResource') openProposeForResource(arg, btn.dataset.excluded || '', btn.dataset.stdcount || '0');
-      else if (act === 'addPropStepCond') addPropStepCond();
-      else if (act === 'removePropStepCond') btn.closest('.step-cond-row')?.remove();
+      else if (act === 'openProposeForResource') {
+        const subj = (document.getElementById('tree-subject-filter')?.value || '').trim().replace(/^agent:/, '');
+        openWizard('add', subj || null);
+      }
       else if (act === 'loadRuns') loadRuns();
-      else if (act === 'startNewRun') startNewRun();
       else if (act === 'sweepExpiredRuns') sweepExpiredRuns();
-      else if (act === 'recordRunStep') recordRunStep(arg);
-      else if (act === 'checkRunAccess') checkRunAccess(arg);
       else if (act === 'endRun') endRun(arg);
+      else if (act === 'loadErrors') loadErrors();
+      else if (act === 'runHealthAudit') runHealthAudit();
     });
     document.addEventListener('change', (ev) => {
       const el = ev.target.closest('[data-change-action]');
       if (!el) return;
       const act = el.dataset.changeAction;
       if (act === 'toggleFunc') toggleFunc(el.dataset.arg, el.checked);
+      else if (act === 'renderActivePermissionsTable') renderActivePermissionsTable();
+      else if (act === 'renderErrorsTable') renderErrorsTable();
+      else if (act === 'queueAgentFilter') { queueFilterAgent = el.value; renderQueue(); }
       else if (act === 'wizToolToggle') wizToolToggle(el.dataset.arg, el.checked);
       else if (act === 'wizWholeServer') wizWholeServer(el.dataset.arg, el.checked);
       else if (act === 'wizFileAccess') wizFileAccess(el.dataset.arg, el.value);
       else if (act === 'wizPickExistingAgent') renderSelectedAgentCard();
       else if (act === 'wizToggleRevokeExisting') wizToggleRevokeExisting(el.dataset.arg, el.checked);
       else if (act === 'wizCondParamChange') wizCondParamChange(el.dataset.arg, el.value);
+      else if (act === 'wizStepCondKindChange') wizStepCondKindChange(el.dataset.arg, el.value);
+      else if (act === 'wizStepCondAgentChange') wizStepCondAgentChange(el.dataset.arg, el.value);
+      else if (act === 'wizSetGrantDuration') wizSetGrantDuration(el.dataset.arg, el.value);
+      else if (act === 'wizSetAllDurations') wizSetAllDurations(el.value);
       else if (act === 'wizLocalCodePerm') wizToggleLocalCodePerm(el.dataset.arg, el.checked);
       else if (act === 'wizGhPerm') wizToggleGhPerm(el.dataset.arg, el.checked);
       else if (act === 'wizGhFileAccess') wizGhFileAccess(el.dataset.arg, el.value);
       else if (act === 'wizTableAccess') wizTableAccess(el.dataset.arg, el.value);
       else if (act === 'wizTableColToggle') wizTableColToggle(el.dataset.arg, el.dataset.col, el.checked);
       else if (act === 'wizCodeSel') wizCodeSel(el.dataset.arg, el.checked);
-      else if (act === 'syncPropExecMode') syncPropExecMode();
+      else if (act === 'wizTermToggle') wizTermToggle(el.dataset.arg, el.checked);
       else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
       else if (act === 'loadActivity') loadActivity();
-      else if (act === 'syncStepCondRow') syncStepCondRow(el.closest('.step-cond-row'));
-      else if (act === 'toggleRuntimeInvariant') toggleRuntimeInvariant(el.dataset.arg, el.checked);
+      else if (act === 'wizToggleAgentDlp') wizToggleAgentDlp(el.dataset.arg, el.checked);
     });
     document.addEventListener('input', (ev) => {
       const el = ev.target.closest('[data-input-action]');
       if (!el) return;
       const act = el.dataset.inputAction;
-      if (act === 'renderActive') renderActive();
-      else if (act === 'renderActiveAgents') renderActiveAgents();
+      if (act === 'renderActiveAgents') renderActiveAgents();
+      else if (act === 'renderActivePermissionsTable') renderActivePermissionsTable();
+      else if (act === 'renderErrorsTable') renderErrorsTable();
+      else if (act === 'queueAgentFilter') { queueFilterAgent = el.value; renderQueue(); }
+      else if (act === 'renderPermissionsByResource') renderPermissionsByResource();
       else if (act === 'renderHistory') renderHistory();
       else if (act === 'wizFilterGithubRepos') renderGithubRepoList();
       else if (act === 'loadTree') loadTree();
-      else if (act === 'syncPropScope') syncPropScope();
       else if (act === 'wizCheckAgent') wizCheckAgent();
       else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
     });
 
-    // ── Step Dependencies Dropdown Builder ──
-    function addPropStepCond() {
-      const box = document.getElementById('prop-step-conds');
-      const row = document.createElement('div');
-      row.className = 'step-cond-row';
-      row.style.cssText = 'border:1px solid var(--border);border-radius:6px;padding:8px;display:flex;flex-direction:column;gap:6px;background:var(--bg);';
-      row.innerHTML = `
-        <div style="display:flex;gap:6px;align-items:center;">
-          <select class="sc-kind" data-change-action="syncStepCondRow" style="flex:1;">
-            <option value="requires_step">Requires prior step</option>
-            <option value="forbids_prior_step">Block if prior step occurred (taint)</option>
-            <option value="result_binding">Constrain param from prior result</option>
-          </select>
-          <button type="button" class="sm" data-action="removePropStepCond">Remove</button>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <select class="sc-action" style="width:110px;">
-            <option value="">any action</option>
-            <option value="read" selected>read</option>
-            <option value="propose">propose</option>
-            <option value="execute">execute</option>
-            <option value="write">write</option>
-            <option value="delete">delete</option>
-            <option value="admin">admin</option>
-          </select>
-          <input class="sc-resource" placeholder="Prior resource (e.g. table/orders)" style="flex:1;min-width:160px;" />
-          <select class="sc-min-sens hidden" style="width:140px;">
-            <option value="">min sensitivity</option>
-            <option value="internal">internal+</option>
-            <option value="confidential">confidential+</option>
-            <option value="restricted">restricted+</option>
-            <option value="control_plane">control_plane</option>
-          </select>
-        </div>
-        <div class="sc-binding-fields hidden" style="display:flex;gap:6px;flex-wrap:wrap;">
-          <input class="sc-bind-param" placeholder="Current param (e.g. amount)" style="flex:1;min-width:110px;" />
-          <select class="sc-op" style="width:95px;">
-            <option value="lte">&lt;=</option>
-            <option value="lt">&lt;</option>
-            <option value="eq">==</option>
-            <option value="neq">!=</option>
-            <option value="gte">&gt;=</option>
-            <option value="gt">&gt;</option>
-            <option value="contains">contains</option>
-          </select>
-          <input class="sc-res-field" placeholder="Prior result field (e.g. refundable_total)" style="flex:1;min-width:140px;" />
-        </div>
-      `;
-      box.appendChild(row);
-      syncStepCondRow(row);
+    async function wizToggleAgentDlp(slug, enabled) {
+      try {
+        await api('/api/onboarding/agent', {
+          method: 'POST',
+          body: JSON.stringify({ agent_id: slug, runtime: wizRuntime(), data_leak_protection: !!enabled }),
+        });
+        showBanner(`Data-Leak Protection ${enabled ? 'enabled' : 'disabled'} for agent:${slug}.`, 'success');
+        await refreshAll();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
     }
 
-    function syncStepCondRow(row) {
-      if (!row) return;
-      const kind = row.querySelector('.sc-kind').value;
-      row.querySelector('.sc-min-sens').classList.toggle('hidden', kind !== 'forbids_prior_step');
-      row.querySelector('.sc-binding-fields').classList.toggle('hidden', kind !== 'result_binding');
-    }
-
-    function readPropStepConditions() {
-      const out = [];
-      document.querySelectorAll('#prop-step-conds .step-cond-row').forEach(row => {
-        const kind = row.querySelector('.sc-kind').value;
-        const action = row.querySelector('.sc-action').value || undefined;
-        const resource = row.querySelector('.sc-resource').value.trim() || undefined;
-        const item = { kind };
-        if (action) item.action = action;
-        if (resource) item.resource = resource;
-        if (kind === 'requires_step') {
-          item.outcome = 'success';
-        } else if (kind === 'forbids_prior_step') {
-          const sens = row.querySelector('.sc-min-sens').value;
-          if (sens) item.min_sensitivity = sens;
-        } else if (kind === 'result_binding') {
-          item.outcome = 'success';
-          item.bind_param = row.querySelector('.sc-bind-param').value.trim();
-          item.op = row.querySelector('.sc-op').value;
-          item.result_field = row.querySelector('.sc-res-field').value.trim();
-        }
-        out.push(item);
-      });
-      return out;
-    }
-
-    // ── Ephemeral Activity Runs & Simulator ──
+    // ── Live Agent Runs ──
     async function loadRuns() {
       try {
         const data = await api('/api/runs');
-        const invBox = document.getElementById('runtime-invariants-list');
-        invBox.innerHTML = (data.runtime_invariants || []).map(inv => `
-          <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
-            <input type="checkbox" ${inv.enabled ? 'checked' : ''} data-change-action="toggleRuntimeInvariant" data-arg="${esc(inv.name)}" />
-            <span><strong>${esc(inv.name)}</strong> <span style="font-size:12px;color:var(--muted);">— ${esc(inv.description)}</span></span>
-          </label>
-        `).join('') || '<div style="color:var(--muted);font-size:12px;">No runtime invariants registered.</div>';
-
         const listBox = document.getElementById('active-runs-list');
         const runs = data.runs || [];
         if (!runs.length) {
-          listBox.innerHTML = '<div class="card" style="color:var(--muted);text-align:center;padding:24px;">No active ephemeral runs in Oxigraph (zero bloat). Start a run above to test step conditions live.</div>';
+          listBox.innerHTML = '<div style="color:var(--muted);text-align:center;padding:20px;font-size:13px;">No active agent runs right now. Runs appear here automatically while an agent is executing.</div>';
           return;
         }
         listBox.innerHTML = runs.map(r => {
           const rid = esc(r.run_id);
           const stepsHtml = (r.steps || []).length
-            ? r.steps.map(s => `<div style="font-family:monospace;font-size:12px;padding:4px 6px;border-bottom:1px solid var(--border);">#${s.seq} <strong>${esc(s.action)}</strong> ${esc(s.resource)} [${esc(s.outcome)} | ${esc(s.sensitivity)}]${Object.keys(s.result_fields || {}).length ? ' result=' + esc(JSON.stringify(s.result_fields)) : ''}</div>`).join('')
-            : '<div style="font-size:12px;color:var(--muted);padding:6px;">No steps recorded yet in GRAPH &lt;urn:agent-rac/run/' + rid + '&gt;.</div>';
+            ? r.steps.map(s => `<div style="font-family:monospace;font-size:12px;padding:5px 8px;border-bottom:1px solid var(--border);">#${s.seq} <strong>${esc(s.action)}</strong> ${esc(s.resource)} <span style="color:var(--muted);">(${esc(s.outcome)})</span></div>`).join('')
+            : '<div style="font-size:12px;color:var(--muted);padding:8px;">No tool steps recorded yet.</div>';
           return `
-            <div class="card" style="margin-bottom:14px;">
+            <div class="card" style="margin-top:10px;">
               <div class="card-header">
                 <div>
                   <strong>${rid}</strong>
@@ -3891,35 +4919,9 @@
                   <span class="badge">${esc(r.status)}</span>
                   <span style="font-size:12px;color:var(--muted);margin-left:6px;">${r.step_count} / ${r.max_steps} steps</span>
                 </div>
-                <button class="sm danger" data-action="endRun" data-arg="${rid}">End &amp; DROP GRAPH</button>
+                <button class="sm danger" data-action="endRun" data-arg="${rid}">End Run</button>
               </div>
-              <div style="margin:8px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg);">${stepsHtml}</div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px;">
-                <div style="border:1px solid var(--border);border-radius:6px;padding:10px;">
-                  <div style="font-weight:600;font-size:12px;margin-bottom:6px;">1. Record Trusted Step</div>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                    <select id="step-act-${rid}" style="width:95px;"><option value="read">read</option><option value="execute">execute</option><option value="write">write</option><option value="delete">delete</option></select>
-                    <input id="step-res-${rid}" placeholder="table/orders" style="flex:1;min-width:120px;" />
-                    <select id="step-sens-${rid}" style="width:120px;"><option value="">auto sens</option><option value="public">public</option><option value="internal">internal</option><option value="confidential">confidential</option><option value="restricted">restricted</option></select>
-                  </div>
-                  <div style="display:flex;gap:6px;margin-top:6px;">
-                    <input id="step-fields-${rid}" placeholder='Result JSON e.g. {"refundable_total":"75"}' style="flex:1;" />
-                    <button class="sm primary" data-action="recordRunStep" data-arg="${rid}">Record</button>
-                  </div>
-                </div>
-                <div style="border:1px solid var(--border);border-radius:6px;padding:10px;">
-                  <div style="font-weight:600;font-size:12px;margin-bottom:6px;">2. Test Access (SPARQL Superposition)</div>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                    <select id="chk-act-${rid}" style="width:95px;"><option value="write">write</option><option value="execute">execute</option><option value="read">read</option><option value="delete">delete</option></select>
-                    <input id="chk-res-${rid}" placeholder="api/stripe.com/v1/refunds" style="flex:1;min-width:120px;" />
-                  </div>
-                  <div style="display:flex;gap:6px;margin-top:6px;">
-                    <input id="chk-args-${rid}" placeholder='Args JSON e.g. {"amount":50}' style="flex:1;" />
-                    <button class="sm primary" data-action="checkRunAccess" data-arg="${rid}">Test can_act</button>
-                  </div>
-                  <div id="chk-out-${rid}" style="font-family:monospace;font-size:12px;margin-top:6px;"></div>
-                </div>
-              </div>
+              <div style="margin-top:8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);">${stepsHtml}</div>
             </div>
           `;
         }).join('');
@@ -3928,73 +4930,10 @@
       }
     }
 
-    async function toggleRuntimeInvariant(name, enabled) {
-      try {
-        await api(`/api/runtime-invariants/${encodeURIComponent(name)}`, {
-          method: 'POST',
-          body: JSON.stringify({ enabled }),
-        });
-        showBanner(`Runtime invariant ${name} ${enabled ? 'enabled' : 'disabled'}.`, 'success');
-      } catch (err) {
-        showBanner(err.message, 'error');
-        loadRuns();
-      }
-    }
-
-    async function startNewRun() {
-      try {
-        const agent_id = document.getElementById('run-start-agent').value.trim();
-        const run_id = document.getElementById('run-start-id').value.trim() || undefined;
-        const max_steps = Number(document.getElementById('run-start-max-steps').value) || 500;
-        await api('/api/runs/start', { method: 'POST', body: JSON.stringify({ agent_id, run_id, max_steps }) });
-        document.getElementById('run-start-id').value = '';
-        showBanner(`Started ephemeral run for ${agent_id}.`, 'success');
-        await loadRuns();
-      } catch (err) {
-        showBanner(err.message, 'error');
-      }
-    }
-
-    async function recordRunStep(runId) {
-      try {
-        const action = document.getElementById(`step-act-${runId}`).value;
-        const resource = document.getElementById(`step-res-${runId}`).value.trim();
-        const sensitivity = document.getElementById(`step-sens-${runId}`).value || undefined;
-        const rawFields = document.getElementById(`step-fields-${runId}`).value.trim();
-        const result_fields = rawFields ? JSON.parse(rawFields) : undefined;
-        await api(`/api/runs/${encodeURIComponent(runId)}/steps`, {
-          method: 'POST',
-          body: JSON.stringify({ action, resource, sensitivity, result_fields }),
-        });
-        await loadRuns();
-      } catch (err) {
-        showBanner(err.message, 'error');
-      }
-    }
-
-    async function checkRunAccess(runId) {
-      try {
-        const action = document.getElementById(`chk-act-${runId}`).value;
-        const resource = document.getElementById(`chk-res-${runId}`).value.trim();
-        const rawArgs = document.getElementById(`chk-args-${runId}`).value.trim();
-        const argsObj = rawArgs ? JSON.parse(rawArgs) : undefined;
-        const res = await api(`/api/runs/${encodeURIComponent(runId)}/check`, {
-          method: 'POST',
-          body: JSON.stringify({ action, resource, arguments: argsObj }),
-        });
-        const out = document.getElementById(`chk-out-${runId}`);
-        const color = res.decision === 'allow' ? '#16a34a' : (res.decision === 'approval_required' ? '#d97706' : '#dc2626');
-        const detail = res.rule ? `${res.rule}: ${res.rule_detail || ''}` : (res.codes && res.codes.length ? res.codes.join(', ') : 'matched');
-        out.innerHTML = `<span style="color:${color};font-weight:700;">${esc(res.decision.toUpperCase())}</span> — ${esc(detail)}`;
-      } catch (err) {
-        showBanner(err.message, 'error');
-      }
-    }
-
     async function endRun(runId) {
       try {
         await api(`/api/runs/${encodeURIComponent(runId)}/end`, { method: 'POST', body: '{}' });
-        showBanner(`Ended & dropped ephemeral graph for ${runId}.`, 'success');
+        showBanner(`Ended run ${runId}.`, 'success');
         await loadRuns();
       } catch (err) {
         showBanner(err.message, 'error');
@@ -4004,12 +4943,197 @@
     async function sweepExpiredRuns() {
       try {
         const res = await api('/api/runs/sweep', { method: 'POST', body: '{}' });
-        showBanner(`Swept ${res.swept_count} expired run(s).`, 'success');
+        showBanner(`Cleaned up ${res.swept_count} expired run(s).`, 'success');
         await loadRuns();
       } catch (err) {
         showBanner(err.message, 'error');
       }
     }
+
+    // ── Errors & Validation Log ──
+    function _friendlyOperation(op) {
+      const s = String(op || '');
+      const map = {
+        propose_grant: 'Add permission',
+        edit_and_supersede_grant: 'Update permission',
+        start_onboarding_session: 'Start onboarding',
+        start_run: 'Start run',
+        record_step: 'Record activity',
+        health_check: 'Health check',
+        '/api/onboarding/propose': 'Add permission',
+        '/api/onboarding/approve': 'Approve permission',
+        '/api/onboarding/stage': 'Save draft',
+        '/api/onboarding/agent': 'Save agent',
+      };
+      if (map[s]) return map[s];
+      if (s.includes('/supersede')) return 'Update permission';
+      if (s.includes('/approve')) return 'Approve permission';
+      if (s.includes('/revoke')) return 'Revoke permission';
+      return s || 'System';
+    }
+
+    function _friendlyCategory(cat) {
+      const map = {
+        permission: 'Policy Invariant',
+        validation: 'Shape Validation',
+        audit: 'Health Check',
+      };
+      return map[cat] || (cat || 'Validation');
+    }
+
+    function _withinTimeRange(isoTs, range) {
+      if (!range || range === 'all') return true;
+      const ms = Date.parse(isoTs || '');
+      if (Number.isNaN(ms)) return true;
+      const now = Date.now();
+      const windows = { '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 };
+      const limit = windows[range];
+      return !limit || (now - ms) <= limit;
+    }
+
+    function _friendlyTarget(focus) {
+      const s = String(focus || '');
+      if (!s) return '—';
+      return s
+        .replace(/^urn:agent-rac\/grant\//, 'grant:')
+        .replace(/^urn:agent-rac\/agent\//, 'agent:')
+        .replace(/^urn:agent-rac\/resource\//, '')
+        .replace(/^urn:agent-rac\/config\/onboarding\//, 'onboarding:');
+    }
+
+    function updateErrorsBadge() {
+      const badge = document.getElementById('tab-errors-count');
+      if (!badge) return;
+      const recent = allErrors.filter(e => _withinTimeRange(e.timestamp, '24h'));
+      const total = recent.length;
+      const blockCount = recent.filter(e => e.severity === 'block').length;
+      if (total > 0) {
+        badge.textContent = String(total);
+        badge.className = `badge ${blockCount > 0 ? 'high' : 'medium'}`;
+        badge.style.fontSize = '10px';
+        badge.style.padding = '1px 6px';
+      } else {
+        badge.className = 'badge high hidden';
+      }
+    }
+
+    async function loadErrors() {
+      try {
+        const data = await api('/api/errors?limit=500');
+        allErrors = data.errors || [];
+        renderErrorsTable();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    function renderErrorsTable() {
+      updateErrorsBadge();
+      const wrap = document.getElementById('errors-table-wrap');
+      const sumBar = document.getElementById('errors-summary-bar');
+      if (!wrap) return;
+
+      const timeRange = (document.getElementById('errors-time-filter')?.value || '24h').trim();
+      const sevFilter = (document.getElementById('errors-severity-filter')?.value || '').trim();
+      const catFilter = (document.getElementById('errors-category-filter')?.value || '').trim();
+      const q = (document.getElementById('errors-search')?.value || '').trim().toLowerCase();
+
+      const inWindow = allErrors.filter(e => _withinTimeRange(e.timestamp, timeRange));
+      const blockTotal = inWindow.filter(e => e.severity === 'block').length;
+      const warnTotal = inWindow.filter(e => e.severity === 'warn').length;
+      const rangeLabels = { '24h': 'last 24 hours', '7d': 'last 7 days', '30d': 'last 30 days', all: 'all time' };
+      const rangeLabel = rangeLabels[timeRange] || 'selected window';
+
+      if (sumBar) {
+        if (!inWindow.length) {
+          sumBar.innerHTML = `<span style="color:#4ade80;">&#10003; No blocked writes or warnings in ${esc(rangeLabel)}.</span> <span style="margin-left:8px;opacity:0.75;">Append-only audit log (${allErrors.length} total all-time).</span>`;
+        } else {
+          sumBar.innerHTML = `Showing ${esc(rangeLabel)}: <strong style="color:${blockTotal ? '#f87171' : 'var(--text)'};">${blockTotal} blocked</strong> · <strong style="color:${warnTotal ? '#fbbf24' : 'var(--text)'};">${warnTotal} warning(s)</strong> <span style="margin-left:8px;opacity:0.75;">(${allErrors.length} total all-time, append-only)</span>`;
+        }
+      }
+
+      const filtered = inWindow.filter(e => {
+        if (sevFilter && e.severity !== sevFilter) return false;
+        if (catFilter && e.category !== catFilter) return false;
+        if (q) {
+          const hay = `${e.shape_id || ''} ${e.operation || ''} ${e.focus_node || ''} ${e.message || ''} ${e.offending_value || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      if (!filtered.length) {
+        wrap.innerHTML = `<div style="color:var(--muted);text-align:center;padding:28px;font-size:13px;">${allErrors.length ? 'No entries match the current time range or filter.' : 'No issues recorded. Click <strong>Run Health Check</strong> to scan all stored permissions and agents.'}</div>`;
+        return;
+      }
+
+      const rowsHtml = filtered.map(e => {
+        const isBlock = e.severity === 'block';
+        const sevBadge = isBlock
+          ? '<span class="badge high">Blocked</span>'
+          : '<span class="badge medium">Warning</span>';
+        const catBadge = `<span class="badge" style="background:rgba(148,163,184,0.12);color:var(--muted);">${esc(_friendlyCategory(e.category))}</span>`;
+        const target = _friendlyTarget(e.focus_node);
+        const offending = e.offending_value
+          ? `<div style="font-family:monospace;font-size:11px;color:var(--muted);margin-top:3px;">Value: ${esc(e.offending_value)}</div>`
+          : '';
+        return `
+          <tr style="border-bottom:1px solid var(--border);">
+            <td style="padding:9px 10px;white-space:nowrap;font-size:12px;color:var(--muted);">${fmtTime(e.timestamp)}</td>
+            <td style="padding:9px 10px;white-space:nowrap;">${sevBadge}</td>
+            <td style="padding:9px 10px;white-space:nowrap;">${catBadge}</td>
+            <td style="padding:9px 10px;white-space:nowrap;font-size:12px;">${esc(_friendlyOperation(e.operation))}</td>
+            <td style="padding:9px 10px;font-family:monospace;font-size:12px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(e.focus_node || '')}">${esc(target)}</td>
+            <td style="padding:9px 10px;font-size:12.5px;line-height:1.45;">
+              <div>${esc(e.message || '')}</div>
+              ${offending}
+              <div style="font-family:monospace;font-size:11px;color:var(--muted);margin-top:2px;">Rule: ${esc(e.shape_id || 'ValidationError')}</div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      wrap.innerHTML = `
+        <div style="overflow-x:auto;">
+          <table style="width:100%;border-collapse:collapse;text-align:left;">
+            <thead>
+              <tr style="border-bottom:1px solid var(--border);font-size:11px;text-transform:uppercase;letter-spacing:0.04em;color:var(--muted);">
+                <th style="padding:8px 10px;">Time</th>
+                <th style="padding:8px 10px;">Severity</th>
+                <th style="padding:8px 10px;">Category</th>
+                <th style="padding:8px 10px;">Operation</th>
+                <th style="padding:8px 10px;">Target</th>
+                <th style="padding:8px 10px;">Details</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    async function runHealthAudit() {
+      try {
+        const res = await api('/api/errors/audit', { method: 'POST', body: JSON.stringify({ record: true }) });
+        await loadErrors();
+        if (res.blocking_count === 0 && res.warning_count === 0) {
+          showBanner('Health check passed — 0 blocking errors, 0 warnings.', 'success');
+        } else if (res.blocking_count === 0) {
+          showBanner(`Health check finished — 0 blocking errors, ${res.warning_count} advisory warning(s).`, 'success');
+        } else {
+          showBanner(`Health check found ${res.blocking_count} blocking issue(s) and ${res.warning_count} warning(s).`, 'error');
+        }
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    setInterval(() => {
+      document.querySelectorAll('[data-age-ts]').forEach(el => {
+        const ts = el.getAttribute('data-age-ts');
+        if (ts) el.textContent = `Waiting ${ageSince(ts)}`;
+      });
+    }, 15000);
 
     initSession();
   </script>

@@ -256,7 +256,29 @@ class PermissionGraph:
         if self._revocation_watermark_path_arg is not None:
             self._revocation_high_water_mark = self._load_revocation_watermark()
         self._activity_store: Any = None
+        self._error_log: Any = None
         self._enabled_runtime_invariants: set[str] = set()
+
+    @property
+    def error_log(self) -> Any:
+        """Append-only graph validation & permission error log."""
+        if self._error_log is None:
+            from .shapes import GraphErrorLog
+
+            _, store_url, resolved = self._store_cache_key()
+            log_root = resolved if (store_url is None and resolved is not None) else None
+            self._error_log = GraphErrorLog(log_root)
+        return self._error_log
+
+    def audit_shapes(self, *, record_to_log: bool = False) -> list[Any]:
+        """Run SHACL-aligned structural and referential checks over the live store."""
+        from .shapes import audit_store
+
+        violations = audit_store(self.store)
+        if record_to_log:
+            for v in violations:
+                self.error_log.record(v)
+        return violations
 
     # Highest signed revocation list sequence seen by *any* PermissionGraph in this
     # process, per store (B12 cold start: a rolled-back list is refused even when a new
@@ -811,6 +833,7 @@ class PermissionGraph:
         "owner",
         "runtime",
         "workspace_root",
+        "data_leak_protection",
         "status",
         "deactivated_at",
         "deactivated_by",
@@ -1820,5 +1843,130 @@ class PermissionGraph:
     def disable_runtime_invariant(self, name: str) -> None:
         """Disable a graph-level runtime invariant override."""
         self._enabled_runtime_invariants.discard(name)
+
+    def approve_runtime_request(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        approver_id: str,
+        switch_to_auto: bool = False,
+        signer: Any = None,
+    ) -> dict[str, Any]:
+        """Approve a paused runtime ``approval_required`` step in *run_id*.
+
+        - Records human approval (``approved_by`` + timestamp) directly in the run's
+          activity graph and writes a chained record to the decision log.
+        - By default approves **only this single instance** (non-replayable).
+        - When ``switch_to_auto=True``, also updates the matching active ``Review``
+          permission to ``Auto`` (``standing``) via immutable ``edit_and_supersede_grant``.
+        """
+        from datetime import UTC, datetime
+
+        from .decision_log import DecisionRecord, new_decision_id
+
+        now = datetime.now(UTC)
+        res_step = self.activity.resolve_step_approval(
+            run_id,
+            step_id,
+            decision="approved",
+            approver_id=approver_id,
+            at=now,
+        )
+        superseded_grant: Any = None
+        if switch_to_auto:
+            active_grants = self.list_grants(subject=res_step.agent_id, status="approved")
+            match = next(
+                (
+                    g
+                    for g in active_grants
+                    if g.resource == res_step.resource
+                    and g.execution_mode.value == "require_human_approval"
+                ),
+                None,
+            )
+            if match is not None:
+                superseded_grant = self.edit_and_supersede_grant(
+                    match.grant_id,
+                    approver_id,
+                    execution_mode="standing",
+                    reasoning=f"Switched to Auto while approving runtime request {step_id} in run {run_id}",
+                    signer=signer,
+                    acknowledge_recommendation=True,
+                )
+        dec_rec = DecisionRecord(
+            decision_id=new_decision_id(),
+            timestamp=now,
+            agent_id=res_step.agent_id,
+            action=res_step.action,
+            resource=res_step.resource,
+            on_behalf_of=approver_id,
+            decision="allow",
+            rule="HUMAN_REVIEW_APPROVED_AND_AUTO" if switch_to_auto else "HUMAN_REVIEW_APPROVED_ONCE",
+            rule_detail=(
+                f"Approved by {approver_id} at {now.isoformat()} for run {run_id} step {step_id}"
+                + (" (permission switched to Auto)" if superseded_grant is not None else " (this instance only)")
+            ),
+            decided_by="user",
+        )
+        self.decision_log.write(dec_rec)
+        return {
+            "run_id": run_id,
+            "step_id": step_id,
+            "resolution_step_id": res_step.step_id,
+            "decision": "approved",
+            "approved_by": approver_id,
+            "approved_at": now.isoformat(),
+            "decision_id": dec_rec.decision_id,
+            "switched_to_auto": superseded_grant is not None,
+            "new_grant_id": superseded_grant.grant_id if superseded_grant is not None else None,
+        }
+
+    def deny_runtime_request(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        approver_id: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Deny a paused runtime ``approval_required`` step in *run_id*."""
+        from datetime import UTC, datetime
+
+        from .decision_log import DecisionRecord, new_decision_id
+
+        now = datetime.now(UTC)
+        res_step = self.activity.resolve_step_approval(
+            run_id,
+            step_id,
+            decision="denied",
+            approver_id=approver_id,
+            at=now,
+        )
+        dec_rec = DecisionRecord(
+            decision_id=new_decision_id(),
+            timestamp=now,
+            agent_id=res_step.agent_id,
+            action=res_step.action,
+            resource=res_step.resource,
+            on_behalf_of=approver_id,
+            decision="deny",
+            rule="HUMAN_REVIEW_DENIED",
+            rule_detail=(
+                f"Denied by {approver_id} at {now.isoformat()} for run {run_id} step {step_id}"
+                + (f": {reason}" if reason else "")
+            ),
+            decided_by="user",
+        )
+        self.decision_log.write(dec_rec)
+        return {
+            "run_id": run_id,
+            "step_id": step_id,
+            "resolution_step_id": res_step.step_id,
+            "decision": "denied",
+            "denied_by": approver_id,
+            "denied_at": now.isoformat(),
+            "decision_id": dec_rec.decision_id,
+        }
 
 
