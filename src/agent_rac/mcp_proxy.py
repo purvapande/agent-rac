@@ -931,6 +931,9 @@ class McpPolicyProxy:
         audit_hook: Callable[[McpProxyEvent], Any] | None = None,
         allowed_passthrough_methods: Sequence[str] | None = None,
         token_replay_cache: TokenReplayCache | None = None,
+        run_id: str | None = None,
+        tool_result_allowlists: Mapping[str, Sequence[str]] | None = None,
+        tool_result_extractors: Mapping[str, Callable[[Any], Mapping[str, Any]]] | None = None,
     ) -> None:
         if mode not in ("enforce", "shadow"):
             msg = f"Invalid proxy mode: {mode!r} (expected 'enforce' or 'shadow')"
@@ -960,6 +963,13 @@ class McpPolicyProxy:
         extra_pass = {m.strip().lower() for m in (allowed_passthrough_methods or ()) if m.strip()}
         self._passthrough_methods = _SAFE_PASSTHROUGH_METHODS | extra_pass
         self._token_replay_cache = token_replay_cache or TokenReplayCache()
+        self._run_id = run_id
+        self._tool_result_allowlists: dict[str, list[str]] = {
+            k: list(v) for k, v in (tool_result_allowlists or {}).items()
+        }
+        self._tool_result_extractors: dict[str, Callable[[Any], Mapping[str, Any]]] = dict(
+            tool_result_extractors or {}
+        )
         self._max_auto_proposals = 50
         self._auto_proposed_count = 0
 
@@ -967,6 +977,123 @@ class McpPolicyProxy:
         self.shadow_denials: list[McpProxyEvent] = []
 
     # ── Internal Policy Helpers ────────────────────────────────────────────
+
+    def _active_run_id(self) -> str | None:
+        from .activity import current_run_id
+
+        return self._run_id if self._run_id is not None else current_run_id()
+
+    def _record_run_step(
+        self,
+        *,
+        action: str,
+        resource: str,
+        outcome: Literal["success", "error", "denied", "approval_required"],
+        decision_id: str | None = None,
+        result_fields: Mapping[str, str] | None = None,
+    ) -> None:
+        run_id = self._active_run_id()
+        if not run_id:
+            return
+        activity = getattr(self._graph, "activity", None)
+        if activity is None or activity.get_run(run_id) is None:
+            return
+        from .activity import current_step_id
+
+        activity.record_step(
+            run_id,
+            agent_id=self.agent_id,
+            action=action,
+            resource=resource,
+            outcome=outcome,
+            decision_id=decision_id,
+            parent_step_id=current_step_id(),
+            result_fields=result_fields,
+        )
+        if outcome == "approval_required":
+            activity.set_run_status(run_id, "awaiting_approval")
+
+    @staticmethod
+    def _extract_mcp_result_payload(response: Any) -> Any:
+        if not isinstance(response, dict):
+            return response
+        res = response.get("result")
+        if not isinstance(res, dict):
+            return res
+        if isinstance(res.get("structuredContent"), Mapping):
+            return res["structuredContent"]
+        content = res.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    try:
+                        parsed = json.loads(block["text"])
+                        if isinstance(parsed, Mapping):
+                            return parsed
+                    except ValueError:
+                        pass
+        return res
+
+    def _record_tools_call_result(
+        self,
+        msg: dict[str, Any],
+        response: Any,
+        *,
+        failed: bool = False,
+    ) -> None:
+        if not self._active_run_id():
+            return
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        primary_resource = f"mcp/{self.server_name}/{tool_name}"
+
+        is_err = failed or (
+            isinstance(response, dict)
+            and (
+                "error" in response
+                or (isinstance(response.get("result"), dict) and bool(response["result"].get("isError")))
+            )
+        )
+        outcome: Literal["success", "error"] = "error" if is_err else "success"
+
+        fields: dict[str, str] = {}
+        if outcome == "success":
+            allowlist = self._tool_result_allowlists.get(tool_name) or self._tool_result_allowlists.get(
+                primary_resource
+            )
+            extractor = self._tool_result_extractors.get(tool_name) or self._tool_result_extractors.get(
+                primary_resource
+            )
+            if allowlist or extractor:
+                from .activity import extract_result_fields
+
+                payload = self._extract_mcp_result_payload(response)
+                fields = extract_result_fields(payload, allowlist=allowlist, extractor=extractor)
+
+        decision_id = self._deciding_id("allow")
+        self._record_run_step(
+            action="execute",
+            resource=primary_resource,
+            outcome=outcome,
+            decision_id=decision_id,
+            result_fields=fields,
+        )
+        if self._check_derived_resources and self._tool_resource_mapper is None:
+            try:
+                derived_pairs = derive_argument_resources(tool_name, arguments)
+            except (ValueError, TypeError, RecursionError):
+                derived_pairs = []
+            for req_action, req_resource in derived_pairs:
+                self._record_run_step(
+                    action=_norm_action_str(req_action),
+                    resource=req_resource,
+                    outcome=outcome,
+                    decision_id=decision_id,
+                    result_fields=fields,
+                )
 
     def _emit_event(self, event: McpProxyEvent) -> None:
         self.observed_calls.append(event)
@@ -991,8 +1118,14 @@ class McpPolicyProxy:
         resource: str,
         *,
         on_behalf_of: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> bool:
-        return self._evaluate_access(action, resource, on_behalf_of=on_behalf_of) == "allow"
+        return (
+            self._evaluate_access(
+                action, resource, on_behalf_of=on_behalf_of, arguments=arguments
+            )
+            == "allow"
+        )
 
     def _raw_can_act(
         self,
@@ -1000,20 +1133,30 @@ class McpPolicyProxy:
         resource: str,
         *,
         on_behalf_of: str | None = None,
+        run_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> bool:
         if hasattr(self._graph, "can_act"):
-            return bool(
-                self._graph.can_act(
-                    self.agent_id,
-                    action,
-                    resource,
-                    on_behalf_of=on_behalf_of,
-                )
+            kw = self._filter_graph_kwargs(
+                self._graph.can_act,
+                {"on_behalf_of": on_behalf_of, "run_id": run_id, "arguments": arguments},
             )
+            return bool(self._graph.can_act(self.agent_id, action, resource, **kw))
         if hasattr(self._graph, "can"):
             return bool(self._graph.can(self.agent_id, action, resource))
         msg = "graph must implement can_act() or can()"
         raise TypeError(msg)
+
+    @staticmethod
+    def _filter_graph_kwargs(fn: Any, kw: dict[str, Any]) -> dict[str, Any]:
+        filtered = {k: v for k, v in kw.items() if k == "on_behalf_of" or v is not None}
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return filtered
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return filtered
+        return {k: v for k, v in filtered.items() if k in sig.parameters}
 
     def _evaluate_access(
         self,
@@ -1021,6 +1164,7 @@ class McpPolicyProxy:
         resource: str,
         *,
         on_behalf_of: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> str:
         """Return ``'allow'``, ``'approval_required'`` or ``'deny'`` (fail closed on any error)."""
         if not any(hasattr(self._graph, m) for m in ("evaluate_access", "can_act", "can")):
@@ -1028,31 +1172,33 @@ class McpPolicyProxy:
             raise TypeError(msg)
         if self._unsafe_policy_input(action, resource, on_behalf_of):
             return "deny"
+        eff_run_id = self._active_run_id()
+        raw_kw = {
+            "on_behalf_of": on_behalf_of,
+            "run_id": eff_run_id,
+            "arguments": arguments,
+        }
         try:
             if hasattr(self._graph, "explain_access"):
-                record = self._graph.explain_access(
-                    self.agent_id,
-                    action,
-                    resource,
-                    on_behalf_of=on_behalf_of,
-                )
+                kw = self._filter_graph_kwargs(self._graph.explain_access, raw_kw)
+                record = self._graph.explain_access(self.agent_id, action, resource, **kw)
                 decision = str(record.decision)
                 collected = _DECISIONS.get()
                 if collected is not None and decision in ("allow", "approval_required", "deny"):
                     collected.append((decision, str(record.decision_id)))
             elif hasattr(self._graph, "evaluate_access"):
-                decision = str(
-                    self._graph.evaluate_access(
-                        self.agent_id,
-                        action,
-                        resource,
-                        on_behalf_of=on_behalf_of,
-                    )
-                )
+                kw = self._filter_graph_kwargs(self._graph.evaluate_access, raw_kw)
+                decision = str(self._graph.evaluate_access(self.agent_id, action, resource, **kw))
             else:
                 decision = (
                     "allow"
-                    if self._raw_can_act(action, resource, on_behalf_of=on_behalf_of)
+                    if self._raw_can_act(
+                        action,
+                        resource,
+                        on_behalf_of=on_behalf_of,
+                        run_id=eff_run_id,
+                        arguments=arguments,
+                    )
                     else "deny"
                 )
         except DecisionLogUnavailableError:
@@ -1117,7 +1263,9 @@ class McpPolicyProxy:
         worst_res = f"mcp/{self.server_name}/{tool_name}/{ops[0]}"
         for op in ops:
             res = f"mcp/{self.server_name}/{tool_name}/{op}"
-            dec = self._evaluate_access("execute", res, on_behalf_of=on_behalf_of)
+            dec = self._evaluate_access(
+                "execute", res, on_behalf_of=on_behalf_of, arguments=arguments
+            )
             if dec == "deny":
                 return "deny", res
             if dec == "approval_required":
@@ -1166,6 +1314,7 @@ class McpPolicyProxy:
         tool_name: str,
         *,
         on_behalf_of: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> str:
         """Return ``'allow'``, ``'approval_required'``, or ``'deny'`` for an MCP tool."""
         if not isinstance(tool_name, str) or not tool_name.strip() or _has_unsafe_chars(tool_name):
@@ -1175,8 +1324,12 @@ class McpPolicyProxy:
         # E1: evaluate EVERY candidate resource and combine (most restrictive wins), so a
         # standing grant on one alias (e.g. ``mcp/*``) can never override an
         # ``approval_required`` grant on another (e.g. ``mcp/github/merge_pull_request``).
-        d1 = self._evaluate_access("execute", server_res, on_behalf_of=on_behalf_of)
-        d2 = self._evaluate_access("execute", short_res, on_behalf_of=on_behalf_of)
+        d1 = self._evaluate_access(
+            "execute", server_res, on_behalf_of=on_behalf_of, arguments=arguments
+        )
+        d2 = self._evaluate_access(
+            "execute", short_res, on_behalf_of=on_behalf_of, arguments=arguments
+        )
         decision = _combine_alternative_decisions([d1, d2])
         if decision == "deny":
             return decision
@@ -1185,8 +1338,11 @@ class McpPolicyProxy:
         # call to ``MERGE_PULL_REQUEST`` but a standing grant on one spelling never allows another.
         for alias in self._restrictive_tool_aliases(tool_name):
             for res in (f"mcp/{self.server_name}/{alias}", f"mcp/{alias}"):
-                if self._evaluate_access("execute", res, on_behalf_of=on_behalf_of) == (
-                    "approval_required"
+                if (
+                    self._evaluate_access(
+                        "execute", res, on_behalf_of=on_behalf_of, arguments=arguments
+                    )
+                    == "approval_required"
                 ):
                     return "approval_required"
         return decision
@@ -1637,11 +1793,15 @@ class McpPolicyProxy:
             if not checks:
                 denied_pair = ("execute", primary_resource)
             for req_action, req_resource in checks:
-                dec = self._evaluate_access(req_action, req_resource, on_behalf_of=obo)
+                dec = self._evaluate_access(
+                    req_action, req_resource, on_behalf_of=obo, arguments=arguments
+                )
                 if _consider((_norm_action_str(req_action), req_resource), dec):
                     break
         else:
-            tool_dec = self._evaluate_tool_access(tool_name, on_behalf_of=obo)
+            tool_dec = self._evaluate_tool_access(
+                tool_name, on_behalf_of=obo, arguments=arguments
+            )
             checked_res = primary_resource
             if tool_dec == "deny":
                 op_dec, op_res = self._evaluate_tool_operation_access(
@@ -1669,7 +1829,9 @@ class McpPolicyProxy:
                     denied_decision = "deny"
                 else:
                     for req_action, req_resource in derived_pairs:
-                        dec = self._evaluate_access(req_action, req_resource, on_behalf_of=obo)
+                        dec = self._evaluate_access(
+                            req_action, req_resource, on_behalf_of=obo, arguments=arguments
+                        )
                         if _consider((_norm_action_str(req_action), req_resource), dec):
                             break
         if denied_pair is None and approval_pair is not None:
@@ -1769,6 +1931,13 @@ class McpPolicyProxy:
 
         if self.mode == "shadow":
             return None
+
+        self._record_run_step(
+            action=denied_action,
+            resource=denied_resource,
+            outcome="approval_required" if is_approval_required else "denied",
+            decision_id=decision_id,
+        )
 
         err_data: dict[str, Any] = {
             "agent": self.agent_id,
@@ -2295,7 +2464,13 @@ class McpPolicyProxy:
             blocked = self._evaluate_tools_call(msg)
             if blocked is not None:
                 return blocked
-            return self._transport.send(msg)
+            try:
+                upstream = self._transport.send(msg)
+            except Exception:
+                self._record_tools_call_result(msg, None, failed=True)
+                raise
+            self._record_tools_call_result(msg, upstream)
+            return upstream
 
         if method == "resources/read":
             blocked = self._evaluate_resources_read(msg)
@@ -2382,7 +2557,13 @@ class McpPolicyProxy:
             blocked = self._evaluate_tools_call(msg)
             if blocked is not None:
                 return blocked
-            return await self._transport.send_async(msg)
+            try:
+                upstream = await self._transport.send_async(msg)
+            except Exception:
+                self._record_tools_call_result(msg, None, failed=True)
+                raise
+            self._record_tools_call_result(msg, upstream)
+            return upstream
 
         if method == "resources/read":
             blocked = self._evaluate_resources_read(msg)

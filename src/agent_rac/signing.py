@@ -235,6 +235,7 @@ def canonical_approval_payload(
     execution_mode: str = "standing",
     include_execution_mode: bool = True,
     data_scope: str | None = None,
+    step_conditions: str | None = None,
 ) -> bytes:
     """Build the canonical, domain-separated byte payload signed for a grant approval."""
     obj: dict[str, str | None] = {
@@ -256,6 +257,9 @@ def canonical_approval_payload(
     if data_scope is not None:
         # Only scoped grants carry this key, so older signatures stay valid.
         obj["data_scope"] = data_scope
+    if step_conditions is not None:
+        # Only grants with step conditions carry this key, preserving backward compatibility.
+        obj["step_conditions"] = step_conditions
     encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return _DOMAIN_PREFIX + encoded
 

@@ -53,6 +53,8 @@ _INDEX_HTML = _STATIC_DIR / "index.html"
 
 _DECISION_RE = re.compile(r"^/api/decisions/(dec_[A-Za-z0-9]{1,64})$")
 _GRANT_ACTION_RE = re.compile(r"^/api/grants/([^/]+)/(approve|reject|revoke|supersede|lineage)$")
+_RUN_ACTION_RE = re.compile(r"^/api/runs/([^/]+)/(steps|check|end)$")
+_RUNTIME_INV_RE = re.compile(r"^/api/runtime-invariants/([^/]+)$")
 _SESSION_COOKIE = "rac_session"
 _MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
 _TELEMETRY_SCAN_PATH = "/api/telemetry/scan"
@@ -73,6 +75,26 @@ def _is_single_table(resource: str) -> bool:
     return resource.startswith("table/") and "*" not in resource
 
 
+def _describe_step_conditions(conds: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for c in conds:
+        kind = c.get("kind")
+        if kind == "requires_step":
+            parts.append(
+                f"requires {c.get('action') or '*'} {c.get('resource') or '*'} ({c.get('outcome') or 'success'})"
+            )
+        elif kind == "forbids_prior_step":
+            target = c.get("resource") or (
+                f"sensitivity>={c.get('min_sensitivity')}" if c.get("min_sensitivity") else "*"
+            )
+            parts.append(f"forbids prior {c.get('action') or '*'} {target}")
+        elif kind == "result_binding":
+            parts.append(
+                f"{c.get('bind_param')} {c.get('op')} prior({c.get('action') or '*'} {c.get('resource') or '*'}).{c.get('result_field')}"
+            )
+    return " AND ".join(parts)
+
+
 def _serialize_grant(g: GrantNode) -> dict[str, Any]:
     out = g.model_dump(mode="json")
     requested = g.requested_data_scope
@@ -91,6 +113,8 @@ def _serialize_grant(g: GrantNode) -> dict[str, Any]:
         out["param_constraints_summary"] = describe_param_constraints(
             coerce_param_constraints(g.param_constraints)
         )
+    if g.step_conditions:
+        out["step_conditions_summary"] = _describe_step_conditions(g.step_conditions)
     return out
 
 
@@ -438,6 +462,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 effective_from=_parse_iso_dt(body.get("effective_from")),
                 effective_until=_parse_iso_dt(body.get("effective_until")),
                 data_scope=_scope_from_body(body),
+                param_constraints=body.get("param_constraints"),
+                step_conditions=body.get("step_conditions"),
             )
 
         def _telemetry_scan(self, qs: dict[str, list[str]]) -> None:
@@ -761,6 +787,31 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"grants": [_serialize_grant(g) for g in grants]})
                     return
 
+                if path == "/api/runs":
+                    from .invariants import RUNTIME_INVARIANTS
+
+                    agent_filter = (qs.get("agent") or [None])[0]
+                    runs_out = []
+                    for meta in state.graph.list_active_runs(agent_id=agent_filter):
+                        d = meta.model_dump(mode="json")
+                        d["steps"] = [
+                            s.model_dump(mode="json")
+                            for s in state.graph.activity.get_run_steps(meta.run_id)
+                        ]
+                        runs_out.append(d)
+                    enabled_ov = getattr(state.graph, "_enabled_runtime_invariants", set())
+                    invs_out = [
+                        {
+                            "name": sp.name,
+                            "description": sp.description,
+                            "severity": sp.severity,
+                            "enabled": bool(sp.enabled or sp.name in enabled_ov),
+                        }
+                        for sp in RUNTIME_INVARIANTS.list()
+                    ]
+                    self._send_json({"runs": runs_out, "runtime_invariants": invs_out})
+                    return
+
                 if path == "/api/onboarding/catalog":
                     sr = self._effective_scan_root()
                     self._send_json(
@@ -871,6 +922,88 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     ) as proposer:
                         node = self._propose_from_form(body, proposer)
                     self._send_json(_serialize_grant(node), HTTPStatus.CREATED)
+                    return
+
+                if path == "/api/runs/start":
+                    agent_id = str(body.get("agent_id") or "").strip()
+                    if not agent_id:
+                        raise ValueError("agent_id is required")
+                    meta = state.graph.start_run(
+                        agent_id,
+                        run_id=(str(body["run_id"]).strip() if body.get("run_id") else None),
+                        ttl_seconds=(int(body["ttl_seconds"]) if body.get("ttl_seconds") else None),
+                        max_steps=(int(body["max_steps"]) if body.get("max_steps") else None),
+                    )
+                    self._send_json({"run": meta.model_dump(mode="json")}, HTTPStatus.CREATED)
+                    return
+
+                if path == "/api/runs/sweep":
+                    swept = state.graph.sweep_expired_runs()
+                    self._send_json(
+                        {
+                            "swept_count": len(swept),
+                            "swept_run_ids": [r.run_id for r in swept],
+                        }
+                    )
+                    return
+
+                rm = _RUN_ACTION_RE.match(path)
+                if rm:
+                    rid, r_act = rm.group(1), rm.group(2)
+                    if r_act == "steps":
+                        step = state.graph.activity.record_step(
+                            rid,
+                            agent_id=str(body.get("agent_id") or "").strip()
+                            or (
+                                state.graph.activity.get_run(rid).agent_id
+                                if state.graph.activity.get_run(rid)
+                                else "agent:unknown"
+                            ),
+                            action=str(body["action"]),
+                            resource=str(body["resource"]),
+                            outcome=str(body.get("outcome") or "success"),  # type: ignore[arg-type]
+                            sensitivity=body.get("sensitivity") or None,
+                            result_fields=body.get("result_fields") or None,
+                        )
+                        self._send_json({"step": step.model_dump(mode="json")}, HTTPStatus.CREATED)
+                        return
+                    if r_act == "check":
+                        meta = state.graph.activity.get_run(rid)
+                        ag = str(body.get("agent_id") or "").strip() or (
+                            meta.agent_id if meta else ""
+                        )
+                        rec = state.graph.explain_access(
+                            ag,
+                            str(body["action"]),
+                            str(body["resource"]),
+                            run_id=rid,
+                            arguments=body.get("arguments") or None,
+                        )
+                        self._send_json(
+                            {
+                                "decision": rec.decision,
+                                "decision_id": rec.decision_id,
+                                "rule": rec.rule,
+                                "rule_detail": rec.rule_detail,
+                                "codes": rec.codes,
+                                "matched_grants": rec.matched_grants,
+                                "candidates": [c.model_dump(mode="json") for c in rec.candidates],
+                            }
+                        )
+                        return
+                    if r_act == "end":
+                        archived = state.graph.end_run(rid, end_reason="manual")
+                        self._send_json({"archived": archived.model_dump(mode="json")})
+                        return
+
+                im = _RUNTIME_INV_RE.match(path)
+                if im:
+                    inv_name = im.group(1)
+                    if bool(body.get("enabled")):
+                        state.graph.enable_runtime_invariant(inv_name)
+                    else:
+                        state.graph.disable_runtime_invariant(inv_name)
+                    self._send_json({"name": inv_name, "enabled": bool(body.get("enabled"))})
                     return
 
                 if path == _TELEMETRY_SCAN_PATH:
@@ -1585,6 +1718,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                                     execution_mode=str(item.get("execution_mode") or "standing"),
                                     data_scope=_scope_from_body(item),
                                     param_constraints=item.get("param_constraints"),
+                                    step_conditions=item.get("step_conditions"),
                                 )
                             except ProposalRefusedError as exc:
                                 refused.append(

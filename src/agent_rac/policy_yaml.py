@@ -195,6 +195,18 @@ class GrantSpec(BaseModel):
     # Column scope for a table (see data_scope.DataScope): columns or all_columns.
     # Omitted = whole table.
     data_scope: dict[str, Any] | None = None
+    # Activity-graph step conditions (see activity.StepCondition).
+    step_conditions: list[dict[str, Any]] | None = None
+
+    @field_validator("step_conditions", mode="before")
+    @classmethod
+    def _validate_step_conditions(cls, v: Any) -> list[dict[str, Any]] | None:
+        if v is None:
+            return None
+        from .activity import coerce_step_conditions
+
+        conds = coerce_step_conditions(v)
+        return [c.model_dump(mode="json", exclude_none=True) for c in conds]
 
     @field_validator("recommendation", mode="before")
     @classmethod
@@ -371,6 +383,7 @@ class NormalizedGrant(BaseModel):
     effective_from: datetime | None = None
     effective_until: datetime | None = None
     status: GrantStatus | None = None
+    step_conditions: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class GrantModification(BaseModel):
@@ -434,6 +447,7 @@ def _grant_spec_to_normalized(spec: GrantSpec) -> NormalizedGrant:
         effective_from=_ensure_utc(spec.effective_from),
         effective_until=_ensure_utc(spec.effective_until),
         status=spec.status,
+        step_conditions=list(spec.step_conditions or []),
     )
 
 
@@ -447,6 +461,7 @@ def _grant_node_to_normalized(node: GrantNode) -> NormalizedGrant:
         effective_from=_ensure_utc(node.effective_from),
         effective_until=_ensure_utc(node.effective_until),
         status=node.status,
+        step_conditions=list(node.step_conditions or []),
     )
 
 
@@ -472,6 +487,8 @@ def _compute_grant_changes(
             before.effective_until.isoformat() if before.effective_until else None,
             after.effective_until.isoformat() if after.effective_until else None,
         )
+    if before.step_conditions != after.step_conditions:
+        changes["step_conditions"] = (before.step_conditions, after.step_conditions)
     return changes
 
 
@@ -593,6 +610,7 @@ def _propose_spec(graph: PermissionGraph, grant: GrantSpec, proposer: str) -> Gr
         recommendation=grant.recommendation,
         recommendation_reasons=grant.recommendation_reasons,
         data_scope=grant.data_scope,
+        step_conditions=grant.step_conditions,
     )
 
 
@@ -663,6 +681,8 @@ def export_graph_to_yaml(
             if not dumped.get("all_columns"):
                 dumped.pop("all_columns", None)
             entry["data_scope"] = dumped
+        if g.step_conditions:
+            entry["step_conditions"] = list(g.step_conditions)
         grants_out.append(entry)
 
     payload["grants"] = grants_out

@@ -400,6 +400,7 @@
       <button class="tab-btn active" data-tab="queue" data-action="switchTab" data-arg="queue">Approval Queue</button>
       <button class="tab-btn" data-tab="agents" data-action="switchTab" data-arg="agents">Agents</button>
       <button class="tab-btn" data-tab="activity" data-action="switchTab" data-arg="activity">Activity &amp; History</button>
+      <button class="tab-btn" data-tab="runs" data-action="switchTab" data-arg="runs">Runs &amp; Simulator</button>
     </div>
 
     <!-- Approval Queue -->
@@ -570,6 +571,44 @@
           <div id="history-list"></div>
         </div>
       </div>
+    </section>
+
+    <!-- Ephemeral Activity Runs & Simulator -->
+    <section id="tab-runs" class="hidden">
+      <div class="card" style="margin-bottom:14px;">
+        <div class="card-header">
+          <strong>Org-Wide Runtime Invariants</strong>
+          <span style="font-size:12px;color:var(--muted);">Evaluated over each active run's ephemeral Oxigraph graph</span>
+        </div>
+        <div id="runtime-invariants-list" style="display:flex;flex-direction:column;gap:8px;padding-top:6px;"></div>
+      </div>
+
+      <div class="card" style="margin-bottom:14px;">
+        <div class="card-header">
+          <strong>Start Ephemeral Run</strong>
+          <div style="display:flex;gap:8px;">
+            <button class="sm" data-action="sweepExpiredRuns">Sweep Expired Runs</button>
+            <button class="sm" data-action="loadRuns">Refresh</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:8px;">
+          <div class="field" style="flex:1;min-width:180px;">
+            <label>Agent ID</label>
+            <input id="run-start-agent" placeholder="agent:billing-bot" />
+          </div>
+          <div class="field" style="width:180px;">
+            <label>Run ID (optional)</label>
+            <input id="run-start-id" placeholder="auto-generated" />
+          </div>
+          <div class="field" style="width:110px;">
+            <label>Max Steps</label>
+            <input id="run-start-max-steps" type="number" value="500" min="1" />
+          </div>
+          <button class="primary" data-action="startNewRun">Start Run</button>
+        </div>
+      </div>
+
+      <div id="active-runs-list"></div>
     </section>
   </main>
 
@@ -781,6 +820,14 @@
         </div>
         <div id="prop-scope-box"></div>
         <div class="field"><label>Reasoning</label><input id="prop-reasoning" placeholder="Why does this agent need access?" /></div>
+        <div class="field" style="border-top:1px solid var(--border);padding-top:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <label style="margin:0;">Step Dependencies (Run Conditions)</label>
+            <button type="button" class="sm" data-action="addPropStepCond">+ Add dependency</button>
+          </div>
+          <div id="prop-step-conds" style="display:flex;flex-direction:column;gap:8px;"></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px;">All dependencies are AND'd and evaluated via SPARQL against the active run's ephemeral graph.</div>
+        </div>
       </div>
       <div class="modal-footer">
         <button data-action="closeProposeModal">Cancel</button>
@@ -976,11 +1023,14 @@
       else if (tab === 'history') { top = 'activity'; switchActivitySub('history'); }
 
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === top));
-      ['queue', 'agents', 'activity'].forEach(t => {
+      ['queue', 'agents', 'activity', 'runs'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== top);
       });
       if (top === 'activity' && tab === 'activity') {
         loadAgents();
+      }
+      if (top === 'runs') {
+        loadRuns();
       }
     }
 
@@ -1704,6 +1754,7 @@
       try {
         const resource = document.getElementById('prop-resource').value.trim();
         const scope = isTableResource(resource) ? readScope('prop', true) : null;
+        const stepConds = readPropStepConditions();
         const payload = {
             subject: document.getElementById('prop-subject').value.trim(),
             action: document.getElementById('prop-action').value,
@@ -1713,9 +1764,11 @@
             reasoning: document.getElementById('prop-reasoning').value.trim() || null,
         };
         if (scope) payload.data_scope = scope;
+        if (stepConds.length) payload.step_conditions = stepConds;
         await api('/api/grants/propose', { method: 'POST', body: JSON.stringify(payload) });
         closeProposeModal();
         document.getElementById('prop-scope-box').innerHTML = '';
+        document.getElementById('prop-step-conds').innerHTML = '';
         showBanner('Grant proposal staged in Approval Queue.', 'success');
         switchTab('queue');
         await refreshAll();
@@ -3676,6 +3729,14 @@
       else if (act === 'runTelemetryScan') runTelemetryScan();
       else if (act === 'proposeFromTelemetry') proposeFromTelemetry(arg);
       else if (act === 'openProposeForResource') openProposeForResource(arg, btn.dataset.excluded || '', btn.dataset.stdcount || '0');
+      else if (act === 'addPropStepCond') addPropStepCond();
+      else if (act === 'removePropStepCond') btn.closest('.step-cond-row')?.remove();
+      else if (act === 'loadRuns') loadRuns();
+      else if (act === 'startNewRun') startNewRun();
+      else if (act === 'sweepExpiredRuns') sweepExpiredRuns();
+      else if (act === 'recordRunStep') recordRunStep(arg);
+      else if (act === 'checkRunAccess') checkRunAccess(arg);
+      else if (act === 'endRun') endRun(arg);
     });
     document.addEventListener('change', (ev) => {
       const el = ev.target.closest('[data-change-action]');
@@ -3697,6 +3758,8 @@
       else if (act === 'syncPropExecMode') syncPropExecMode();
       else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
       else if (act === 'loadActivity') loadActivity();
+      else if (act === 'syncStepCondRow') syncStepCondRow(el.closest('.step-cond-row'));
+      else if (act === 'toggleRuntimeInvariant') toggleRuntimeInvariant(el.dataset.arg, el.checked);
     });
     document.addEventListener('input', (ev) => {
       const el = ev.target.closest('[data-input-action]');
@@ -3711,6 +3774,242 @@
       else if (act === 'wizCheckAgent') wizCheckAgent();
       else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
     });
+
+    // ── Step Dependencies Dropdown Builder ──
+    function addPropStepCond() {
+      const box = document.getElementById('prop-step-conds');
+      const row = document.createElement('div');
+      row.className = 'step-cond-row';
+      row.style.cssText = 'border:1px solid var(--border);border-radius:6px;padding:8px;display:flex;flex-direction:column;gap:6px;background:var(--bg);';
+      row.innerHTML = `
+        <div style="display:flex;gap:6px;align-items:center;">
+          <select class="sc-kind" data-change-action="syncStepCondRow" style="flex:1;">
+            <option value="requires_step">Requires prior step</option>
+            <option value="forbids_prior_step">Block if prior step occurred (taint)</option>
+            <option value="result_binding">Constrain param from prior result</option>
+          </select>
+          <button type="button" class="sm" data-action="removePropStepCond">Remove</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <select class="sc-action" style="width:110px;">
+            <option value="">any action</option>
+            <option value="read" selected>read</option>
+            <option value="propose">propose</option>
+            <option value="execute">execute</option>
+            <option value="write">write</option>
+            <option value="delete">delete</option>
+            <option value="admin">admin</option>
+          </select>
+          <input class="sc-resource" placeholder="Prior resource (e.g. table/orders)" style="flex:1;min-width:160px;" />
+          <select class="sc-min-sens hidden" style="width:140px;">
+            <option value="">min sensitivity</option>
+            <option value="internal">internal+</option>
+            <option value="confidential">confidential+</option>
+            <option value="restricted">restricted+</option>
+            <option value="control_plane">control_plane</option>
+          </select>
+        </div>
+        <div class="sc-binding-fields hidden" style="display:flex;gap:6px;flex-wrap:wrap;">
+          <input class="sc-bind-param" placeholder="Current param (e.g. amount)" style="flex:1;min-width:110px;" />
+          <select class="sc-op" style="width:95px;">
+            <option value="lte">&lt;=</option>
+            <option value="lt">&lt;</option>
+            <option value="eq">==</option>
+            <option value="neq">!=</option>
+            <option value="gte">&gt;=</option>
+            <option value="gt">&gt;</option>
+            <option value="contains">contains</option>
+          </select>
+          <input class="sc-res-field" placeholder="Prior result field (e.g. refundable_total)" style="flex:1;min-width:140px;" />
+        </div>
+      `;
+      box.appendChild(row);
+      syncStepCondRow(row);
+    }
+
+    function syncStepCondRow(row) {
+      if (!row) return;
+      const kind = row.querySelector('.sc-kind').value;
+      row.querySelector('.sc-min-sens').classList.toggle('hidden', kind !== 'forbids_prior_step');
+      row.querySelector('.sc-binding-fields').classList.toggle('hidden', kind !== 'result_binding');
+    }
+
+    function readPropStepConditions() {
+      const out = [];
+      document.querySelectorAll('#prop-step-conds .step-cond-row').forEach(row => {
+        const kind = row.querySelector('.sc-kind').value;
+        const action = row.querySelector('.sc-action').value || undefined;
+        const resource = row.querySelector('.sc-resource').value.trim() || undefined;
+        const item = { kind };
+        if (action) item.action = action;
+        if (resource) item.resource = resource;
+        if (kind === 'requires_step') {
+          item.outcome = 'success';
+        } else if (kind === 'forbids_prior_step') {
+          const sens = row.querySelector('.sc-min-sens').value;
+          if (sens) item.min_sensitivity = sens;
+        } else if (kind === 'result_binding') {
+          item.outcome = 'success';
+          item.bind_param = row.querySelector('.sc-bind-param').value.trim();
+          item.op = row.querySelector('.sc-op').value;
+          item.result_field = row.querySelector('.sc-res-field').value.trim();
+        }
+        out.push(item);
+      });
+      return out;
+    }
+
+    // ── Ephemeral Activity Runs & Simulator ──
+    async function loadRuns() {
+      try {
+        const data = await api('/api/runs');
+        const invBox = document.getElementById('runtime-invariants-list');
+        invBox.innerHTML = (data.runtime_invariants || []).map(inv => `
+          <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
+            <input type="checkbox" ${inv.enabled ? 'checked' : ''} data-change-action="toggleRuntimeInvariant" data-arg="${esc(inv.name)}" />
+            <span><strong>${esc(inv.name)}</strong> <span style="font-size:12px;color:var(--muted);">— ${esc(inv.description)}</span></span>
+          </label>
+        `).join('') || '<div style="color:var(--muted);font-size:12px;">No runtime invariants registered.</div>';
+
+        const listBox = document.getElementById('active-runs-list');
+        const runs = data.runs || [];
+        if (!runs.length) {
+          listBox.innerHTML = '<div class="card" style="color:var(--muted);text-align:center;padding:24px;">No active ephemeral runs in Oxigraph (zero bloat). Start a run above to test step conditions live.</div>';
+          return;
+        }
+        listBox.innerHTML = runs.map(r => {
+          const rid = esc(r.run_id);
+          const stepsHtml = (r.steps || []).length
+            ? r.steps.map(s => `<div style="font-family:monospace;font-size:12px;padding:4px 6px;border-bottom:1px solid var(--border);">#${s.seq} <strong>${esc(s.action)}</strong> ${esc(s.resource)} [${esc(s.outcome)} | ${esc(s.sensitivity)}]${Object.keys(s.result_fields || {}).length ? ' result=' + esc(JSON.stringify(s.result_fields)) : ''}</div>`).join('')
+            : '<div style="font-size:12px;color:var(--muted);padding:6px;">No steps recorded yet in GRAPH &lt;urn:agent-rac/run/' + rid + '&gt;.</div>';
+          return `
+            <div class="card" style="margin-bottom:14px;">
+              <div class="card-header">
+                <div>
+                  <strong>${rid}</strong>
+                  <span class="badge">${esc(r.agent_id)}</span>
+                  <span class="badge">${esc(r.status)}</span>
+                  <span style="font-size:12px;color:var(--muted);margin-left:6px;">${r.step_count} / ${r.max_steps} steps</span>
+                </div>
+                <button class="sm danger" data-action="endRun" data-arg="${rid}">End &amp; DROP GRAPH</button>
+              </div>
+              <div style="margin:8px 0;border:1px solid var(--border);border-radius:6px;background:var(--bg);">${stepsHtml}</div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px;">
+                <div style="border:1px solid var(--border);border-radius:6px;padding:10px;">
+                  <div style="font-weight:600;font-size:12px;margin-bottom:6px;">1. Record Trusted Step</div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <select id="step-act-${rid}" style="width:95px;"><option value="read">read</option><option value="execute">execute</option><option value="write">write</option><option value="delete">delete</option></select>
+                    <input id="step-res-${rid}" placeholder="table/orders" style="flex:1;min-width:120px;" />
+                    <select id="step-sens-${rid}" style="width:120px;"><option value="">auto sens</option><option value="public">public</option><option value="internal">internal</option><option value="confidential">confidential</option><option value="restricted">restricted</option></select>
+                  </div>
+                  <div style="display:flex;gap:6px;margin-top:6px;">
+                    <input id="step-fields-${rid}" placeholder='Result JSON e.g. {"refundable_total":"75"}' style="flex:1;" />
+                    <button class="sm primary" data-action="recordRunStep" data-arg="${rid}">Record</button>
+                  </div>
+                </div>
+                <div style="border:1px solid var(--border);border-radius:6px;padding:10px;">
+                  <div style="font-weight:600;font-size:12px;margin-bottom:6px;">2. Test Access (SPARQL Superposition)</div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <select id="chk-act-${rid}" style="width:95px;"><option value="write">write</option><option value="execute">execute</option><option value="read">read</option><option value="delete">delete</option></select>
+                    <input id="chk-res-${rid}" placeholder="api/stripe.com/v1/refunds" style="flex:1;min-width:120px;" />
+                  </div>
+                  <div style="display:flex;gap:6px;margin-top:6px;">
+                    <input id="chk-args-${rid}" placeholder='Args JSON e.g. {"amount":50}' style="flex:1;" />
+                    <button class="sm primary" data-action="checkRunAccess" data-arg="${rid}">Test can_act</button>
+                  </div>
+                  <div id="chk-out-${rid}" style="font-family:monospace;font-size:12px;margin-top:6px;"></div>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function toggleRuntimeInvariant(name, enabled) {
+      try {
+        await api(`/api/runtime-invariants/${encodeURIComponent(name)}`, {
+          method: 'POST',
+          body: JSON.stringify({ enabled }),
+        });
+        showBanner(`Runtime invariant ${name} ${enabled ? 'enabled' : 'disabled'}.`, 'success');
+      } catch (err) {
+        showBanner(err.message, 'error');
+        loadRuns();
+      }
+    }
+
+    async function startNewRun() {
+      try {
+        const agent_id = document.getElementById('run-start-agent').value.trim();
+        const run_id = document.getElementById('run-start-id').value.trim() || undefined;
+        const max_steps = Number(document.getElementById('run-start-max-steps').value) || 500;
+        await api('/api/runs/start', { method: 'POST', body: JSON.stringify({ agent_id, run_id, max_steps }) });
+        document.getElementById('run-start-id').value = '';
+        showBanner(`Started ephemeral run for ${agent_id}.`, 'success');
+        await loadRuns();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function recordRunStep(runId) {
+      try {
+        const action = document.getElementById(`step-act-${runId}`).value;
+        const resource = document.getElementById(`step-res-${runId}`).value.trim();
+        const sensitivity = document.getElementById(`step-sens-${runId}`).value || undefined;
+        const rawFields = document.getElementById(`step-fields-${runId}`).value.trim();
+        const result_fields = rawFields ? JSON.parse(rawFields) : undefined;
+        await api(`/api/runs/${encodeURIComponent(runId)}/steps`, {
+          method: 'POST',
+          body: JSON.stringify({ action, resource, sensitivity, result_fields }),
+        });
+        await loadRuns();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function checkRunAccess(runId) {
+      try {
+        const action = document.getElementById(`chk-act-${runId}`).value;
+        const resource = document.getElementById(`chk-res-${runId}`).value.trim();
+        const rawArgs = document.getElementById(`chk-args-${runId}`).value.trim();
+        const argsObj = rawArgs ? JSON.parse(rawArgs) : undefined;
+        const res = await api(`/api/runs/${encodeURIComponent(runId)}/check`, {
+          method: 'POST',
+          body: JSON.stringify({ action, resource, arguments: argsObj }),
+        });
+        const out = document.getElementById(`chk-out-${runId}`);
+        const color = res.decision === 'allow' ? '#16a34a' : (res.decision === 'approval_required' ? '#d97706' : '#dc2626');
+        const detail = res.rule ? `${res.rule}: ${res.rule_detail || ''}` : (res.codes && res.codes.length ? res.codes.join(', ') : 'matched');
+        out.innerHTML = `<span style="color:${color};font-weight:700;">${esc(res.decision.toUpperCase())}</span> — ${esc(detail)}`;
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function endRun(runId) {
+      try {
+        await api(`/api/runs/${encodeURIComponent(runId)}/end`, { method: 'POST', body: '{}' });
+        showBanner(`Ended & dropped ephemeral graph for ${runId}.`, 'success');
+        await loadRuns();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
+
+    async function sweepExpiredRuns() {
+      try {
+        const res = await api('/api/runs/sweep', { method: 'POST', body: '{}' });
+        showBanner(`Swept ${res.swept_count} expired run(s).`, 'success');
+        await loadRuns();
+      } catch (err) {
+        showBanner(err.message, 'error');
+      }
+    }
 
     initSession();
   </script>

@@ -299,6 +299,7 @@ def test_every_code_is_covered_by_a_test() -> None:
         dl.RULE_REVOCATION_LIST_UNVERIFIED,
         dl.RULE_GRANT_TAMPERED,
         dl.RULE_INPUT_REJECTED,
+        dl.RULE_RUNTIME_INVARIANT_VIOLATION,
     }
     covered_candidates = {
         dl.CAND_SUBJECT_MISMATCH,
@@ -309,6 +310,10 @@ def test_every_code_is_covered_by_a_test() -> None:
         dl.CAND_RESOURCE_NO_MATCH,
         dl.CAND_INHERIT_REFUSED,
         dl.CAND_ACTION_TOO_LOW,
+        dl.CAND_RUN_CONTEXT_REQUIRED,
+        dl.CAND_STEP_PREREQUISITE_MISSING,
+        dl.CAND_TAINT_VIOLATION,
+        dl.CAND_RESULT_BINDING_FAILED,
         dl.CAND_NO_GRANTS,
     }
     # Adding a new code without a test above fails here.

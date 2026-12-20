@@ -226,7 +226,9 @@ class PermissionGraph:
         decision_log_path: str | Path | None = None,
         decision_spool_path: str | Path | None = None,
         decision_log: Any = None,
+        store: SparqlStore | None = None,
     ) -> None:
+        self._explicit_store = store
         self._decision_log_path_arg = decision_log_path
         self._decision_spool_path_arg = decision_spool_path
         self._decision_log = decision_log
@@ -253,6 +255,8 @@ class PermissionGraph:
         self._revocation_watermark_loaded_for: Path | None = None
         if self._revocation_watermark_path_arg is not None:
             self._revocation_high_water_mark = self._load_revocation_watermark()
+        self._activity_store: Any = None
+        self._enabled_runtime_invariants: set[str] = set()
 
     # Highest signed revocation list sequence seen by *any* PermissionGraph in this
     # process, per store (B12 cold start: a rolled-back list is refused even when a new
@@ -449,6 +453,8 @@ class PermissionGraph:
         return f"path:{resolved}", None, resolved
 
     def _ensure_store(self) -> SparqlStore:
+        if self._explicit_store is not None:
+            return self._explicit_store
         # Backward compatibility: if a test fixture reset PermissionGraph._store = None, clear the cache
         if PermissionGraph._store is None and PermissionGraph._stores_by_key:
             PermissionGraph._stores_by_key.clear()
@@ -1738,4 +1744,81 @@ class PermissionGraph:
 
     def get_supersedes_chain(self, grant_id: str) -> list[Any]:
         return self.grant_store.get_supersedes_chain(grant_id)
+
+    # ── Ephemeral Run Activity Graphs & Runtime Invariants ─────────────────
+
+    @property
+    def activity(self) -> Any:
+        """The ``RunActivityStore`` managing ephemeral per-run named graphs."""
+        if self._activity_store is None:
+            from .activity import RunActivityStore
+
+            self._activity_store = RunActivityStore(self.store)
+        return self._activity_store
+
+    def start_run(self, agent_id: str, **kwargs: Any) -> Any:
+        """Start a new ephemeral activity run in ``GRAPH <urn:agent-rac/run/{run_id}>``."""
+        return self.activity.start_run(agent_id, **kwargs)
+
+    def end_run(self, run_id: str, **kwargs: Any) -> Any:
+        """Archive the run to JSONL (if configured) and ``DROP GRAPH`` it from Oxigraph."""
+        return self.activity.end_run(run_id, **kwargs)
+
+    def list_active_runs(self, *, agent_id: str | None = None) -> list[Any]:
+        """List currently active (un-dropped) runs."""
+        return self.activity.list_active_runs(agent_id=agent_id)
+
+    def sweep_expired_runs(self, **kwargs: Any) -> list[Any]:
+        """Explicitly archive and drop expired active runs (never drops ``awaiting_approval``)."""
+        return self.activity.sweep_expired_runs(**kwargs)
+
+    def run(
+        self,
+        agent_id: str,
+        *,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+        ttl_seconds: int | None = None,
+        max_steps: int | None = None,
+        archive_path: str | Path | None = None,
+        keep_open_on_approval: bool = True,
+    ) -> Any:
+        """Context manager that starts an ephemeral run, binds ``current_run_id()``, and ends it on exit."""
+        from contextlib import contextmanager
+
+        from .activity import bind_run_context
+
+        @contextmanager
+        def _ctx() -> Any:
+            meta = self.start_run(
+                agent_id,
+                run_id=run_id,
+                trace_id=trace_id,
+                ttl_seconds=ttl_seconds,
+                max_steps=max_steps,
+            )
+            try:
+                with bind_run_context(meta.run_id):
+                    yield meta
+            finally:
+                cur = self.activity.get_run(meta.run_id)
+                if cur is not None:
+                    if not (keep_open_on_approval and cur.status == "awaiting_approval"):
+                        self.end_run(meta.run_id, archive_path=archive_path)
+
+        return _ctx()
+
+    def enable_runtime_invariant(self, name: str) -> None:
+        """Enable an org-wide runtime invariant (e.g. ``'dynamic-no-lethal-trifecta'``) on this graph."""
+        from .invariants import RUNTIME_INVARIANTS
+
+        if RUNTIME_INVARIANTS.get(name) is None:
+            msg = f"Unknown runtime invariant: {name!r}"
+            raise KeyError(msg)
+        self._enabled_runtime_invariants.add(name)
+
+    def disable_runtime_invariant(self, name: str) -> None:
+        """Disable a graph-level runtime invariant override."""
+        self._enabled_runtime_invariants.discard(name)
+
 

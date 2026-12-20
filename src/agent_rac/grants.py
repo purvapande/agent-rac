@@ -296,6 +296,7 @@ class GrantNode(BaseModel):
     data_scope: DataScope | None = None
     requested_data_scope: DataScope | None = None
     param_constraints: list[Any] = Field(default_factory=list)
+    step_conditions: list[Any] = Field(default_factory=list)
     tampered: bool = False
     tamper_reasons: list[str] = Field(default_factory=list)
     all_subjects: list[str] = Field(default_factory=list)
@@ -315,8 +316,14 @@ class GrantNode(BaseModel):
         # Deny if the unsigned effectiveUntil triple was stripped when a signed expiry exists
         if self.approved_effective_until is not None and self.effective_until is None:
             return False
+        from .activity import canonical_step_conditions_json, coerce_step_conditions
         from .signing import canonical_approval_payload, verify_approval_signature
 
+        sc_canon = (
+            canonical_step_conditions_json(coerce_step_conditions(self.step_conditions))
+            if self.step_conditions
+            else None
+        )
         payload = canonical_approval_payload(
             grant_id=self.grant_id,
             subject=self.subject,
@@ -332,6 +339,7 @@ class GrantNode(BaseModel):
             store_id=store_id,
             execution_mode=self.execution_mode.value,
             data_scope=self.data_scope.to_json() if self.data_scope is not None else None,
+            step_conditions=sc_canon,
         )
         if verify_approval_signature(
             payload,
@@ -1003,6 +1011,14 @@ def hydrate_grants_from_store(
         grouped.setdefault(g_iri, {}).setdefault(p_iri, []).append(o_val)
 
     out = [_hydrate_one(g_iri, props) for g_iri, props in grouped.items()]
+    if out:
+        from .activity import hydrate_step_conditions
+
+        conds_by_gid = hydrate_step_conditions(store, [g.grant_id for g in out])
+        for g in out:
+            conds = conds_by_gid.get(g.grant_id)
+            if conds:
+                g.step_conditions = [c.model_dump(mode="json", exclude_none=True) for c in conds]
     out.sort(key=lambda g: g.proposed_at, reverse=True)
     return out
 
@@ -1163,6 +1179,7 @@ class GrantStore:
         recommendation_reasons: list[str] | None = None,
         data_scope: DataScope | dict[str, Any] | str | None = None,
         param_constraints: Any = None,
+        step_conditions: Any = None,
         onboarding_facts: list[str] | set[str] | None = None,
     ) -> GrantNode:
         """Stage a new Grant Node with ``status='proposed'`` (never active until approved).
@@ -1379,6 +1396,12 @@ class GrantStore:
                         graph_node,
                     )
                 )
+        if step_conditions:
+            from .activity import coerce_step_conditions, step_condition_quads
+
+            sc_list = coerce_step_conditions(step_conditions)
+            if sc_list:
+                quads.extend(step_condition_quads(grant_id, sc_list, graph_node))
 
         self._add_quads_atomic(quads, check_invariants=False)
         from .hierarchy import materialize_resource_hierarchy
@@ -1785,8 +1808,14 @@ class GrantStore:
 
         eff_signer = signer or self._graph._approval_signer
         if eff_signer is not None:
+            from .activity import canonical_step_conditions_json, coerce_step_conditions
             from .signing import canonical_approval_payload
 
+            sc_canon = (
+                canonical_step_conditions_json(coerce_step_conditions(existing.step_conditions))
+                if existing.step_conditions
+                else None
+            )
             payload = canonical_approval_payload(
                 grant_id=existing.grant_id,
                 subject=existing.subject,
@@ -1802,6 +1831,7 @@ class GrantStore:
                 store_id=self._graph.store_id,
                 execution_mode=eff_exec_mode.value,
                 data_scope=eff_scope.to_json() if eff_scope is not None else None,
+                step_conditions=sc_canon,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -2537,6 +2567,9 @@ class GrantStore:
         action: ActionTier,
         resource: str,
         t: datetime,
+        *,
+        run_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> SubjectDecision:
         """Evaluate *subject* at *t* and keep every reason (see ``decision_log`` codes)."""
         from . import decision_log as dl
@@ -2549,7 +2582,7 @@ class GrantStore:
             is_protected_control_plane,
             validate_request_resource,
         )
-        from .invariants import _is_human_subject
+        from .invariants import RUNTIME_INVARIANTS, _is_human_subject
 
         subj_label = subject if isinstance(subject, str) else repr(subject)
 
@@ -2599,6 +2632,21 @@ class GrantStore:
                 dl.RULE_CONTROL_PLANE_PROTECTED,
                 f"Agents cannot {action.value} protected control-plane resource {clean_res}",
             )
+        # Org-wide dynamic runtime invariants over the active run's ephemeral activity graph.
+        if run_id is not None and not _is_human_subject(norm_subject):
+            ok_rt, rt_violation = RUNTIME_INVARIANTS.evaluate(
+                self._store,
+                run_id=run_id,
+                agent_id=norm_subject,
+                action=action.value,
+                resource=clean_res,
+                enabled_overrides=getattr(self._graph, "_enabled_runtime_invariants", None),
+            )
+            if not ok_rt:
+                return stop(
+                    dl.RULE_RUNTIME_INVARIANT_VIOLATION,
+                    rt_violation or "Runtime invariant violation",
+                )
         from .grant_filter import grant_refusal, resolve_grant_policy
 
         policy = resolve_grant_policy(self._graph)
@@ -2676,6 +2724,25 @@ class GrantStore:
                     f"Grant allows {g_tier.value}, request needs {action.value}",
                 )
                 continue
+
+            # Activity-graph superposition: evaluate grant step_conditions against
+            # GRAPH <urn:agent-rac/run/{run_id}> via one generic SPARQL join.
+            if g.step_conditions:
+                from .activity import evaluate_step_conditions_sparql
+
+                ok_sc, sc_code, sc_detail = evaluate_step_conditions_sparql(
+                    self._store,
+                    g.grant_id,
+                    run_id,
+                    arguments=arguments,
+                )
+                if not ok_sc:
+                    refuse(
+                        g,
+                        sc_code or dl.CAND_STEP_PREREQUISITE_MISSING,
+                        sc_detail or "Step condition not satisfied",
+                    )
+                    continue
 
             # C4: Never short-circuit on standing allow — scan all grants so a narrower
             # `require_human_approval` (Stop List) grant ALWAYS overrides a broader standing grant.
@@ -2762,6 +2829,8 @@ class GrantStore:
         *,
         on_behalf_of: str | None = None,
         at: datetime | None = None,
+        run_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> str:
         """Evaluate access returning ``'allow'``, ``'approval_required'``, or ``'deny'``.
 
@@ -2770,7 +2839,13 @@ class GrantStore:
         ``DecisionRecord`` to the decision log; use ``explain_access()`` to get it.
         """
         return self.explain_access(
-            agent, action, resource, on_behalf_of=on_behalf_of, at=at
+            agent,
+            action,
+            resource,
+            on_behalf_of=on_behalf_of,
+            at=at,
+            run_id=run_id,
+            arguments=arguments,
         ).decision
 
     def explain_access(
@@ -2781,6 +2856,8 @@ class GrantStore:
         *,
         on_behalf_of: str | None = None,
         at: datetime | None = None,
+        run_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> DecisionRecord:
         """Evaluate access and return the full ``DecisionRecord`` (also written to the log).
 
@@ -2790,14 +2867,24 @@ class GrantStore:
         Raises ``DecisionLogUnavailableError`` when neither the log nor its backup spool
         can be written: no decision is made without a record.
         """
+        from .activity import current_run_id
+
+        eff_run_id = run_id if run_id is not None else current_run_id()
         try:
             record = self._explain_access_unchecked(
-                agent, action, resource, on_behalf_of=on_behalf_of, at=at
+                agent,
+                action,
+                resource,
+                on_behalf_of=on_behalf_of,
+                at=at,
+                run_id=eff_run_id,
+                arguments=arguments,
             )
         except (ValueError, TypeError, UnicodeError) as exc:
             record = DecisionRecord(
                 agent_id=agent if isinstance(agent, str) else repr(agent),
                 on_behalf_of=on_behalf_of if isinstance(on_behalf_of, str) else None,
+                run_id=eff_run_id if isinstance(eff_run_id, str) else None,
                 action=action.value if isinstance(action, ActionTier) else str(action),
                 resource=resource if isinstance(resource, str) else repr(resource),
                 decision="deny",
@@ -2821,9 +2908,17 @@ class GrantStore:
         *,
         on_behalf_of: str | None,
         at: datetime | None,
+        run_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> str:
         return self._explain_access_unchecked(
-            agent, action, resource, on_behalf_of=on_behalf_of, at=at
+            agent,
+            action,
+            resource,
+            on_behalf_of=on_behalf_of,
+            at=at,
+            run_id=run_id,
+            arguments=arguments,
         ).decision
 
     def _explain_access_unchecked(
@@ -2834,6 +2929,8 @@ class GrantStore:
         *,
         on_behalf_of: str | None,
         at: datetime | None,
+        run_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> DecisionRecord:
         t = _ensure_utc(at or _utcnow())
         req_action = normalize_action(action)
@@ -2842,6 +2939,7 @@ class GrantStore:
             "evaluated_at": t,
             "agent_id": agent,
             "on_behalf_of": on_behalf_of,
+            "run_id": run_id,
             "action": req_action.value,
             "resource": resource,
             "policy": {"require_signed": bool(require_signed), "max_ttl_s": max_ttl},
@@ -2861,12 +2959,16 @@ class GrantStore:
                 subjects=subjects,
             )
 
-        agent_sd = self._subject_decision_detail(agent, req_action, resource, t)
+        agent_sd = self._subject_decision_detail(
+            agent, req_action, resource, t, run_id=run_id, arguments=arguments
+        )
         if agent_sd.decision != "allow" or on_behalf_of is None:
             return from_subject(agent_sd, "agent", [agent_sd], agent_sd.decision)
 
         user_subj = on_behalf_of if on_behalf_of.startswith("user:") else f"user:{on_behalf_of}"
-        user_sd = self._subject_decision_detail(user_subj, req_action, resource, t)
+        user_sd = self._subject_decision_detail(
+            user_subj, req_action, resource, t, run_id=run_id, arguments=arguments
+        )
         both = [agent_sd, user_sd]
         if user_sd.decision in ("allow", "approval_required"):
             return from_subject(user_sd, "user", both, user_sd.decision)
@@ -2884,6 +2986,8 @@ class GrantStore:
         *,
         on_behalf_of: str | None = None,
         at: datetime | None = None,
+        run_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> bool:
         """Evaluate whether *agent* can perform *action* on *resource* at timestamp *at*.
 
@@ -2892,7 +2996,7 @@ class GrantStore:
         - ``require_human_approval`` grants return ``False`` (use ``evaluate_access()`` to
           distinguish ``'approval_required'`` from ``'deny'``).
         - Evaluates both direct grants and ``perm:parent*`` ancestors with sensitivity-guarded
-          inheritance.
+          inheritance, plus any grant ``step_conditions`` against ``GRAPH <urn:agent-rac/run/{run_id}>``.
         """
         return (
             self.evaluate_access(
@@ -2901,6 +3005,8 @@ class GrantStore:
                 resource,
                 on_behalf_of=on_behalf_of,
                 at=at,
+                run_id=run_id,
+                arguments=arguments,
             )
             == "allow"
         )

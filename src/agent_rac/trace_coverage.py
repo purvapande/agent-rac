@@ -34,7 +34,7 @@ import binascii
 import bisect
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -753,12 +753,173 @@ def scan_traces(
     )
 
 
+class UnguardedSequenceGap(BaseModel):
+    """An untrusted OTel tool span that has no matching trusted ActivityStep in the archived run."""
+
+    tool_name: str
+    span_id: str | None = None
+    trace_id: str | None = None
+    start: datetime
+    after_step_seq: int | None = None
+    before_step_seq: int | None = None
+    observed_resources: list[str] = Field(default_factory=list)
+
+
+class TaintBypassFinding(BaseModel):
+    """An unguarded sensitive read in the agent trace occurring before an allowed egress step."""
+
+    unguarded_tool: str
+    unguarded_span_id: str | None = None
+    subsequent_egress_step_seq: int
+    subsequent_egress_resource: str
+    reason: str
+
+
+class RunTraceReconciliation(BaseModel):
+    """Reconciliation of untrusted OTel tool spans against a trusted ``ArchivedRun``."""
+
+    run_id: str
+    agent_id: str
+    trace_id: str | None = None
+    trusted_step_count: int = 0
+    trace_span_count: int = 0
+    matched_span_count: int = 0
+    unguarded_gaps: list[UnguardedSequenceGap] = Field(default_factory=list)
+    taint_bypasses: list[TaintBypassFinding] = Field(default_factory=list)
+
+
+_SENSITIVE_SPAN_HINTS = ("secret", "cred", "password", "token", "key", "pii", "ssn", "customer", "order", "sql", "db")
+
+
+def reconcile_trace_with_archived_run(
+    spans: Sequence[ToolSpan],
+    archived_run: Any,
+    *,
+    skew_seconds: float = DEFAULT_SKEW_SECONDS,
+) -> RunTraceReconciliation:
+    """Reconcile untrusted OTel ``ToolSpan``s against a trusted ``ArchivedRun`` DAG.
+
+    Flags:
+    - Unguarded tool spans with their exact sequence position between trusted steps.
+    - Potential taint bypasses where an unguarded sensitive tool/resource span
+      occurred before an allowed external egress step in the archived run.
+    """
+    from .invariants import _is_external_egress_resource
+
+    steps = sorted(archived_run.steps, key=lambda s: s.seq)
+    skew = timedelta(seconds=skew_seconds)
+
+    # Filter spans to this trace_id when archived_run carries one.
+    relevant_spans = [
+        sp
+        for sp in spans
+        if archived_run.trace_id is None
+        or sp.trace_id is None
+        or sp.trace_id == archived_run.trace_id
+    ]
+    relevant_spans.sort(key=lambda sp: sp.start)
+
+    used_step_seqs: set[int] = set()
+    matched = 0
+    gaps: list[UnguardedSequenceGap] = []
+
+    for sp in relevant_spans:
+        sp_start = sp.start if sp.start.tzinfo else sp.start.replace(tzinfo=UTC)
+        sp_end = sp.end if sp.end.tzinfo else sp.end.replace(tzinfo=UTC)
+        best_step = None
+        for st in steps:
+            if st.seq in used_step_seqs:
+                continue
+            st_ts = st.timestamp if st.timestamp.tzinfo else st.timestamp.replace(tzinfo=UTC)
+            if (sp_start - skew) <= st_ts <= (sp_end + skew):
+                if sp.tool_name.lower() in st.resource.lower() or st.resource.lower().endswith(
+                    f"/{sp.tool_name.lower()}"
+                ):
+                    best_step = st
+                    break
+        if best_step is None:
+            for st in steps:
+                if st.seq in used_step_seqs:
+                    continue
+                st_ts = st.timestamp if st.timestamp.tzinfo else st.timestamp.replace(tzinfo=UTC)
+                if (sp_start - skew) <= st_ts <= (sp_end + skew):
+                    best_step = st
+                    break
+
+        if best_step is not None:
+            used_step_seqs.add(best_step.seq)
+            matched += 1
+            continue
+
+        after_seq = None
+        before_seq = None
+        for st in steps:
+            st_ts = st.timestamp if st.timestamp.tzinfo else st.timestamp.replace(tzinfo=UTC)
+            if st_ts <= sp_start:
+                after_seq = st.seq
+            elif before_seq is None:
+                before_seq = st.seq
+        obs_res = list(_resources_in_arguments(sp.arguments)) if sp.arguments else []
+        gaps.append(
+            UnguardedSequenceGap(
+                tool_name=sp.tool_name,
+                span_id=sp.span_id,
+                trace_id=sp.trace_id,
+                start=sp_start,
+                after_step_seq=after_seq,
+                before_step_seq=before_seq,
+                observed_resources=obs_res,
+            )
+        )
+
+    # Detect potential taint bypasses: unguarded sensitive span before an allowed egress step
+    bypasses: list[TaintBypassFinding] = []
+    egress_steps = [
+        st for st in steps if st.outcome == "success" and _is_external_egress_resource(st.resource)
+    ]
+    for gap in gaps:
+        hint_blob = " ".join([gap.tool_name.lower(), *(r.lower() for r in gap.observed_resources)])
+        if not any(h in hint_blob for h in _SENSITIVE_SPAN_HINTS):
+            continue
+        for eg in egress_steps:
+            eg_ts = eg.timestamp if eg.timestamp.tzinfo else eg.timestamp.replace(tzinfo=UTC)
+            if gap.start <= eg_ts:
+                bypasses.append(
+                    TaintBypassFinding(
+                        unguarded_tool=gap.tool_name,
+                        unguarded_span_id=gap.span_id,
+                        subsequent_egress_step_seq=eg.seq,
+                        subsequent_egress_resource=eg.resource,
+                        reason=(
+                            f"Unguarded sensitive span {gap.tool_name!r} occurred before allowed "
+                            f"external egress step #{eg.seq} ({eg.resource})"
+                        ),
+                    )
+                )
+                break
+
+    return RunTraceReconciliation(
+        run_id=archived_run.run_id,
+        agent_id=archived_run.agent_id,
+        trace_id=archived_run.trace_id,
+        trusted_step_count=len(steps),
+        trace_span_count=len(relevant_spans),
+        matched_span_count=matched,
+        unguarded_gaps=gaps,
+        taint_bypasses=bypasses,
+    )
+
+
 __all__ = [
     "MAX_TRACE_BYTES",
     "CoverageReport",
+    "RunTraceReconciliation",
+    "TaintBypassFinding",
     "ToolSpan",
     "TraceParseError",
+    "UnguardedSequenceGap",
     "analyze_coverage",
     "parse_otlp_traces",
+    "reconcile_trace_with_archived_run",
     "scan_traces",
 ]

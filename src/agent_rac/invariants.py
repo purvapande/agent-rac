@@ -1075,3 +1075,142 @@ def check_no_agent_approves_features(store: pyoxigraph.Store) -> None:
 def run_all_invariants(store: pyoxigraph.Store) -> None:
     """Evaluate all enabled invariants in the global ``INVARIANTS`` registry."""
     INVARIANTS.evaluate(store)
+
+
+# ── Runtime Dynamic Invariants (over ephemeral run graphs) ────────────────────
+
+RuntimeInvariantCheck = Callable[[Any, str, str, str, str], str | None]
+
+
+@dataclass
+class RuntimeInvariantSpec:
+    """An org-wide runtime invariant evaluated over ``GRAPH <urn:agent-rac/run/{run_id}>``."""
+
+    name: str
+    check: RuntimeInvariantCheck
+    description: str = ""
+    enabled: bool = False
+    severity: str = "block"
+    builtin: bool = False
+
+
+def _is_external_egress_resource(resource: str) -> bool:
+    low = resource.strip().lower()
+    return (
+        low.startswith(("api/", "http/", "endpoint/", "queue/", "channel/", "topic/"))
+        or (
+            low.startswith(("mcp/", "tool/"))
+            and any(
+                kw in low
+                for kw in ("slack", "email", "mail", "webhook", "post", "send", "discord", "http")
+            )
+        )
+    )
+
+
+def _check_dynamic_no_lethal_trifecta(
+    store: Any,
+    run_id: str,
+    agent_id: str,
+    action: str,
+    resource: str,
+) -> str | None:
+    """Block external egress if any prior successful step in *run_id* read sensitive data."""
+    if not _is_external_egress_resource(resource):
+        return None
+    from .activity import (
+        _ACTIVITY_STEP_CLASS,
+        P_ACT_OUTCOME,
+        P_ACT_RESOURCE,
+        P_ACT_SENSITIVITY,
+        run_graph_iri,
+    )
+
+    rg_iri = run_graph_iri(run_id)
+    q = f"""
+    ASK WHERE {{
+      GRAPH <{rg_iri}> {{
+        ?step a <{_ACTIVITY_STEP_CLASS}> ;
+              <{P_ACT_OUTCOME}> "success" ;
+              <{P_ACT_RESOURCE}> ?res ;
+              <{P_ACT_SENSITIVITY}> ?sens .
+        FILTER(
+          ?sens IN ("confidential", "restricted", "control_plane")
+          || STRSTARTS(LCASE(STR(?res)), "secret/")
+        )
+      }}
+    }}
+    """
+    if sparql_ask_bool(store, q):
+        return (
+            f"Dynamic lethal-trifecta blocked: agent {agent_id!r} attempted {action!r} on "
+            f"external egress {resource!r} after accessing sensitive data in run {run_id!r}"
+        )
+    return None
+
+
+class RuntimeInvariantRegistry:
+    """Registry of toggleable org-wide runtime invariants evaluated during ``can_act(..., run_id=...)``."""
+
+    def __init__(self) -> None:
+        self._specs: dict[str, RuntimeInvariantSpec] = {}
+        self.register(
+            RuntimeInvariantSpec(
+                name="dynamic-no-lethal-trifecta",
+                check=_check_dynamic_no_lethal_trifecta,
+                description=(
+                    "Blocks external egress (api/*, queue/*, messaging MCP tools) when a prior "
+                    "successful step in the same run accessed confidential, restricted, or secret data."
+                ),
+                enabled=False,
+                severity="block",
+                builtin=True,
+            )
+        )
+
+    def register(self, spec: RuntimeInvariantSpec) -> None:
+        if spec.severity not in _VALID_SEVERITIES:
+            msg = f"Invalid severity {spec.severity!r}; expected one of {_VALID_SEVERITIES}"
+            raise ValueError(msg)
+        self._specs[spec.name] = spec
+
+    def list(self) -> list[RuntimeInvariantSpec]:
+        return list(self._specs.values())
+
+    def get(self, name: str) -> RuntimeInvariantSpec | None:
+        return self._specs.get(name)
+
+    def set_enabled(self, name: str, enabled: bool) -> RuntimeInvariantSpec:
+        spec = self._specs.get(name)
+        if spec is None:
+            msg = f"Unknown runtime invariant: {name!r}"
+            raise KeyError(msg)
+        spec.enabled = bool(enabled)
+        return spec
+
+    def evaluate(
+        self,
+        store: Any,
+        *,
+        run_id: str,
+        agent_id: str,
+        action: str,
+        resource: str,
+        enabled_overrides: set[str] | None = None,
+    ) -> tuple[bool, str | None]:
+        """Evaluate enabled runtime invariants. Returns ``(ok, violation_message)``."""
+        for spec in self._specs.values():
+            is_on = spec.enabled or (enabled_overrides is not None and spec.name in enabled_overrides)
+            if not is_on:
+                continue
+            violation = spec.check(store, run_id, agent_id, action, resource)
+            if violation:
+                if spec.severity == "warn":
+                    logger.warning("Runtime invariant %r warning: %s", spec.name, violation)
+                else:
+                    return False, f"Runtime invariant '{spec.name}' failed: {violation}"
+        return True, None
+
+
+RUNTIME_INVARIANTS = RuntimeInvariantRegistry()
+

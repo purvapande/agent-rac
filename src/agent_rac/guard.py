@@ -882,30 +882,43 @@ class RacGuard:
         resource: str,
         *,
         on_behalf_of: str | None = None,
+        run_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> tuple[str, str | None]:
         """Return ``(decision, decision_id)``; decision is allow, approval_required or deny."""
+        extra: dict[str, Any] = {}
+        if run_id is not None:
+            extra["run_id"] = run_id
+        if arguments is not None:
+            extra["arguments"] = arguments
+
+        def _filter_kwargs(fn: Any, kw: dict[str, Any]) -> dict[str, Any]:
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return kw
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                return kw
+            return {k: v for k, v in kw.items() if k in sig.parameters}
+
         if hasattr(self._graph, "explain_access"):
-            record = self._graph.explain_access(
-                self.agent_id, action, resource, on_behalf_of=on_behalf_of
+            kw = _filter_kwargs(
+                self._graph.explain_access, {"on_behalf_of": on_behalf_of, **extra}
             )
+            record = self._graph.explain_access(self.agent_id, action, resource, **kw)
             decision = str(record.decision)
             did = getattr(record, "decision_id", None)
         elif hasattr(self._graph, "evaluate_access"):
-            decision = str(
-                self._graph.evaluate_access(
-                    self.agent_id, action, resource, on_behalf_of=on_behalf_of
-                )
+            kw = _filter_kwargs(
+                self._graph.evaluate_access, {"on_behalf_of": on_behalf_of, **extra}
             )
+            decision = str(self._graph.evaluate_access(self.agent_id, action, resource, **kw))
             did = None
         elif hasattr(self._graph, "can_act"):
+            kw = _filter_kwargs(self._graph.can_act, {"on_behalf_of": on_behalf_of, **extra})
             decision = (
                 "allow"
-                if self._graph.can_act(
-                    self.agent_id,
-                    action,
-                    resource,
-                    on_behalf_of=on_behalf_of,
-                )
+                if self._graph.can_act(self.agent_id, action, resource, **kw)
                 else "deny"
             )
             did = None
@@ -919,6 +932,41 @@ class RacGuard:
             decision = "deny"
         return decision, did
 
+    def _record_run_step(
+        self,
+        run_id: str | None,
+        *,
+        action: str,
+        resource: str,
+        outcome: Literal["success", "error", "denied", "approval_required"],
+        decision_id: str | None = None,
+        parent_step_id: str | None = None,
+        step_id: str | None = None,
+        sensitivity: str | None = None,
+        result_fields: dict[str, str] | None = None,
+    ) -> None:
+        if not run_id:
+            return
+        activity = getattr(self._graph, "activity", None)
+        if activity is None:
+            return
+        if activity.get_run(run_id) is None:
+            return
+        activity.record_step(
+            run_id,
+            agent_id=self.agent_id,
+            action=action,
+            resource=resource,
+            outcome=outcome,
+            sensitivity=sensitivity,
+            decision_id=decision_id,
+            parent_step_id=parent_step_id,
+            result_fields=result_fields,
+            step_id=step_id,
+        )
+        if outcome == "approval_required":
+            activity.set_run_status(run_id, "awaiting_approval")
+
     def guard(
         self,
         action: str | None = None,
@@ -930,6 +978,9 @@ class RacGuard:
         declared_action: str | None = None,
         declared_resource: str | None = None,
         audit_hook: Callable[[GuardEvent], Any] | None = None,
+        result_allowlist: list[str] | tuple[str, ...] | None = None,
+        result_extractor: Callable[[Any], dict[str, Any]] | None = None,
+        sensitivity: str | None = None,
     ) -> Callable[[F], F]:
         """Decorate a sync or async function with RAC permission enforcement."""
         effective_mode: GuardMode = mode if mode is not None else self.mode
@@ -957,7 +1008,10 @@ class RacGuard:
             def _authorize(
                 args: tuple[Any, ...],
                 kwargs: dict[str, Any],
-            ) -> dict[str, Any]:
+            ) -> tuple[dict[str, Any], str | None, str, str, str | None]:
+                from .activity import current_run_id
+
+                active_run_id = current_run_id()
                 call_kwargs = dict(kwargs)
                 kw_declared_action = (
                     call_kwargs.get("declared_action")
@@ -1040,7 +1094,7 @@ class RacGuard:
                             declared_resource=norm_decl_resource,
                             on_behalf_of=resolved_obo,
                         )
-                    return call_kwargs
+                    return call_kwargs, active_run_id, derived_action, derived_resource, None
 
                 # 2. Graph authorization evaluation (ALL derived pairs must be permitted)
                 # Most restrictive wins: any deny beats approval_required, which beats allow.
@@ -1048,13 +1102,22 @@ class RacGuard:
                 denied_id: str | None = None
                 approval_pair: tuple[str, str] | None = None
                 approval_id: str | None = None
+                allowed_did: str | None = None
                 for req_act, req_res in derived_pairs:
-                    dec, did = self._decide(req_act, req_res, on_behalf_of=resolved_obo)
+                    dec, did = self._decide(
+                        req_act,
+                        req_res,
+                        on_behalf_of=resolved_obo,
+                        run_id=active_run_id,
+                        arguments=merged_kwargs,
+                    )
                     if dec == "deny":
                         denied_pair, denied_id = (req_act, req_res), did
                         break
                     if dec == "approval_required" and approval_pair is None:
                         approval_pair, approval_id = (req_act, req_res), did
+                    elif allowed_did is None:
+                        allowed_did = did
                 needs_approval = denied_pair is None and approval_pair is not None
                 if needs_approval:
                     denied_pair, denied_id = approval_pair, approval_id
@@ -1071,9 +1134,10 @@ class RacGuard:
                         declared_action=norm_decl_action,
                         declared_resource=norm_decl_resource,
                         function_name=fn.__name__,
+                        decision_id=allowed_did,
                     )
                     self._emit_event(event, hook_override=audit_hook)
-                    return call_kwargs
+                    return call_kwargs, active_run_id, derived_action, derived_resource, allowed_did
 
                 derived_action, derived_resource = denied_pair
 
@@ -1102,7 +1166,7 @@ class RacGuard:
                     )
                     self._emit_event(event, hook_override=audit_hook)
                     logger.warning("RAC shadow denial: %s", reason)
-                    return call_kwargs
+                    return call_kwargs, active_run_id, derived_action, derived_resource, denied_id
 
                 event = GuardEvent(
                     agent_id=self.agent_id,
@@ -1119,6 +1183,17 @@ class RacGuard:
                     decision_id=denied_id,
                 )
                 self._emit_event(event, hook_override=audit_hook)
+                from .activity import current_step_id
+
+                self._record_run_step(
+                    active_run_id,
+                    action=derived_action,
+                    resource=derived_resource,
+                    outcome="approval_required" if needs_approval else "denied",
+                    decision_id=denied_id,
+                    parent_step_id=current_step_id(),
+                    sensitivity=sensitivity,
+                )
                 logger.warning("RAC access %s: %s", event.outcome, reason)
                 err_cls = ApprovalRequiredError if needs_approval else AccessDeniedError
                 raise err_cls(
@@ -1134,16 +1209,92 @@ class RacGuard:
 
                 @functools.wraps(fn)
                 async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                    call_kwargs = _authorize(args, kwargs)
-                    return await fn(*args, **call_kwargs)
+                    import uuid as _uuid
+
+                    from .activity import bind_run_context, current_step_id, extract_result_fields
+
+                    call_kwargs, active_run_id, act, res, did = _authorize(args, kwargs)
+                    parent_sid = current_step_id()
+                    step_sid = f"step-{_uuid.uuid4().hex[:12]}" if active_run_id else None
+                    try:
+                        if active_run_id and step_sid:
+                            with bind_run_context(active_run_id, parent_step_id=step_sid):
+                                out = await fn(*args, **call_kwargs)
+                        else:
+                            out = await fn(*args, **call_kwargs)
+                    except Exception:
+                        self._record_run_step(
+                            active_run_id,
+                            action=act,
+                            resource=res,
+                            outcome="error",
+                            decision_id=did,
+                            parent_step_id=parent_sid,
+                            step_id=step_sid,
+                            sensitivity=sensitivity,
+                        )
+                        raise
+                    fields = extract_result_fields(
+                        out, allowlist=result_allowlist, extractor=result_extractor
+                    )
+                    self._record_run_step(
+                        active_run_id,
+                        action=act,
+                        resource=res,
+                        outcome="success",
+                        decision_id=did,
+                        parent_step_id=parent_sid,
+                        step_id=step_sid,
+                        sensitivity=sensitivity,
+                        result_fields=fields,
+                    )
+                    return out
 
                 async_wrapper._rac_guard = self  # type: ignore[attr-defined]
                 return async_wrapper  # type: ignore[return-value]
 
             @functools.wraps(fn)
             def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-                call_kwargs = _authorize(args, kwargs)
-                return fn(*args, **call_kwargs)
+                import uuid as _uuid
+
+                from .activity import bind_run_context, current_step_id, extract_result_fields
+
+                call_kwargs, active_run_id, act, res, did = _authorize(args, kwargs)
+                parent_sid = current_step_id()
+                step_sid = f"step-{_uuid.uuid4().hex[:12]}" if active_run_id else None
+                try:
+                    if active_run_id and step_sid:
+                        with bind_run_context(active_run_id, parent_step_id=step_sid):
+                            out = fn(*args, **call_kwargs)
+                    else:
+                        out = fn(*args, **call_kwargs)
+                except Exception:
+                    self._record_run_step(
+                        active_run_id,
+                        action=act,
+                        resource=res,
+                        outcome="error",
+                        decision_id=did,
+                        parent_step_id=parent_sid,
+                        step_id=step_sid,
+                        sensitivity=sensitivity,
+                    )
+                    raise
+                fields = extract_result_fields(
+                    out, allowlist=result_allowlist, extractor=result_extractor
+                )
+                self._record_run_step(
+                    active_run_id,
+                    action=act,
+                    resource=res,
+                    outcome="success",
+                    decision_id=did,
+                    parent_step_id=parent_sid,
+                    step_id=step_sid,
+                    sensitivity=sensitivity,
+                    result_fields=fields,
+                )
+                return out
 
             sync_wrapper._rac_guard = self  # type: ignore[attr-defined]
             return sync_wrapper  # type: ignore[return-value]
@@ -1163,6 +1314,9 @@ def guard(
     declared_action: str | None = None,
     declared_resource: str | None = None,
     audit_hook: Callable[[GuardEvent], Any] | None = None,
+    result_allowlist: list[str] | tuple[str, ...] | None = None,
+    result_extractor: Callable[[Any], dict[str, Any]] | None = None,
+    sensitivity: str | None = None,
 ) -> Callable[[F], F]:
     """Standalone decorator for guarding a sync or async function with RAC."""
     instance = RacGuard(
@@ -1181,6 +1335,9 @@ def guard(
         declared_action=declared_action,
         declared_resource=declared_resource,
         audit_hook=audit_hook,
+        result_allowlist=result_allowlist,
+        result_extractor=result_extractor,
+        sensitivity=sensitivity,
     )
 
 
