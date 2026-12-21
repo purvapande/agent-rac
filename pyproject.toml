@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-rac"
 version = "0.6.2"
-description = "Apache-2.0 RDF/Oxigraph permission graph, Zanzibar-style access control, and boundary scanner for AI agents"
+description = "Default-deny access control for AI agents — fine-grained Auto/Review permissions for MCP tools, files, codebases, SQL columns, and terminal commands, with a local UI and full audit trail"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"

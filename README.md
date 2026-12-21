@@ -17,13 +17,13 @@ Agent RAC gives AI developers and platform engineers a deterministic permission 
 
 | Problem | How Agent RAC Solves It |
 | --- | --- |
-| **Lock down MCP servers without changing server code** | Wrap any stdio or HTTP/SSE MCP server with `rac mcp-proxy`. Unauthorized tools are hidden from `tools/list`, and `tools/call` is enforced down to per-operation modes (`Read` · `Create` · `Update` · `Delete`) and parameter conditions (e.g. `amount <= 20`, `code contains my-worker`). |
-| **Control which actions run automatically vs. require human review** | Set each permission to **`Auto`** (standing grant) or **`Review`** (`require_human_approval`) across MCP tools, files/folders, codebases, and database tables. Mode changes are recorded immutably with timestamps on the RDF graph. |
-| **Enforce tool permissions on real runtime arguments** | Decorate tools with `@rac.guard` or wrap framework tool lists with `guard_tools(...)`. Agent RAC derives `(action, resource)` from the *actual* runtime arguments (file path, SQL table, HTTP host) and raises `IntentMismatchError` if declared intent diverges. |
-| **Scope SQL database access to exact columns** | Discover SQL/Prisma/ORM schemas from your codebase, grant column-level scopes on `table/*`, enforce them at query time with `ScopedSession`, or compile least-privilege PostgreSQL roles with `rac compile --target postgres`. |
-| **Block unsafe permission combinations** | Built-in SPARQL invariants automatically block any approval that lets an agent approve its own grants, modify audit logs, or combine secret/restricted reads with outbound HTTP/queue egress. |
-| **Audit every decision & time-travel forensics** | Every access check is written to a hash-chained JSONL Decision Log (`rac decisions`, `rac decision <id>`). Every grant lifecycle event (`proposed` → `approved` → `superseded` / `revoked`) is append-only — query `can_act(..., at=timestamp)` or `rac history --as-of` to inspect permissions at any point in time. |
-| **Verify complete coverage with OpenTelemetry** | Upload OTLP JSON traces in `rac ui` to find unguarded tool calls that bypassed Agent RAC, denied calls, and unused grants. |
+| **Lock down MCP servers without changing server code** | Wrap any stdio or HTTP/SSE MCP server with `rac mcp-proxy`. Unauthorized tools are hidden from `tools/list`, and `tools/call` is enforced down to per-operation modes (`Read` · `Create` · `Update` · `Delete`) and parameter limits (e.g. `amount <= 20`, `code contains my-worker`). |
+| **Gate local files, codebases, and terminal / Git commands** | Grant directory/file `Read` · `Edit` · `Delete` (automatically excluding `.env` and keys), control local/GitHub codebase capabilities, and gate shell/Git commands via `rac exec` and `rac compile --target git-hooks` with a fail-closed parser blocking `eval`, `bash -c`, `$(...)`, and redirections. |
+| **Enforce workflow & cross-agent dependencies (not self-reported)** | Require that a prior step succeeded in the current run (optionally binding returned fields like `order_id`), or gate an action on another agent's recorded activity or status (`active`, `inactive`, `has_active_run`). Outcomes are recorded by the trusted enforcement layer, never self-reported by the agent. |
+| **Control `Auto` vs. `Review` with a live Approval Queue** | Set each permission to **`Auto`** (standing grant) or **`Review`** (`require_human_approval`). Paused runtime calls appear in the live **Approval Queue** (`Approve Once`, `Approve & Switch to Auto`, or `Deny`) and log immutably to both the run activity graph and the decision log. |
+| **Scope SQL databases & compile native executor controls** | Discover SQL/Prisma/ORM schemas from your codebase, enforce column allowlists at query time with `ScopedSession` (`pglast`), or compile verified grants directly into native PostgreSQL roles, egress allowlists, Docker bind mounts, and Git hooks. |
+| **Block unsafe combinations & prevent malformed graph state** | Per-agent **Data-Leak Protection** and built-in SPARQL invariants block self-escalation, audit tampering, and sensitive-read + egress combinations. Pre-commit **SHACL-aligned shape validation** (`rac doctor`) and an immutable **Errors** log catch structural issues before they land, alongside a read-only **Graph Inspector** (`rac inspect`). |
+| **Audit every decision, time-travel, & verify OTel coverage** | Every allow, deny, and human approval is written to a hash-chained JSONL Decision Log (`rac decisions`, `rac decision <id>`). Grants are append-only (`can_act(..., at=timestamp)`), and **Telemetry Scan** compares OpenTelemetry traces against decisions to catch unguarded calls that bypassed Agent RAC. |
 
 ---
 
@@ -31,10 +31,11 @@ Agent RAC gives AI developers and platform engineers a deterministic permission 
 
 ```mermaid
 flowchart LR
-    A["1. Discover & Configure<br/>rac ui / rac scan / rac.yaml"] -->|status = proposed| B["2. Human Approval<br/>Approval Queue + TTL + Auto/Review"]
-    B -->|SPARQL Invariants + Ed25519| C["3. Temporal Grant Node<br/>Oxigraph RDF Store"]
-    C -->|@rac.guard / rac mcp-proxy / rac compile| D["4. Deterministic Enforcement<br/>Allow / Review / Deny / Shadow"]
-    C -->|Append-Only History + Hash-Chained Log| E["5. Audit & Forensics<br/>rac history / rac decisions / Telemetry Scan"]
+    A["1. Discover & Configure<br/>rac ui (6-step) / rac scan / rac.yaml"] -->|Set Permissions| B["2. Validate & Commit<br/>SHACL Shapes + SPARQL Invariants + Ed25519"]
+    B --> C["3. Temporal Grant Graph<br/>Oxigraph RDF Store"]
+    C -->|@rac.guard / rac mcp-proxy / rac exec / rac compile| D["4. Deterministic Enforcement<br/>Allow / Review / Deny / Shadow"]
+    D -->|Review mode| E["5. Live Approval Queue<br/>Approve Once / Switch to Auto / Deny"]
+    D -->|Trusted Activity + Hash-Chained Log| F["6. Audit & Debug<br/>Decisions / Time-Travel / OTel Scan / rac inspect"]
 ```
 
 1. **10-Category Resource Vocabulary:** Every resource maps to a canonical key under `<category>/<id>`: `code`, `table`, `doc`, `mcp`, `api`, `queue`, `secret`, `infra`, `user`, `agent` (plus custom categories).
@@ -180,6 +181,17 @@ rac compile --agent billing-bot --target egress --store ./perm-store
 
 # Read-only / read-write Docker bind mounts from approved code/* grants
 rac compile --agent billing-bot --target docker-mounts --workspace-root . --store ./perm-store
+
+# Native Git hook gating git commit / git push against infra/cmd/git/* grants
+rac compile --agent billing-bot --target git-hooks --store ./perm-store --out .git/hooks/pre-push
+```
+
+### 5. Local Terminal & Git Commands (`rac exec`)
+
+Gate local shell or Git commands against `infra/cmd/<binary>[/<subcommand>]` permissions before running them (blocks `eval`, `bash -c`, `$(...)`, backticks, and redirections fail-closed):
+
+```bash
+rac exec --agent dev-assistant --store ./perm-store -- git commit -m "fix"
 ```
 
 ---

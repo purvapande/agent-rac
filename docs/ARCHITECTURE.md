@@ -147,12 +147,24 @@ To defend against local same-user tampering on the embedded Oxigraph store:
 - `ScopedSession` wraps DB-API / PostgreSQL connections, runs the table check via `explain_access()`, parses SQL with `pglast`, enforces explicit column allowlists (`COLUMN_NOT_ALLOWED`), and rejects privileged/admin logins (`PRIVILEGED_CONNECTION`).
 
 ### D. Policy-to-Executor Compiler (`agent_rac.compiler` / `rac compile`)
-- Compiles verified standing grants into native PostgreSQL role & column DDL (`--target postgres`), outbound HTTP proxy allowlist JSON (`--target egress`), and safe container bind mounts (`--target docker-mounts`).
+- Compiles verified standing grants into native PostgreSQL role & column DDL (`--target postgres`), outbound HTTP proxy allowlist JSON (`--target egress`), safe container bind mounts (`--target docker-mounts`), and local Git hooks (`--target git-hooks`).
+
+### E. Fail-Closed Local Terminal & Git Command Guard (`agent_rac.shell_guard` / `rac exec`)
+- Parses command pipelines fail-closed, refusing shell indirection (`eval`, `bash -c`, `sh -c`, `$(...)`, backticks, and I/O redirections), normalizes each command to `infra/cmd/<binary>[/<subcommand>]` with structured argument extraction (`branch`, `force`, `no_verify`, `host`, `package`), and evaluates every segment against the permission graph.
+
+### F. Ephemeral Run Activity Graphs & Trusted Workflow Dependencies (`agent_rac.activity`)
+- Active agent runs are tracked in isolated named graphs (`GRAPH <urn:agent-rac/run/{run_id}>`, indexed in `GRAPH <urn:agent-rac/runs-index>`).
+- **Trusted step recording:** Prior-step outcomes (`success`, `error`, `denied`, `approval_required`, `approved`) and extracted result fields are written by the enforcement layer itself — never self-reported by the agent.
+- **Conditional dependencies (`StepCondition`):** Supports prior-step checks, result-field binding, cross-agent dependencies (`source_agent`), and agent-status gates (`kind="agent_status"`: `active`, `inactive`, `has_active_run`, `no_active_run`), evaluated deterministically via SPARQL and included in Ed25519 approval signatures.
+- **Live runtime approvals:** Paused `approval_required` steps appear in the **Approval Queue** (`Approve Once` consumes a non-replayable single approval; `Approve & Switch to Auto` also supersedes the matching grant immutably).
 
 ---
 
-## 6. Discovery, Policy-as-Code & Observability
+## 6. Discovery, Policy-as-Code, Structural Validation & Observability
 
+- **Canonical RDF IRI Topology:** Grants, onboarding sessions, cross-agent step conditions, runs, and activity steps emit canonical IRI links (`subjectNode`, `resourceNode`, `agentNode`, `sourceAgentNode`) alongside string literals for 100% SPARQL/signature compatibility. Wildcard folder grants (`/*`, `/**`) resolve `resourceNode` to their owning directory resource node.
+- **SHACL-Aligned Structural Validation & Immutable Error Log (`agent_rac.shapes`, `shapes.ttl`, `rac doctor`):** Pre-commit validators reject malformed quads (`GraphShapeViolationError`) before they touch Oxigraph; `audit_store()` runs native SPARQL shape & referential-integrity checks. Blocked writes, SPARQL policy invariant violations, and health-check warnings are appended to `graph_errors.jsonl` (strictly append-only, surfaced in `rac doctor` and the UI **Errors** tab).
+- **Read-Only Local Graph Inspector (`agent_rac.debug`, `rac inspect`):** Localhost-only (`127.0.0.1`) visual RDF graph & raw-quads debugger opening the store via `pyoxigraph.Store.read_only()` so it runs safely alongside `rac ui` or live agents.
 - **Multi-Platform MCP Discovery (`agent_rac.mcp_discovery`):** Auto-detects active/installed agent platforms across JSON, TOML, and YAML configs, reads host tool-schema caches locally when available, and flattens JSON Schema parameters for ABAC rules.
 - **Codebase & Schema Discovery (`agent_rac.scanner`, `polyglot_scanner`, `code_tree`, `schema_discovery`):** Scans Python and Tree-sitter polyglot repositories (`agent-rac[polyglot]`) and extracts SQL (`pglast`), Prisma, Python ORM, and `rac-schema.json` tables and columns.
 - **Policy-as-Code (`agent_rac.policy_yaml`):** Pydantic-validated `rac.yaml` export, proposal-only import, and live graph diffing.
@@ -162,5 +174,5 @@ To defend against local same-user tampering on the embedded Oxigraph store:
 
 ## 7. Embedded Local UI (`rac ui`) & Deployment Topology
 
-- **Embedded Local UI (`agent_rac.ui_server`, `ui_static/index.html`):** Zero-dependency Python stdlib server bound to `127.0.0.1:8787` with per-session CSPRNG token unlock, `HttpOnly; SameSite=Strict` cookies (8h TTL), `X-RAC-CSRF` validation, strict nonce CSP, and loopback `Host`/`Origin` enforcement. Provides the 5-step unified permission editor and 3-tab dashboard (**Approval Queue**, **Agents**, and **Activity & History**).
+- **Embedded Local UI (`agent_rac.ui_server`, `ui_static/index.html`):** Zero-dependency, mobile-responsive Python stdlib server bound to `127.0.0.1:8787` with per-session CSPRNG token unlock, `HttpOnly; SameSite=Strict` cookies (8h TTL), `X-RAC-CSRF` validation, strict nonce CSP, and loopback `Host`/`Origin` enforcement. Provides the unified 6-step onboarding/editing wizard and 5-tab dashboard (**Approval Queue**, **Agents**, **Permissions**, **Activity & History**, and **Errors**).
 - **Standalone Oxigraph (`docker-compose.yml`):** Runs `ghcr.io/oxigraph/oxigraph:latest` on port `7878` (`PERMISSION_STORE_URL=http://localhost:7878`) for concurrent access across `rac ui` and live agent processes.

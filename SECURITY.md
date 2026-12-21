@@ -68,3 +68,8 @@ Enforcement (`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`) verifies:
 - **Query enforcement (`ScopedSession`):** Runs the table permission check first (`ACCESS_DENIED` / `APPROVAL_REQUIRED`), parses the SQL with PostgreSQL's `pglast` parser, and refuses unlisted columns (`COLUMN_NOT_ALLOWED`) including `*`, whole-row references, `NATURAL JOIN`, `JOIN ... USING`, `ON CONFLICT` columns, and unqualified `INSERT`s.
 - **Privileged login rejection:** `ScopedSession` refuses database logins that bypass row-level security (`PRIVILEGED_CONNECTION`: superusers, `BYPASSRLS` roles, or table owners without `FORCE ROW LEVEL SECURITY`).
 - **Compiled PostgreSQL roles (`rac compile --target postgres`):** Emits explicit column-level `GRANT` statements after revoking all prior table/column privileges for the role.
+
+### 5. Local Terminal / Git Command Parsing (`shell_guard`) & Read-Only Inspector (`rac inspect`)
+
+- **Fail-closed shell guard (`rac exec`, `rac compile --target git-hooks`):** Rejects shell indirection (`eval`, `bash -c`, `sh -c`, `$(...)`, backticks, and I/O redirections) rather than attempting partial parsing. Every pipeline segment is checked independently against `infra/cmd/<binary>[/<subcommand>]` grants.
+- **Read-only Graph Inspector (`rac inspect`):** Binds strictly to `127.0.0.1`, opens the Oxigraph store via `Store.read_only()`, exposes no write endpoints, and never mutates the store.
