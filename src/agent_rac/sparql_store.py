@@ -315,6 +315,19 @@ class HttpSparqlStore:
         Materialised before returning: callers iterate the result while calling
         ``remove`` on each quad, which would otherwise mutate under the cursor.
         """
+        if subject is not None and not isinstance(subject, (pyoxigraph.NamedNode, pyoxigraph.BlankNode)):
+            raise TypeError(f"subject must be a pyoxigraph NamedNode or BlankNode, got {type(subject).__name__}")
+        if predicate is not None and not isinstance(predicate, pyoxigraph.NamedNode):
+            raise TypeError(f"predicate must be a pyoxigraph NamedNode, got {type(predicate).__name__}")
+        if object is not None and not isinstance(
+            object, (pyoxigraph.NamedNode, pyoxigraph.BlankNode, pyoxigraph.Literal)
+        ):
+            raise TypeError(f"object must be a pyoxigraph RDF term, got {type(object).__name__}")
+        if graph_name is not None and not isinstance(
+            graph_name, (pyoxigraph.NamedNode, pyoxigraph.BlankNode, pyoxigraph.DefaultGraph)
+        ):
+            raise TypeError(f"graph_name must be a pyoxigraph graph term, got {type(graph_name).__name__}")
+
         s = str(subject) if subject is not None else "?s"
         p = str(predicate) if predicate is not None else "?p"
         o = str(object) if object is not None else "?o"

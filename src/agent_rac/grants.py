@@ -259,7 +259,7 @@ def _read_scope(value: Any) -> DataScope | None:
         raise DataScopeError(DATA_SCOPE_INVALID, f"Invalid column scope ({detail})") from exc
 
 
-def _parse_param_constraints_safe(raw: str | None) -> list[Any]:
+def _parse_param_constraints_checked(raw: str | None, reasons: list[str]) -> list[Any]:
     if not raw:
         return []
     try:
@@ -267,7 +267,16 @@ def _parse_param_constraints_safe(raw: str | None) -> list[Any]:
 
         return [c.model_dump(mode="json") for c in coerce_param_constraints(raw)]
     except Exception:  # noqa: BLE001
+        reasons.append("unparsable paramConstraints")
         return []
+
+
+def _canonical_param_constraints_json(constraints: Any) -> str | None:
+    if not constraints:
+        return None
+    from .param_constraints import coerce_param_constraints, serialize_param_constraints
+
+    return serialize_param_constraints(coerce_param_constraints(constraints))
 
 
 def _validate_scope_for(resource: str, scope: DataScope | None) -> DataScope | None:
@@ -350,6 +359,7 @@ class GrantNode(BaseModel):
             if self.step_conditions
             else None
         )
+        pc_canon = _canonical_param_constraints_json(self.param_constraints)
         payload = canonical_approval_payload(
             grant_id=self.grant_id,
             subject=self.subject,
@@ -366,6 +376,7 @@ class GrantNode(BaseModel):
             execution_mode=self.execution_mode.value,
             data_scope=self.data_scope.to_json() if self.data_scope is not None else None,
             step_conditions=sc_canon,
+            param_constraints=pc_canon,
         )
         if verify_approval_signature(
             payload,
@@ -375,8 +386,13 @@ class GrantNode(BaseModel):
         ):
             return True
         # C14: Backwards compatibility for pre-execution_mode signed standing grants
-        # (those predate data scopes, so a scoped grant never takes this path).
-        if self.execution_mode == ExecutionMode.STANDING and self.data_scope is None:
+        # (those predate data scopes, step conditions, and param constraints).
+        if (
+            self.execution_mode == ExecutionMode.STANDING
+            and self.data_scope is None
+            and not self.step_conditions
+            and not self.param_constraints
+        ):
             legacy_payload = canonical_approval_payload(
                 grant_id=self.grant_id,
                 subject=self.subject,
@@ -727,6 +743,7 @@ _SINGLE_VALUED_PREDICATES = (
     P_SUPERSEDED_BY,
     P_DATA_SCOPE,
     P_REQUESTED_DATA_SCOPE,
+    P_PARAM_CONSTRAINTS,
 )
 _STATUS_VALUES = frozenset(s.value for s in GrantStatus)
 
@@ -954,6 +971,7 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
     scope_req = parse_scope(P_REQUESTED_DATA_SCOPE)
     if P_DATA_SCOPE in props and approved_at is None:
         reasons.append("unapproved grant carries an effective dataScope")
+    parsed_param_constraints = _parse_param_constraints_checked(first(P_PARAM_CONSTRAINTS), reasons)
     tampered = bool(reasons)
 
     rec_val, rec_reasons = _hydrate_recommendation(
@@ -1002,7 +1020,7 @@ def _hydrate_one(g_iri: str, props: dict[str, list[str]]) -> GrantNode:
         recommendation_reasons=rec_reasons,
         data_scope=scope_eff,
         requested_data_scope=scope_req,
-        param_constraints=_parse_param_constraints_safe(first(P_PARAM_CONSTRAINTS)),
+        param_constraints=parsed_param_constraints,
         tampered=tampered,
         tamper_reasons=reasons,
         all_subjects=subjects,
@@ -1884,6 +1902,7 @@ class GrantStore:
                 if existing.step_conditions
                 else None
             )
+            pc_canon = _canonical_param_constraints_json(existing.param_constraints)
             payload = canonical_approval_payload(
                 grant_id=existing.grant_id,
                 subject=existing.subject,
@@ -1900,6 +1919,7 @@ class GrantStore:
                 execution_mode=eff_exec_mode.value,
                 data_scope=eff_scope.to_json() if eff_scope is not None else None,
                 step_conditions=sc_canon,
+                param_constraints=pc_canon,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -2362,16 +2382,15 @@ class GrantStore:
         eff_param_constraints = (
             existing.param_constraints if param_constraints is None else param_constraints
         )
+        pc_canon: str | None = None
         if eff_param_constraints:
-            from .param_constraints import coerce_param_constraints, constraints_to_json
-
-            pc_list = coerce_param_constraints(eff_param_constraints)
-            if pc_list:
+            pc_canon = _canonical_param_constraints_json(eff_param_constraints)
+            if pc_canon:
                 quads.append(
                     pyoxigraph.Quad(
                         new_node,
                         pyoxigraph.NamedNode(P_PARAM_CONSTRAINTS),
-                        _lit(constraints_to_json(pc_list)),
+                        _lit(pc_canon),
                         graph_node,
                     )
                 )
@@ -2425,6 +2444,7 @@ class GrantStore:
                 execution_mode=new_exec_mode.value,
                 data_scope=new_scope.to_json() if new_scope is not None else None,
                 step_conditions=sc_canon,
+                param_constraints=pc_canon,
             )
             sig_b64 = eff_signer.sign(payload)
             quads.extend(
@@ -2589,10 +2609,53 @@ class GrantStore:
         signer: Any,
         now: datetime,
     ) -> Any:
-        """Append *grant_id* -> *now* to the monotonic Ed25519-signed revocation list."""
+        """Append *grant_id* -> *now* to the monotonic Ed25519-signed revocation list.
+
+        H-2: Verifies any existing SRL against trusted keys (+ the active signer's
+        public key), ``store_id``, and the revocation watermark BEFORE appending and
+        re-signing, preventing revocation-laundering attacks where an unverified or
+        wiped SRL in Oxigraph is silently signed by the next legitimate revocation.
+        """
         from .signing import sign_revocation_list
 
+        graph = self._graph
+        _, trusted_keys, _ = graph._resolve_signature_policy()
+        verify_keys = dict(trusted_keys)
+        if hasattr(signer, "key_id") and hasattr(signer, "public_key"):
+            verify_keys.setdefault(signer.key_id, signer.public_key)
+
+        wm_ok, file_val, _ = graph._current_watermark_state()
+        if not wm_ok:
+            msg = "Refusing to update revocation list: revocation watermark is corrupt or regressed"
+            raise ValueError(msg)
+        proc_seq = type(graph)._process_revocation_seq.get(graph._process_seq_key(), 0)
+        hwm = max(graph._revocation_high_water_mark, file_val, proc_seq)
+
         existing_srl = self.get_revocation_list()
+        if existing_srl is None:
+            if hwm > 0:
+                msg = (
+                    f"Refusing to initialize new revocation list: watermark expects sequence >= {hwm} "
+                    "but stored revocation list is missing"
+                )
+                raise ValueError(msg)
+        else:
+            if not existing_srl.verify(verify_keys, expected_store_id=graph.store_id):
+                msg = "Refusing to re-sign unverified or tampered revocation list"
+                raise ValueError(msg)
+            if existing_srl.sequence < hwm:
+                msg = (
+                    f"Refusing to re-sign rolled-back revocation list "
+                    f"(sequence {existing_srl.sequence} < watermark {hwm})"
+                )
+                raise ValueError(msg)
+            if graph._revocation_watermark_path is not None and file_val == 0 and existing_srl.sequence > 0:
+                msg = (
+                    "Refusing to re-sign revocation list while watermark file is missing/zero "
+                    f"and stored sequence is {existing_srl.sequence}; run init_revocation_watermark first"
+                )
+                raise ValueError(msg)
+
         next_seq = (existing_srl.sequence + 1) if existing_srl is not None else 1
         revoked = dict(existing_srl.revoked_grants) if existing_srl is not None else {}
         revoked.setdefault(grant_id, _iso(now))
@@ -2602,7 +2665,7 @@ class GrantStore:
             sequence=next_seq,
             revoked_grants=revoked,
             updated_at=now,
-            store_id=self._graph.store_id,
+            store_id=graph.store_id,
         )
 
         rl_node = pyoxigraph.NamedNode(_REVOCATION_LIST_IRI)
@@ -2661,8 +2724,9 @@ class GrantStore:
             return False, {}
         if srl.sequence < hwm:
             return False, {}
-        if file_present and file_val == 0 and srl.sequence > 0:
-            # A zeroed watermark next to a non-empty signed list is a reset attempt.
+        if file_val == 0 and srl.sequence > 0:
+            # H-3 / B12: A missing or zeroed watermark next to a non-empty signed list
+            # fails closed until an operator explicitly calls init_revocation_watermark().
             return False, {}
 
         graph._update_revocation_watermark(srl.sequence)
@@ -2879,6 +2943,22 @@ class GrantStore:
                     )
                     continue
 
+            # H-7: Enforce ABAC parameter constraints inside the core grant-filter path
+            # whenever runtime tool arguments are supplied (covering mcp_proxy, @rac.guard,
+            # short-form aliases, multi-op calls, and custom mappers).
+            if g.param_constraints and arguments is not None:
+                from .param_constraints import coerce_param_constraints, evaluate_param_constraints
+
+                pcs = coerce_param_constraints(g.param_constraints)
+                ok_pc, pc_reason = evaluate_param_constraints(pcs, arguments)
+                if not ok_pc:
+                    refuse(
+                        g,
+                        dl.CAND_STEP_PREREQUISITE_MISSING,
+                        pc_reason or "Parameter constraint not satisfied",
+                    )
+                    continue
+
             # C4: Never short-circuit on standing allow — scan all grants so a narrower
             # `require_human_approval` (Stop List) grant ALWAYS overrides a broader standing grant.
             candidates.append(
@@ -2906,6 +2986,7 @@ class GrantStore:
                 agent_id=norm_subject,
                 action=action.value,
                 resource=clean_res,
+                arguments=arguments,
                 at=t,
             )
             if approved_step is not None:

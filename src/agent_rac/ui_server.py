@@ -534,6 +534,19 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 return None
             return state.scan_root or get_scan_root()
 
+        def _assert_within_scan_root(self, raw_path: str | Path) -> Path:
+            """H-11: Enforce --scan-root containment for caller-supplied local paths."""
+            sr = self._effective_scan_root()
+            if sr is None:
+                msg = "Workspace access is disabled (--no-scan-root)."
+                raise ValueError(msg)
+            sr_resolved = Path(sr).expanduser().resolve()
+            target = Path(raw_path).expanduser().resolve()
+            if not target.is_relative_to(sr_resolved):
+                msg = f"Path {str(raw_path)!r} is outside configured --scan-root ({sr_resolved})."
+                raise ValueError(msg)
+            return target
+
         def do_GET(self) -> None:
             if not self._check_host():
                 self._send_json({"detail": "Forbidden Host header"}, HTTPStatus.FORBIDDEN)
@@ -758,8 +771,10 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     if state.disable_scan_root:
                         msg = "Workspace access is disabled (--no-scan-root)."
                         raise ValueError(msg)
-                    dir_param = (qs.get("path") or [""])[0]
+                    dir_param = (qs.get("path") or [""])[0].strip()
                     sr = self._effective_scan_root()
+                    if dir_param:
+                        dir_param = str(self._assert_within_scan_root(dir_param))
                     self._send_json(list_local_directories(dir_param, default_dir=sr))
                     return
 
@@ -772,7 +787,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         if state.disable_scan_root:
                             msg = "Workspace access is disabled (--no-scan-root)."
                             raise ValueError(msg)
-                        ws_root = Path(ws_param).expanduser().resolve()
+                        ws_root = self._assert_within_scan_root(ws_param)
                         if not ws_root.is_dir():
                             raise FileNotFoundError(f"Workspace directory not found: {ws_param}")
                         self._send_json(browse_files(rel_path, root=ws_root))
@@ -830,12 +845,6 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         for sp in RUNTIME_INVARIANTS.list()
                     ]
                     self._send_json({"runs": runs_out, "runtime_invariants": invs_out})
-                    return
-
-                if path == "/api/onboarding/terminal-commands":
-                    from .shell_guard import TERMINAL_COMMAND_CATALOG
-
-                    self._send_json({"groups": TERMINAL_COMMAND_CATALOG})
                     return
 
                 if path == "/api/onboarding/catalog":
@@ -1107,7 +1116,9 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         )
                         return
                     try:
-                        listing = list_server_tools(srv)
+                        listing = list_server_tools(
+                            srv, allow_untrusted=bool(body.get("confirm_untrusted") is True)
+                        )
                     except McpDiscoveryError as exc:
                         self._send_json(
                             {"detail": str(exc), "code": "mcp_connect_failed"},
@@ -1126,12 +1137,17 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         msg = "Workspace access is disabled (--no-scan-root)."
                         raise ValueError(msg)
                     prompt = str(body.get("prompt") or "Choose a folder")[:120]
-                    prompt_safe = prompt.replace('"', "").replace("\\", "")
+                    prompt_clean = re.sub(r"[\x00-\x1f\x7f]", " ", prompt).strip() or "Choose a folder"
                     chosen: str | None = None
                     if _sys.platform == "darwin":
-                        script = f'POSIX path of (choose folder with prompt "{prompt_safe}")'
+                        # Pass prompt out-of-band via argv (never interpolated into AppleScript code).
+                        script = (
+                            "on run argv\n"
+                            "  return POSIX path of (choose folder with prompt (item 1 of argv))\n"
+                            "end run"
+                        )
                         proc = subprocess.run(
-                            ["osascript", "-e", script],
+                            ["osascript", "-e", script, "--", prompt_clean],
                             capture_output=True,
                             text=True,
                             timeout=120,
@@ -1149,7 +1165,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     elif _sys.platform.startswith("linux"):
                         if shutil.which("zenity"):
                             proc = subprocess.run(
-                                ["zenity", "--file-selection", "--directory", f"--title={prompt_safe}"],
+                                ["zenity", "--file-selection", "--directory", f"--title={prompt_clean}"],
                                 capture_output=True,
                                 text=True,
                                 timeout=120,
@@ -1176,18 +1192,21 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         else:
                             raise ValueError("No native folder picker (zenity/kdialog) available on this system.")
                     elif _sys.platform == "win32":
+                        # Pass prompt out-of-band via environment variable (never interpolated into PowerShell code).
                         ps = (
                             "Add-Type -AssemblyName System.Windows.Forms;"
                             "$f = New-Object System.Windows.Forms.FolderBrowserDialog;"
-                            f"$f.Description = '{prompt_safe}';"
+                            "$f.Description = $env:RAC_PICKER_PROMPT;"
                             "if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }"
                         )
+                        ps_env = {**os.environ, "RAC_PICKER_PROMPT": prompt_clean}
                         proc = subprocess.run(
                             ["powershell", "-NoProfile", "-Command", ps],
                             capture_output=True,
                             text=True,
                             timeout=120,
                             check=False,
+                            env=ps_env,
                         )
                         if proc.returncode == 0 and proc.stdout.strip():
                             chosen = proc.stdout.strip()
@@ -1394,7 +1413,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         if state.disable_scan_root:
                             raise ValueError("Workspace access is disabled (--no-scan-root).")
                         workspaces = [
-                            Path(str(w).strip())
+                            self._assert_within_scan_root(str(w).strip())
                             for w in (body.get("workspaces") or [])
                             if str(w).strip()
                         ]
@@ -1519,6 +1538,9 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     if state.disable_scan_root:
                         msg = "Workspace access is disabled (--no-scan-root)."
                         raise ValueError(msg)
+                    for sel in selections:
+                        if isinstance(sel, dict) and sel.get("workspace"):
+                            self._assert_within_scan_root(str(sel["workspace"]).strip())
                     plan = plan_multi_workspace_grants(
                         selections, default_root=self._effective_scan_root()
                     )
@@ -1613,7 +1635,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                         polyglot_ok = False
                         names: list[str] = []
                         for ws_raw in workspaces:
-                            ws_dir = Path(ws_raw).expanduser().resolve()
+                            ws_dir = self._assert_within_scan_root(ws_raw)
                             if not ws_dir.is_dir():
                                 raise FileNotFoundError(f"Codebase directory not found: {ws_raw}")
                             names.append(ws_dir.name)

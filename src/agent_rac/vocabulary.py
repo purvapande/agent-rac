@@ -266,8 +266,9 @@ class VocabularyRegistry:
             default_sensitivity = SensitivityLevel(str(default_sensitivity).strip().lower())
         builtin_names = {c.name for c in BUILTIN_CATEGORIES}
         builtin_aliases = {a for c in BUILTIN_CATEGORIES for a in c.aliases} | builtin_names
-        if norm in builtin_aliases:
-            msg = f"Cannot override built-in resource category or alias: {norm!r}"
+        reserved_control = {"rac", "schema", "permissions"}
+        if norm in builtin_aliases or norm in reserved_control:
+            msg = f"Cannot override built-in or reserved resource category or alias: {norm!r}"
             raise ValueError(msg)
         existing = self._categories.get(norm)
         owner = self._category_aliases.get(norm)

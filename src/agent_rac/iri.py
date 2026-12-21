@@ -14,21 +14,59 @@ triple and looks exactly like "the user has no access". Guardrail:
 
 from __future__ import annotations
 
+import re
 import uuid
+
+import pyoxigraph
 
 from .access_query import COMMUNITY
 from .invariants import _BASE
 from .relations import Relation
 
 _PERMISSION_NS = f"{_BASE}/permission"
+_FORBIDDEN_IRI_CHARS_RE = re.compile(r'[\x00-\x20\x7f<>"{}|^`\\]')
+
+
+def validate_iri(iri: str) -> str:
+    """Validate that *iri* is a well-formed RFC 3987 IRI safe for SPARQL ``<...>``."""
+    if not isinstance(iri, str) or not iri:
+        msg = "IRI must be a non-empty string"
+        raise ValueError(msg)
+    if _FORBIDDEN_IRI_CHARS_RE.search(iri):
+        msg = f"Invalid IRI characters in {iri!r}"
+        raise ValueError(msg)
+    # Delegate full RFC 3987 IRI validation to pyoxigraph's Rust parser.
+    pyoxigraph.NamedNode(iri)
+    return iri
+
+
+def sparql_iri(iri: str) -> str:
+    """Return a validated SPARQL ``<iri>`` term."""
+    return str(pyoxigraph.NamedNode(validate_iri(iri)))
+
+
+def sparql_literal(value: str) -> str:
+    """Return a safely N-Triples/SPARQL-escaped string literal."""
+    if not isinstance(value, str):
+        msg = "SPARQL literal value must be a string"
+        raise TypeError(msg)
+    return str(pyoxigraph.Literal(value))
+
+
+def _validate_iri_segment(raw: uuid.UUID | str, label: str) -> str:
+    s = str(raw)
+    if not s or _FORBIDDEN_IRI_CHARS_RE.search(s) or "/" in s or "#" in s or "?" in s:
+        msg = f"Invalid {label} for IRI: {raw!r}"
+        raise ValueError(msg)
+    return s
 
 
 def user_iri(user_id: uuid.UUID | str) -> str:
-    return f"{_BASE}/user/{user_id}"
+    return validate_iri(f"{_BASE}/user/{_validate_iri_segment(user_id, 'user_id')}")
 
 
 def org_iri(organisation_id: uuid.UUID | str) -> str:
-    return f"{_BASE}/org/{organisation_id}"
+    return validate_iri(f"{_BASE}/org/{_validate_iri_segment(organisation_id, 'organisation_id')}")
 
 
 #: D-40's team composite key is ``{org_uuid}__{slug}``. ONE derivation, because
@@ -46,7 +84,9 @@ def team_iri(organisation_id: uuid.UUID | str, slug: str = "default") -> str:
     ``slug`` defaults to ``"default"`` — the implicit team every organisation
     has had since D-40, and where everything created before named teams lives.
     """
-    return f"{_BASE}/team/{organisation_id}{_TEAM_SEPARATOR}{slug}"
+    org_seg = _validate_iri_segment(organisation_id, "organisation_id")
+    slug_seg = _validate_iri_segment(slug, "slug")
+    return validate_iri(f"{_BASE}/team/{org_seg}{_TEAM_SEPARATOR}{slug_seg}")
 
 
 def team_iri_prefix() -> str:
@@ -60,11 +100,11 @@ def public_iri() -> str:
 
 
 def corpus_iri(corpus_id: uuid.UUID | str) -> str:
-    return f"{_BASE}/corpus/{corpus_id}"
+    return validate_iri(f"{_BASE}/corpus/{_validate_iri_segment(corpus_id, 'corpus_id')}")
 
 
 def extraction_iri(extraction_id: uuid.UUID | str) -> str:
-    return f"{_BASE}/extraction/{extraction_id}"
+    return validate_iri(f"{_BASE}/extraction/{_validate_iri_segment(extraction_id, 'extraction_id')}")
 
 
 def dictionary_iri(dictionary_id: uuid.UUID | str) -> str:
@@ -75,7 +115,7 @@ def dictionary_iri(dictionary_id: uuid.UUID | str) -> str:
     an object-IRI builder outside this module is how a second, differently
     shaped one gets minted for the same row later.
     """
-    return f"{_BASE}/dictionary/{dictionary_id}"
+    return validate_iri(f"{_BASE}/dictionary/{_validate_iri_segment(dictionary_id, 'dictionary_id')}")
 
 
 def subject_iri_for_access_id(access_id: str, *, is_organisation: bool = False) -> str:
@@ -135,8 +175,11 @@ __all__ = [
     "parent_iri",
     "public_iri",
     "relation_iri",
+    "sparql_iri",
+    "sparql_literal",
     "subject_iri_for_access_id",
     "team_iri",
     "team_iri_prefix",
     "user_iri",
+    "validate_iri",
 ]

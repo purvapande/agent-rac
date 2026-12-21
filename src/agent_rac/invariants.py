@@ -587,23 +587,25 @@ def _legacy_permission_rows(store: pyoxigraph.Store) -> list[tuple[str, str, str
 
 
 def _expand_grant_resources(store: pyoxigraph.Store, resource: str) -> list[str]:
-    """Return *resource* plus the members of a resource group it names (``group/<name>``)."""
+    """Return *resource* plus transitive members of a resource group it names (``group/<name>``).
+
+    H-10: Traverses ``has_member+`` transitively and fails closed on query errors.
+    """
+    from .iri import sparql_iri
+
     s = _norm_resource(resource)
     if not s.startswith("group/"):
         return [resource]
-    grp_iri = f"{_BASE}/resource/{s}"
+    grp_term = sparql_iri(f"{_BASE}/resource/{s}")
     q = f"""
-    SELECT ?m WHERE {{
+    SELECT DISTINCT ?m WHERE {{
       GRAPH <{GRAPH_IRI}> {{
-        <{grp_iri}> <{_BASE}/permission/has_member> ?m .
+        {grp_term} <{_BASE}/permission/has_member>+ ?m .
       }}
     }}
     """
     res_prefix = f"{_BASE}/resource/"
-    try:
-        members = [_row_val(r, "m").removeprefix(res_prefix).rstrip("/") for r in store.query(q)]
-    except Exception:  # noqa: BLE001
-        members = []
+    members = [_row_val(r, "m").removeprefix(res_prefix).rstrip("/") for r in store.query(q)]
     return [resource, *members]
 
 
@@ -648,15 +650,19 @@ def _self_escalation_grant_check(store: pyoxigraph.Store, g: dict[str, str]) -> 
         return
     from .hierarchy import is_permission_system_resource
 
-    if is_permission_system_resource(res):
-        msg = (
-            f"Invariant 'no-self-escalation' failed: subject {subj!r} cannot hold any "
-            f"access ({act!r}) to the permission system resource {res!r}"
-        )
-        raise PermissionInvariantViolation(msg)
+    # H-10: Expand resource groups transitively BEFORE checking permission-system
+    # resources across ALL action tiers (including read).
+    expanded = _expand_grant_resources(store, res)
+    for target in expanded:
+        if is_permission_system_resource(target):
+            msg = (
+                f"Invariant 'no-self-escalation' failed: subject {subj!r} cannot hold any "
+                f"access ({act!r}) to the permission system resource {target!r} (via {res!r})"
+            )
+            raise PermissionInvariantViolation(msg)
     if not _is_write_or_above(act):
         return
-    for target in _expand_grant_resources(store, res):
+    for target in expanded:
         res_low = _norm_resource(target)
         if (
             _invariant_resource_matches(res_low, "permissions/graph")

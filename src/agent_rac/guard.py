@@ -1024,11 +1024,13 @@ class RacGuard:
                     else call_kwargs.pop("declared_resource", None)
                 )
 
+                # M-6: Decorator-pinned declared_action / declared_resource cannot be
+                # overridden by untrusted runtime kwargs.
                 eff_declared_action = (
-                    kw_declared_action if kw_declared_action is not None else declared_action
+                    declared_action if declared_action is not None else kw_declared_action
                 )
                 eff_declared_resource = (
-                    kw_declared_resource if kw_declared_resource is not None else declared_resource
+                    declared_resource if declared_resource is not None else kw_declared_resource
                 )
 
                 merged_kwargs = _build_extractor_kwargs(sig, args, call_kwargs)

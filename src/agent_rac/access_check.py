@@ -36,12 +36,20 @@ from collections.abc import Sequence
 from typing import Any
 
 from .invariants import GRAPH_IRI
-from .iri import member_of_iri, parent_iri, public_iri, relation_iri, user_iri
+from .iri import (
+    member_of_iri,
+    parent_iri,
+    public_iri,
+    relation_iri,
+    sparql_iri,
+    sparql_literal,
+    user_iri,
+)
 from .relations import Relation
 
 
 def _relation_values(required: Relation) -> str:
-    return " ".join(f"<{relation_iri(r)}>" for r in Relation.closure(required))
+    return " ".join(sparql_iri(relation_iri(r)) for r in Relation.closure(required))
 
 
 def _store(store: Any | None) -> Any:
@@ -56,13 +64,15 @@ def has_access(
     store: Any, *, user_id: uuid.UUID | str, object_iri: str, required: Relation
 ) -> bool:
     """True when *user_id* holds *required* (or stronger) on *object_iri*."""
+    obj_term = sparql_iri(object_iri)
+    user_term = sparql_iri(user_iri(user_id))
     query = f"""
     ASK {{
       GRAPH <{GRAPH_IRI}> {{
-        <{object_iri}> <{parent_iri()}>* ?anc .
+        {obj_term} <{parent_iri()}>* ?anc .
         ?anc ?rel ?subject .
         VALUES ?rel {{ {_relation_values(required)} }}
-        {{ <{user_iri(user_id)}> <{member_of_iri()}>* ?subject }}
+        {{ {user_term} <{member_of_iri()}>* ?subject }}
         UNION
         {{ VALUES ?subject {{ <{public_iri()}> }} }}
       }}
@@ -103,12 +113,13 @@ def _subject_clause(user_id: uuid.UUID | str, subject_iri: str | None) -> str:
     establish, which is why it is a separate argument rather than a mode.
     """
     if subject_iri is None:
+        user_term = sparql_iri(user_iri(user_id))
         return (
-            f"{{ <{user_iri(user_id)}> <{member_of_iri()}>* ?subject }}\n"
+            f"{{ {user_term} <{member_of_iri()}>* ?subject }}\n"
             f"        UNION\n"
             f"        {{ VALUES ?subject {{ <{public_iri()}> }} }}"
         )
-    return f"VALUES ?subject {{ <{subject_iri}> }}"
+    return f"VALUES ?subject {{ {sparql_iri(subject_iri)} }}"
 
 
 def _reachable_objects_body(
@@ -118,13 +129,14 @@ def _reachable_objects_body(
     required: Relation,
     subject_iri: str | None,
 ) -> str:
+    prefix_lit = sparql_literal(prefix)
     return f"""
       GRAPH <{GRAPH_IRI}> {{
         ?object <{parent_iri()}>* ?anc .
         ?anc ?rel ?subject .
         VALUES ?rel {{ {_relation_values(required)} }}
         {_subject_clause(user_id, subject_iri)}
-        FILTER(STRSTARTS(STR(?object), "{prefix}"))
+        FILTER(STRSTARTS(STR(?object), {prefix_lit}))
       }}
     """
 
@@ -184,8 +196,8 @@ def direct_grants(
     """
     if not object_iris:
         return {}
-    values = " ".join(f"<{o}>" for o in object_iris)
-    relations = " ".join(f"<{relation_iri(r)}>" for r in Relation)
+    values = " ".join(sparql_iri(o) for o in object_iris)
+    relations = " ".join(sparql_iri(relation_iri(r)) for r in Relation)
     query = f"""
     SELECT ?object ?rel ?subject WHERE {{
       GRAPH <{GRAPH_IRI}> {{
@@ -226,12 +238,13 @@ def objects_granted_to(store: Any, subject_iri: str) -> list[str]:
     be a caller-side list of the kinds it happens to know about, and a kind
     missing from that list is an object the caller never sees.
     """
-    relations = " ".join(f"<{relation_iri(r)}>" for r in Relation)
+    relations = " ".join(sparql_iri(relation_iri(r)) for r in Relation)
+    subj_term = sparql_iri(subject_iri)
     query = f"""
     SELECT DISTINCT ?object WHERE {{
       GRAPH <{GRAPH_IRI}> {{
         VALUES ?rel {{ {relations} }}
-        ?object ?rel <{subject_iri}> .
+        ?object ?rel {subj_term} .
       }}
     }} ORDER BY ?object
     """

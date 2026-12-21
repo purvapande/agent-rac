@@ -147,16 +147,16 @@ To defend against local same-user tampering on the embedded Oxigraph store:
 - `ScopedSession` wraps DB-API / PostgreSQL connections, runs the table check via `explain_access()`, parses SQL with `pglast`, enforces explicit column allowlists (`COLUMN_NOT_ALLOWED`), and rejects privileged/admin logins (`PRIVILEGED_CONNECTION`).
 
 ### D. Policy-to-Executor Compiler (`agent_rac.compiler` / `rac compile`)
-- Compiles verified standing grants into native PostgreSQL role & column DDL (`--target postgres`), outbound HTTP proxy allowlist JSON (`--target egress`), safe container bind mounts (`--target docker-mounts`), and local Git hooks (`--target git-hooks`).
+- Compiles verified standing grants into native PostgreSQL role & column DDL (`--target postgres`), outbound HTTP proxy allowlist JSON (`--target egress`), and safe container bind mounts (`--target docker-mounts`).
 
-### E. Fail-Closed Local Terminal & Git Command Guard (`agent_rac.shell_guard` / `rac exec`)
-- Parses command pipelines fail-closed, refusing shell indirection (`eval`, `bash -c`, `sh -c`, `$(...)`, backticks, and I/O redirections), normalizes each command to `infra/cmd/<binary>[/<subcommand>]` with structured argument extraction (`branch`, `force`, `no_verify`, `host`, `package`), and evaluates every segment against the permission graph.
-
-### F. Ephemeral Run Activity Graphs & Trusted Workflow Dependencies (`agent_rac.activity`)
+### E. Ephemeral Run Activity Graphs & Trusted Workflow Dependencies (`agent_rac.activity`)
 - Active agent runs are tracked in isolated named graphs (`GRAPH <urn:agent-rac/run/{run_id}>`, indexed in `GRAPH <urn:agent-rac/runs-index>`).
 - **Trusted step recording:** Prior-step outcomes (`success`, `error`, `denied`, `approval_required`, `approved`) and extracted result fields are written by the enforcement layer itself — never self-reported by the agent.
 - **Conditional dependencies (`StepCondition`):** Supports prior-step checks, result-field binding, cross-agent dependencies (`source_agent`), and agent-status gates (`kind="agent_status"`: `active`, `inactive`, `has_active_run`, `no_active_run`), evaluated deterministically via SPARQL and included in Ed25519 approval signatures.
 - **Live runtime approvals:** Paused `approval_required` steps appear in the **Approval Queue** (`Approve Once` consumes a non-replayable single approval; `Approve & Switch to Auto` also supersedes the matching grant immutably).
+
+### F. Explicitly Out of Scope: Raw Terminal & Shell Execution
+- Free-form local shell / CLI command execution is **out of scope** for Agent RAC. Agents needing sensitive or external operations should invoke structured MCP tools or `@rac.guard`-wrapped functions; agents needing a shell for builds or tests must be isolated in an OS/container sandbox (`rac compile --target docker-mounts`, `--network=none`, and no ambient credentials).
 
 ---
 

@@ -166,12 +166,33 @@ def _extract_sql_operations(sql: str) -> tuple[list[Operation], bool]:
         return [], True
 
     ops: set[Operation] = set()
-    for raw in stmts:
-        stmt = raw.stmt
+    ambiguous = False
+
+    def _visit_stmt(stmt: Any) -> None:
+        nonlocal ambiguous
+        if ambiguous or stmt is None:
+            return
+        # Inspect WITH clause CTEs recursively (writable CTEs like WITH d AS (DELETE ...) SELECT ...)
+        with_clause = getattr(stmt, "withClause", None)
+        if with_clause is not None:
+            for cte in getattr(with_clause, "ctes", None) or ():
+                _visit_stmt(getattr(cte, "ctequery", None))
+                if ambiguous:
+                    return
+
         if isinstance(stmt, pg_ast.SelectStmt):
+            if getattr(stmt, "intoClause", None) is not None:
+                ops.add("create")
             ops.add("read")
+            # Set operations (UNION / INTERSECT / EXCEPT)
+            if getattr(stmt, "larg", None) is not None:
+                _visit_stmt(stmt.larg)
+            if getattr(stmt, "rarg", None) is not None:
+                _visit_stmt(stmt.rarg)
         elif isinstance(stmt, pg_ast.InsertStmt):
             ops.add("create")
+            if getattr(stmt, "selectStmt", None) is not None:
+                _visit_stmt(stmt.selectStmt)
         elif isinstance(stmt, (pg_ast.UpdateStmt, pg_ast.CreateStmt, pg_ast.AlterTableStmt)):
             ops.add("update")
         elif isinstance(stmt, (pg_ast.DeleteStmt, pg_ast.DropStmt, pg_ast.TruncateStmt)):
@@ -179,11 +200,18 @@ def _extract_sql_operations(sql: str) -> tuple[list[Operation], bool]:
         elif isinstance(stmt, pg_ast.MergeStmt):
             ops.update({"create", "update", "delete"})
         else:
-            return [], True  # unknown DDL/DCL statement -> fail closed
+            ambiguous = True  # unknown DDL/DCL statement -> fail closed
+
+    for raw in stmts:
+        _visit_stmt(raw.stmt)
+        if ambiguous:
+            return [], True
+    if not ops:
+        return [], True
     return _ordered_ops(ops), False
 
 
-_DANGEROUS_JS_IDENT = frozenset({"eval", "Function", "Reflect", "Proxy"})
+_DANGEROUS_JS_IDENT = frozenset({"eval", "Function", "Reflect", "Proxy", "Request"})
 _AXIOS_METHOD_MAP: dict[str, Operation] = {
     "get": "read",
     "head": "read",
@@ -200,6 +228,8 @@ def _strip_js_string(raw: str) -> str | None:
         inner = raw[1:-1]
         if raw[0] == "`" and "${" in inner:
             return None  # template interpolation is dynamic -> fail closed
+        if "\\" in inner:
+            return None  # unicode/hex/escape sequences in key/method -> fail closed
         return inner
     return None
 
@@ -227,30 +257,51 @@ def _extract_js_code_operations(code: str) -> tuple[list[Operation], bool]:
         return src[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
     def inspect_options_object(obj_node: Any) -> bool:
-        """Return True if an explicit static ``method`` property was found."""
+        """Return True if an explicit static ``method`` property was found.
+
+        H-6: Fails closed (``ambiguous = True``) on any non-static property construct
+        (shorthand ``{ method }``, getters/methods, computed keys, unicode escapes,
+        or spread elements) so mutating options can never default to ``read``.
+        """
         nonlocal ambiguous
         saw_method = False
         for child in obj_node.named_children:
-            if child.type == "spread_element":
+            if child.type == "comment":
+                continue
+            if child.type != "pair":
+                # Reject spread_element, shorthand_property_identifier, method_definition, etc.
                 ambiguous = True
                 return False
-            if child.type == "pair":
-                key_node = child.child_by_field_name("key")
-                val_node = child.child_by_field_name("value")
-                if key_node is None or val_node is None:
-                    continue
-                key_raw = text_of(key_node).strip("'\"`")
-                if key_raw.lower() == "method":
-                    saw_method = True
-                    if val_node.type not in {"string", "template_string"}:
-                        ambiguous = True
-                        return True
-                    lit = _strip_js_string(text_of(val_node))
-                    op = _map_token(lit) if lit is not None else None
-                    if op is None:
-                        ambiguous = True
-                    else:
-                        ops.add(op)
+            key_node = child.child_by_field_name("key")
+            val_node = child.child_by_field_name("value")
+            if key_node is None or val_node is None:
+                ambiguous = True
+                return False
+            if key_node.type == "property_identifier":
+                key_raw = text_of(key_node)
+                if "\\" in key_raw:
+                    ambiguous = True
+                    return False
+            elif key_node.type == "string":
+                key_raw = _strip_js_string(text_of(key_node))
+                if key_raw is None:
+                    ambiguous = True
+                    return False
+            else:
+                # Reject computed_property_name, number, etc.
+                ambiguous = True
+                return False
+            if key_raw.lower() == "method":
+                saw_method = True
+                if val_node.type not in {"string", "template_string"}:
+                    ambiguous = True
+                    return True
+                lit = _strip_js_string(text_of(val_node))
+                op = _map_token(lit) if lit is not None else None
+                if op is None:
+                    ambiguous = True
+                else:
+                    ops.add(op)
         return saw_method
 
     def walk(node: Any) -> None:
@@ -260,6 +311,14 @@ def _extract_js_code_operations(code: str) -> tuple[list[Operation], bool]:
         if node.type == "identifier" and text_of(node) in _DANGEROUS_JS_IDENT:
             ambiguous = True
             return
+        # Block aliasing of fetch/request (e.g. `const f = fetch; f(...)` or destructuring)
+        if node.type in {"variable_declarator", "assignment_expression"}:
+            rhs = node.child_by_field_name("value") or node.child_by_field_name("right")
+            if rhs is not None and rhs.type in {"identifier", "member_expression"}:
+                rhs_tail = text_of(rhs).rsplit(".", 1)[-1].lower()
+                if rhs_tail in {"fetch", "request"} or rhs_tail in _AXIOS_METHOD_MAP:
+                    ambiguous = True
+                    return
         if node.type == "subscript_expression":
             # Computed member access like cloudflare["req" + "uest"] -> fail closed
             idx = node.child_by_field_name("index")
@@ -280,8 +339,12 @@ def _extract_js_code_operations(code: str) -> tuple[list[Operation], bool]:
                         saw_method = inspect_options_object(obj_arg)
                         if not saw_method and not ambiguous:
                             ops.add("read")  # default HTTP method is GET
-                    elif len(named_args) == 1 and last_prop == "fetch":
-                        ops.add("read")  # fetch(url) defaults to GET
+                    elif (
+                        len(named_args) == 1
+                        and last_prop == "fetch"
+                        and named_args[0].type in {"string", "template_string"}
+                    ):
+                        ops.add("read")  # fetch("https://...") with literal URL defaults to GET
                     else:
                         ambiguous = True
                         return
@@ -302,28 +365,48 @@ def extract_call_operations(
 ) -> tuple[list[Operation], bool]:
     """Deterministically extract CRUD operations from a ``tools/call`` invocation.
 
-    Returns ``(operations, ambiguous)``. When ``ambiguous`` is True, callers enforcing
-    per-operation grants must fail closed (deny).
+    H-4: Inspects ALL matching keys across structured op/method, SQL, and JS code
+    categories and unions their operations (never allowing an extraneous ``mode``
+    parameter to shadow a ``query`` or ``code`` payload). Returns ``([], True)``
+    fail-closed if any matching parameter is ambiguous.
     """
     if not isinstance(arguments, dict):
         return [], True
 
-    # 1. Explicit structured operation/method parameter
+    ops: set[Operation] = set()
+    matched_any = False
+
     for key, val in arguments.items():
-        if isinstance(key, str) and key.lower() in _OP_PARAM_NAMES and isinstance(val, str):
+        if not isinstance(key, str):
+            continue
+        low = key.lower()
+        if low in _OP_PARAM_NAMES:
+            matched_any = True
+            if not isinstance(val, str):
+                return [], True
             op = _map_token(val)
-            if op is not None:
-                return [op], False
-            return [], True
+            if op is None:
+                return [], True
+            ops.add(op)
+        elif low in _SQL_PARAM_NAMES:
+            if isinstance(val, str) and val.strip():
+                matched_any = True
+                sql_ops, amb = _extract_sql_operations(val)
+                if amb or not sql_ops:
+                    return [], True
+                ops.update(sql_ops)
+            elif val is not None and val != "":
+                return [], True
+        elif low in _CODE_PARAM_NAMES:
+            if isinstance(val, str) and val.strip():
+                matched_any = True
+                code_ops, amb = _extract_js_code_operations(val)
+                if amb or not code_ops:
+                    return [], True
+                ops.update(code_ops)
+            elif val is not None and val != "":
+                return [], True
 
-    # 2. SQL argument
-    for key, val in arguments.items():
-        if isinstance(key, str) and key.lower() in _SQL_PARAM_NAMES and isinstance(val, str) and val.strip():
-            return _extract_sql_operations(val)
-
-    # 3. Code-mode argument (JS AST, fail-closed)
-    for key, val in arguments.items():
-        if isinstance(key, str) and key.lower() in _CODE_PARAM_NAMES and isinstance(val, str) and val.strip():
-            return _extract_js_code_operations(val)
-
-    return [], True
+    if not matched_any or not ops:
+        return [], True
+    return _ordered_ops(ops), False

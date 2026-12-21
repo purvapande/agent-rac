@@ -52,7 +52,7 @@ rac ui --store ./perm-store --approver human:alice
      - Click the **sliders icon** on any selected tool to open the unified **Rules** drawer with **Parameter Limits** (e.g. `amount <= 20`, `code contains my-worker`) and **Workflow & Agent Dependencies** (prior-step requirements, cross-agent dependencies, or agent-status gates).
      - Toggle **`Auto`** (standing permission) vs. **`Review`** (`require_human_approval`) per tool.
    - **3. Files & Folders:** Click **`+ Add Folder`** (opens your native OS folder picker), expand any folder with **`+` / `−`**, and toggle **`Read` · `Edit` · `Delete`** and **`Auto` / `Review`** per folder or file. Sensitive files (`.env`, private keys) are automatically excluded from folder grants.
-   - **4. Codebases & Terminal:** Choose **Local Codebase** (native folder picker) or **Cloud (GitHub)** (auto-connects via `gh` CLI or PAT), toggle granular codebase capabilities, set per-file overrides, click **`Discover Tables`** for SQL/Prisma/ORM column scopes, and select allowed **Terminal & Git Commands** (`infra/cmd/...`).
+   - **4. Codebases:** Choose **Local Codebase** (native folder picker) or **Cloud (GitHub)** (auto-connects via `gh` CLI or PAT), toggle granular codebase capabilities, set per-file overrides, and click **`Discover Tables`** for SQL/Prisma/ORM column scopes.
    - **5. Grant Duration:** Assign individual expiry durations (`15m`, `1h`, `24h`, `7d`, `30d`, or `No expiry`) or bulk-apply to all staged permissions.
    - **6. Review & Apply:** Review the grouped summary table, click **`Set Permissions`** to activate directly (or update existing grants immutably via `supersedes`), and copy ready-to-use connection snippets (MCP Proxy, Python Frameworks, Custom Python, SQL/Database, CLI/Polyglot).
 3. Manage everything from the five top-level tabs:
@@ -296,18 +296,6 @@ Find tool calls that ran without an Agent RAC check:
 | **Active grants not used** | No decision in the trace window used this grant. | Click **Revoke** if the permission is no longer needed (for complete, unsampled traces). |
 
 The trace file is processed in memory and never stored.
-
-### Local Terminal & Git Enforcement (`rac exec`, `git-hooks`)
-
-Gate local shell or Git commands against `infra/cmd/...` grants (fail-closed against shell indirection like `eval`, `bash -c`, `$(...)`, and redirections):
-
-```bash
-# Run a command only if the agent is permitted
-rac exec --agent dev-assistant --store ./perm-store -- git commit -m "fix"
-
-# Or compile native Git pre-commit / pre-push hooks for a repository
-rac compile --agent dev-assistant --target git-hooks --store ./perm-store --out .git/hooks/pre-push
-```
 
 ### Debugging, Health Checks & Read-Only Graph Inspector
 

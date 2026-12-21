@@ -697,18 +697,52 @@ def _infer_file_action(tool_name: str, arguments: dict[str, Any]) -> str:
     return "read"
 
 
+def _collect_http_method_actions(obj: Any, *, depth: int = 0) -> list[str]:
+    """Recursively find ``method`` / ``http_method`` values and map them to action tiers."""
+    if depth > 6:
+        return []
+    out: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in {"method", "http_method"} and isinstance(v, str):
+                m = v.strip().upper()
+                if m in _HTTP_METHOD_TO_ACTION:
+                    out.append(_HTTP_METHOD_TO_ACTION[m])
+                elif m:
+                    out.append("write")  # unknown HTTP verb -> fail conservatively
+            elif isinstance(v, (dict, list)):
+                out.extend(_collect_http_method_actions(v, depth=depth + 1))
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                out.extend(_collect_http_method_actions(item, depth=depth + 1))
+    return out
+
+
 def _infer_http_action(tool_name: str, arguments: dict[str, Any]) -> str:
-    method = str(arguments.get("method", "")).strip().upper()
-    if method in _HTTP_METHOD_TO_ACTION:
-        return _HTTP_METHOD_TO_ACTION[method]
+    """Infer required HTTP action monotonically (M-5: never downgrade a mutating tool name)."""
     lower_name = tool_name.lower()
+    name_floor: str | None = None
     if any(tok in lower_name for tok in ("delete", "remove")):
-        return "delete"
-    if any(tok in lower_name for tok in ("post", "put", "patch", "write", "create", "update")):
-        return "write"
-    if any(tok in lower_name for tok in ("get", "fetch", "read", "list", "search")):
-        return "read"
-    return "execute"
+        name_floor = "delete"
+    elif any(tok in lower_name for tok in ("post", "put", "patch", "write", "create", "update")):
+        name_floor = "write"
+    elif any(tok in lower_name for tok in ("get", "fetch", "read", "list", "search")):
+        name_floor = "read"
+
+    arg_actions = _collect_http_method_actions(arguments)
+    arg_max: str | None = None
+    if arg_actions:
+        arg_max = max(arg_actions, key=lambda a: normalize_action(a).rank)
+
+    # Mutating tool names impose a hard floor that untrusted arguments can only raise, never lower.
+    if name_floor in ("write", "delete"):
+        if arg_max is not None and normalize_action(arg_max).rank > normalize_action(name_floor).rank:
+            return arg_max
+        return name_floor
+    if arg_max is not None:
+        return arg_max
+    return name_floor or "execute"
 
 
 _SQL_TOOL_HINTS = (
@@ -1812,14 +1846,24 @@ class McpPolicyProxy:
                     checked_res = op_res
                 elif op_res != primary_resource:
                     checked_res = op_res
+            elif tool_dec == "allow":
+                # H-7 / E1: Even when a broad standing grant (e.g. mcp/<server>/*) allows
+                # the tool, check whether a narrower per-operation Review grant requires
+                # human approval for any extracted operation on this call.
+                from .mcp_operations import extract_call_operations
+
+                ops, amb = extract_call_operations(tool_name, arguments)
+                if not amb and ops:
+                    for op in ops:
+                        op_res_cand = f"mcp/{self.server_name}/{tool_name}/{op}"
+                        op_dec = self._evaluate_access(
+                            "execute", op_res_cand, on_behalf_of=obo, arguments=arguments
+                        )
+                        if op_dec == "approval_required":
+                            tool_dec = "approval_required"
+                            checked_res = op_res_cand
+                            break
             hard_denied = _consider(("execute", checked_res), tool_dec)
-            if not hard_denied:
-                pc_ok, pc_reason = self._check_param_constraints(checked_res, arguments)
-                if not pc_ok:
-                    parse_error_reason = pc_reason
-                    denied_pair = ("execute", checked_res)
-                    denied_decision = "deny"
-                    hard_denied = True
             if not hard_denied and self._check_derived_resources:
                 try:
                     derived_pairs = derive_argument_resources(tool_name, arguments)
@@ -2259,6 +2303,43 @@ class McpPolicyProxy:
                     "action": "read",
                     "resource": prompt_res,
                     "reason": "Missing prompt name in prompts/get params",
+                },
+            )
+
+        # M-5: Enforce capability token verification on prompts/get (parity with tools/call and resources/read).
+        token_error = self._verify_token_if_needed(
+            meta,
+            action="read",
+            expected_resource=prompt_res,
+            kwargs=params.get("arguments") if isinstance(params.get("arguments"), dict) else {},
+            on_behalf_of=obo,
+        )
+        if token_error is not None:
+            self._emit_event(
+                McpProxyEvent(
+                    method="prompts/get",
+                    agent_id=self.agent_id,
+                    server_name=self.server_name,
+                    mode=self.mode,
+                    outcome="token_invalid" if self.mode == "enforce" else "shadow_deny",
+                    allowed=False,
+                    action="read",
+                    resource=prompt_res,
+                    on_behalf_of=obo,
+                    reason=token_error,
+                )
+            )
+            if self.mode == "shadow":
+                return None
+            return _jsonrpc_error(
+                msg.get("id"),
+                code=ACCESS_DENIED_ERROR_CODE,
+                message="Access denied by Agent RAC",
+                data={
+                    "agent": self.agent_id,
+                    "action": "read",
+                    "resource": prompt_res,
+                    "reason": token_error,
                 },
             )
 

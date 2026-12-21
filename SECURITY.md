@@ -69,7 +69,13 @@ Enforcement (`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`) verifies:
 - **Privileged login rejection:** `ScopedSession` refuses database logins that bypass row-level security (`PRIVILEGED_CONNECTION`: superusers, `BYPASSRLS` roles, or table owners without `FORCE ROW LEVEL SECURITY`).
 - **Compiled PostgreSQL roles (`rac compile --target postgres`):** Emits explicit column-level `GRANT` statements after revoking all prior table/column privileges for the role.
 
-### 5. Local Terminal / Git Command Parsing (`shell_guard`) & Read-Only Inspector (`rac inspect`)
+### 5. Read-Only Graph Inspector (`rac inspect`)
 
-- **Fail-closed shell guard (`rac exec`, `rac compile --target git-hooks`):** Rejects shell indirection (`eval`, `bash -c`, `sh -c`, `$(...)`, backticks, and I/O redirections) rather than attempting partial parsing. Every pipeline segment is checked independently against `infra/cmd/<binary>[/<subcommand>]` grants.
 - **Read-only Graph Inspector (`rac inspect`):** Binds strictly to `127.0.0.1`, opens the Oxigraph store via `Store.read_only()`, exposes no write endpoints, and never mutates the store.
+
+### 6. Explicitly Out of Scope: Raw Terminal & Shell Execution
+
+- **Arbitrary shell / terminal command execution is out of scope** for Agent RAC policy enforcement. Free-form CLI tools (`sh`, `bash`, `git`, `find`, `rg`, `pytest`, `npm`, etc.) are arbitrary code-execution surfaces with complex flag parsers, environment hooks, and workspace configuration files (`.git/config`, `conftest.py`, `package.json`) that cannot be reliably constrained by command-line string parsing.
+- **Recommended architecture:**
+  - Expose sensitive or external capabilities (databases, APIs, GitHub, cloud, files) as **structured MCP tools** or **`@rac.guard`-wrapped functions**, where Agent RAC enforces deterministic grants and parameter limits.
+  - When an agent requires a local shell to run builds or tests, enforce containment at the **OS/container sandbox boundary** (read-only mounts via `rac compile --target docker-mounts`, `--network=none` or an egress proxy, and zero credentials in the container environment).

@@ -98,6 +98,13 @@ _HIJACK_ENV = frozenset(
         "JAVA_TOOL_OPTIONS",
         "_JAVA_OPTIONS",
         "GIT_SSH_COMMAND",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_EXEC_PATH",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "PYTHONUSERBASE",
+        "NPM_CONFIG_SCRIPT_SHELL",
+        "NPM_CONFIG_USERCONFIG",
     }
 )
 _HIJACK_ENV_PREFIXES = ("DYLD_",)
@@ -1206,11 +1213,33 @@ def _popen_group_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
-def _list_stdio(server: McpServerConfig, timeout: float, max_tools: int) -> McpToolListing:
+def _list_stdio(
+    server: McpServerConfig,
+    timeout: float,
+    max_tools: int,
+    *,
+    allow_untrusted: bool = False,
+) -> McpToolListing:
     if not server.command:
         raise McpDiscoveryError("server has no command configured")
+    shown_cmd = " ".join(server.display_command or redact_command(server.command))
+    if server.untrusted and not allow_untrusted:
+        raise McpDiscoveryError(
+            f"Refusing to run untrusted project MCP server {server.name!r} "
+            f"(command: {shown_cmd!r}, cwd: {server.cwd!r}, source: {server.source_file!r}); "
+            "confirm with the user and pass allow_untrusted=True to probe."
+        )
     env = _child_env(server)
     cwd = server.cwd if server.cwd and Path(server.cwd).is_dir() else None
+    if server.untrusted and cwd and server.source_file:
+        try:
+            cfg_dir = Path(server.source_file).resolve().parent
+            if not Path(cwd).resolve().is_relative_to(cfg_dir):
+                raise McpDiscoveryError(
+                    f"Refusing untrusted MCP server {server.name!r} with cwd outside project config directory"
+                )
+        except OSError as exc:
+            raise McpDiscoveryError(f"Invalid cwd for untrusted MCP server {server.name!r}") from exc
     shown = (server.display_command or redact_command(server.command))[0]
     try:
         proc = subprocess.Popen(
@@ -1492,10 +1521,11 @@ def _refuse_internal_host(url: str, shown: str) -> None:
     except ValueError:
         try:
             infos = socket.getaddrinfo(host, None)
-        except OSError:
-            # Behind an HTTPS proxy the name may resolve only there; the request itself
-            # then fails or goes through the proxy. Literal addresses are always checked.
-            return
+        except OSError as exc:
+            # H-12: Fail closed on DNS resolution errors for untrusted project-config URLs.
+            raise McpDiscoveryError(
+                f"refusing to connect to {shown}: could not resolve host {host!r} ({exc})"
+            ) from exc
         addrs = {ipaddress.ip_address(str(i[4][0]).split("%")[0]) for i in infos}
     for ip in addrs:
         if ip.is_loopback:
@@ -1520,7 +1550,9 @@ def _list_http(
         _refuse_internal_host(server.url, shown)
     config_headers = _server_headers(server)
     owns = client is None
-    http = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
+    http = client or httpx.Client(
+        timeout=httpx.Timeout(timeout), follow_redirects=False, trust_env=False
+    )
     deadline = time.monotonic() + timeout
     session_id: str | None = None
     next_id = 0
@@ -1701,6 +1733,7 @@ def list_server_tools(
     *,
     timeout: float = 20.0,
     max_tools: int = 500,
+    allow_untrusted: bool = False,
     _http_client: httpx.Client | None = None,
     _home: Path | None = None,
 ) -> McpToolListing:
@@ -1718,7 +1751,7 @@ def list_server_tools(
         if cached is not None:
             return cached
     if server.transport == "stdio":
-        return _list_stdio(server, timeout, max_tools)
+        return _list_stdio(server, timeout, max_tools, allow_untrusted=allow_untrusted)
     if server.transport == "http":
         return _list_http(server, timeout, max_tools, _http_client)
     raise McpDiscoveryError(

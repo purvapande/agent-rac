@@ -135,16 +135,35 @@ def _to_decimal(val: Any) -> Decimal | None:
     return d
 
 
-def _lookup_param(arguments: dict[str, Any], path: str) -> tuple[bool, Any]:
+def _lookup_param_values(arguments: dict[str, Any], path: str) -> list[Any]:
+    """Return every matching value for *path* (both flat dotted key and nested object path).
+
+    H-7: Returning all representations prevents flat-key shadowing such as
+    ``{"order.amount": 10, "order": {"amount": 50000}}`` from bypassing a
+    nested constraint on ``order.amount``.
+    """
+    found: list[Any] = []
     if path in arguments:
-        return True, arguments[path]
-    cur: Any = arguments
-    for part in path.split("."):
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        else:
-            return False, None
-    return True, cur
+        found.append(arguments[path])
+    if "." in path:
+        cur: Any = arguments
+        matched_nested = True
+        for part in path.split("."):
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                matched_nested = False
+                break
+        if matched_nested:
+            found.append(cur)
+    return found
+
+
+def _lookup_param(arguments: dict[str, Any], path: str) -> tuple[bool, Any]:
+    vals = _lookup_param_values(arguments, path)
+    if not vals:
+        return False, None
+    return True, vals[-1]
 
 
 def evaluate_param_constraints(
@@ -158,41 +177,42 @@ def evaluate_param_constraints(
         return False, "Missing runtime tool arguments for constrained grant"
 
     for c in constraints:
-        found, actual = _lookup_param(arguments, c.param)
-        if not found or actual is None:
+        values = _lookup_param_values(arguments, c.param)
+        if not values or any(v is None for v in values):
             return False, f"Constraint failed: missing parameter '{c.param}' (requires {c.label()})"
 
-        if c.op in {"lt", "lte", "gt", "gte"}:
-            a_num = _to_decimal(actual)
-            t_num = _to_decimal(c.value)
-            if a_num is None or t_num is None:
-                return False, f"Constraint failed: non-numeric value for '{c.param}' (requires {c.label()})"
-            ok = (
-                (c.op == "lt" and a_num < t_num)
-                or (c.op == "lte" and a_num <= t_num)
-                or (c.op == "gt" and a_num > t_num)
-                or (c.op == "gte" and a_num >= t_num)
-            )
-            if not ok:
-                return False, f"Constraint failed: {c.label()} (got {actual!r})"
-        elif c.op in {"eq", "neq"}:
-            a_num = _to_decimal(actual)
-            t_num = _to_decimal(c.value)
-            if a_num is not None and t_num is not None:
-                equal = a_num == t_num
+        for actual in values:
+            if c.op in {"lt", "lte", "gt", "gte"}:
+                a_num = _to_decimal(actual)
+                t_num = _to_decimal(c.value)
+                if a_num is None or t_num is None:
+                    return False, f"Constraint failed: non-numeric value for '{c.param}' (requires {c.label()})"
+                ok = (
+                    (c.op == "lt" and a_num < t_num)
+                    or (c.op == "lte" and a_num <= t_num)
+                    or (c.op == "gt" and a_num > t_num)
+                    or (c.op == "gte" and a_num >= t_num)
+                )
+                if not ok:
+                    return False, f"Constraint failed: {c.label()} (got {actual!r})"
+            elif c.op in {"eq", "neq"}:
+                a_num = _to_decimal(actual)
+                t_num = _to_decimal(c.value)
+                if a_num is not None and t_num is not None:
+                    equal = a_num == t_num
+                else:
+                    equal = str(actual) == c.value
+                if (c.op == "eq" and not equal) or (c.op == "neq" and equal):
+                    return False, f"Constraint failed: {c.label()} (got {actual!r})"
             else:
-                equal = str(actual) == c.value
-            if (c.op == "eq" and not equal) or (c.op == "neq" and equal):
-                return False, f"Constraint failed: {c.label()} (got {actual!r})"
-        else:
-            s_actual = str(actual)
-            if c.op == "contains" and c.value not in s_actual:
-                return False, f"Constraint failed: {c.label()}"
-            if c.op == "not_contains" and c.value in s_actual:
-                return False, f"Constraint failed: {c.label()}"
-            if c.op == "starts_with" and not s_actual.startswith(c.value):
-                return False, f"Constraint failed: {c.label()}"
-            if c.op == "ends_with" and not s_actual.endswith(c.value):
-                return False, f"Constraint failed: {c.label()}"
+                s_actual = str(actual)
+                if c.op == "contains" and c.value not in s_actual:
+                    return False, f"Constraint failed: {c.label()}"
+                if c.op == "not_contains" and c.value in s_actual:
+                    return False, f"Constraint failed: {c.label()}"
+                if c.op == "starts_with" and not s_actual.startswith(c.value):
+                    return False, f"Constraint failed: {c.label()}"
+                if c.op == "ends_with" and not s_actual.endswith(c.value):
+                    return False, f"Constraint failed: {c.label()}"
 
     return True, ""

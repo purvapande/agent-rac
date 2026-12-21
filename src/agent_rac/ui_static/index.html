@@ -893,20 +893,6 @@
           </div>
 
           <div id="wiz-code-tree" style="margin-top:10px;"></div>
-
-          <div class="card" style="margin-top:14px;">
-            <div class="card-header">
-              <div>
-                <strong>Terminal &amp; Git Commands</strong>
-                <div style="font-size:12px;color:var(--muted);">Allow specific local Git, test, or CLI commands (all other shell commands remain denied by default).</div>
-              </div>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <input id="wiz-custom-cmd" placeholder="Custom command (e.g. make, cargo test)" style="font-size:12px;padding:4px 8px;width:210px;" />
-                <button type="button" class="sm" data-action="wizAddCustomCmd">+ Add</button>
-              </div>
-            </div>
-            <div id="wiz-term-list" style="margin-top:8px;"></div>
-          </div>
         </div>
 
         <!-- Step 5: grant duration -->
@@ -1203,7 +1189,6 @@
     function _resourceCategoryLabel(resource) {
       const r = resource || '';
       if (r.startsWith('mcp/')) return 'MCP Connectors';
-      if (r.startsWith('infra/cmd/')) return 'Terminal & Git Commands';
       if (r.startsWith('code/github/')) return 'Codebases';
       if (r.startsWith('code/')) return 'Files & Folders';
       if (r.startsWith('table/')) return 'Database Tables';
@@ -2122,8 +2107,6 @@
         tableSel: {},           // "<sourceKey>::<table>" -> {access, allowedCols: Set, expanded: bool, table}
         codeTree: null,
         codeSel: {},            // key -> grant object
-        termCatalog: [],        // loaded from /api/onboarding/terminal-commands
-        termSel: {},            // resource -> {label, resource, risk, default_mode, egress}
         workspace: null,
       };
     }
@@ -2339,7 +2322,6 @@
       else if (target === 'files') renderWorkspaceTrees();
       else if (target === 'local') renderCodeWorkspaces();
       else if (target === 'github') renderSelectedGithubRepos();
-      else if (target === 'terminal') renderTerminalCommands();
       else if (target === 'duration') renderDurationStep();
       else if (target === 'review') renderReview();
     }
@@ -2371,7 +2353,6 @@
         const summary = allAgentsSummary.find(a => a.slug === wiz.agentSlug);
         renderCurrentPermsReview(summary);
       } else if (target === 'mcp') renderServers();
-      else if (target === 'terminal') renderTerminalCommands();
       else if (target === 'duration') renderDurationStep();
       else if (target === 'review') renderReview();
     }
@@ -3804,87 +3785,9 @@
       if (checked) { const it = codeItem(key); if (it && it.grantable !== false) wiz.codeSel[key] = it; } else delete wiz.codeSel[key];
     }
 
-    // ── Step 4b: Terminal & Git Commands ──
-    async function wizLoadTerminalCommands() {
-      if (!wiz.termCatalog.length) {
-        try {
-          const res = await api('/api/onboarding/terminal-commands');
-          wiz.termCatalog = res.groups || [];
-        } catch (_) {
-          wiz.termCatalog = [];
-        }
-      }
-      renderTerminalCommands();
-    }
-
-    function renderTerminalCommands() {
-      const box = document.getElementById('wiz-term-list');
-      if (!box) return;
-      const customItems = Object.values(wiz.termSel || {}).filter(x => x._custom);
-      const groups = [...(wiz.termCatalog || [])];
-      if (customItems.length) groups.push({ group: 'Custom Commands', items: customItems });
-      box.innerHTML = groups.map(grp => `
-        <div style="margin-bottom:10px;">
-          <div style="font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;margin-bottom:4px;">${esc(grp.group)}</div>
-          <div style="display:flex;flex-direction:column;gap:4px;">
-            ${grp.items.map(it => {
-              const res = it.resource;
-              const checked = !!(wiz.termSel && wiz.termSel[res]);
-              const condKey = `grant::execute ${res}`;
-              return `<div class="dir-row" style="flex-direction:column;align-items:stretch;padding:5px 8px;">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                  <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;">
-                    <input type="checkbox" ${checked ? 'checked' : ''} data-change-action="wizTermToggle" data-arg="${esc(res)}" />
-                    <span>${esc(it.label)}</span>
-                    <code style="font-size:11px;color:var(--muted);">${esc(res)}</code>
-                  </label>
-                  ${checked ? `<span style="display:flex;align-items:center;gap:6px;">
-                    ${renderStepCondTrigger(condKey, 'terminal')}
-                    ${renderExecModePill(condKey, it.default_mode || 'standing', 'terminal')}
-                  </span>` : ''}
-                </div>
-                ${checked ? renderStepCondChips(condKey, 'terminal') : ''}
-                ${checked ? renderStepCondDrawer(condKey, 'terminal') : ''}
-              </div>`;
-            }).join('')}
-          </div>
-        </div>
-      `).join('');
-    }
-
-    function wizTermToggle(resource, checked) {
-      if (checked) {
-        let found = null;
-        for (const grp of (wiz.termCatalog || [])) {
-          found = (grp.items || []).find(i => i.resource === resource);
-          if (found) break;
-        }
-        wiz.termSel[resource] = found || { label: resource.replace(/^infra\/cmd\//, '').replace(/\//g, ' '), resource, risk: 'medium', default_mode: 'require_human_approval', _custom: true };
-      } else {
-        delete wiz.termSel[resource];
-      }
-      renderTerminalCommands();
-    }
-
-    function wizAddCustomCmd() {
-      const inp = document.getElementById('wiz-custom-cmd');
-      if (!inp) return;
-      const raw = inp.value.trim().toLowerCase();
-      if (!raw) return;
-      const parts = raw.split(/\s+/).filter(Boolean).slice(0, 3);
-      if (!parts.every(p => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(p))) {
-        showBanner('Use simple command names like "make" or "cargo test".', 'warn');
-        return;
-      }
-      const resource = `infra/cmd/${parts.join('/')}`;
-      wiz.termSel[resource] = { label: parts.join(' '), resource, risk: 'medium', default_mode: 'require_human_approval', _custom: true };
-      inp.value = '';
-      renderTerminalCommands();
-    }
-
     // ── Step 5: review ──
     function collectWizardGrants() {
-      const groups = { mcp: [], templates: [], files: [], code: [], tables: [], terminal: [] };
+      const groups = { mcp: [], templates: [], files: [], code: [], tables: [] };
       const byId = Object.fromEntries(wiz.servers.map(s => [s.id, s]));
       for (const sid of Object.keys(wiz.wholeServer)) {
         const srv = byId[sid]; if (!srv) continue;
@@ -4049,21 +3952,6 @@
           _scope_note: scopeNote,
         });
       }
-      for (const it of Object.values(wiz.termSel || {})) {
-        const gkey = `grant::execute ${it.resource}`;
-        const stepConds = getStepCondsForKey(gkey);
-        groups.terminal.push({
-          action: 'execute',
-          resource: it.resource,
-          risk_level: it.risk || 'medium',
-          sensitivity: it.egress ? 'confidential' : 'internal',
-          egress: !!it.egress,
-          evidence: `terminal-cmd:${it.label}`,
-          reasoning: `Allow local command: ${it.label}`,
-          execution_mode: getExecMode(gkey, it.default_mode || 'standing'),
-          step_conditions: stepConds.length ? stepConds : undefined,
-        });
-      }
       const all = [];
       const seen = new Set();
       for (const g of [...groups.mcp, ...groups.templates, ...groups.files, ...groups.code, ...groups.tables]) {
@@ -4180,9 +4068,6 @@
       if (res.startsWith('table/')) {
         return `<strong>table</strong> &rarr; <code>${esc(res.slice(6))}</code> <span style="color:var(--muted);">(${esc(action)})</span>`;
       }
-      if (res.startsWith('infra/cmd/')) {
-        return `<strong>cmd</strong> &rarr; <code>${esc(res.slice(10).replace(/\//g, ' '))}</code>`;
-      }
       if (res.startsWith('code/github/')) {
         return `<strong>github</strong> &rarr; <code>${esc(res.slice(12))}</code> <span style="color:var(--muted);">(${esc(action)})</span>`;
       }
@@ -4256,7 +4141,7 @@
       );
       document.getElementById('wiz-review-agent').textContent = `agent:${wizAgentSlug()}`;
       document.getElementById('wiz-total-count').textContent = allCombined.length;
-      const labels = { mcp: 'MCP Connectors', templates: 'Templates', files: 'Files & Folders', code: 'Codebases', tables: 'Database Tables', terminal: 'Terminal & Git Commands', resumed: 'Resumed Drafts' };
+      const labels = { mcp: 'MCP Connectors', templates: 'Templates', files: 'Files & Folders', code: 'Codebases', tables: 'Database Tables', resumed: 'Resumed Drafts' };
       const buildTable = (list) => `<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:8px;">
         <thead>
           <tr style="border-bottom:1px solid var(--border);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:0.04em;">
@@ -4353,7 +4238,6 @@
         document.getElementById('wiz-code-enabled').classList.toggle('hidden', !scanRootConfigured);
         wizSetCodeMode(wiz.codeMode || 'local');
         if (scanRootConfigured) renderCodeWorkspaces();
-        wizLoadTerminalCommands();
       }
       if (wizStep === 5) {
         renderDurationStep();
@@ -4803,7 +4687,6 @@
       else if (act === 'wizDiscoverSchema') wizDiscoverSchema(btn.dataset.source, arg);
       else if (act === 'wizToggleTableNode') wizToggleTableNode(arg);
       else if (act === 'wizTableColPreset') wizTableColPreset(arg, btn.dataset.mode);
-      else if (act === 'wizAddCustomCmd') wizAddCustomCmd();
       else if (act === 'wizNav') wizNav(Number(arg));
       else if (act === 'stageOnboarding') stageOnboarding();
       else if (act === 'closeLineageModal') document.getElementById('lineage-modal').classList.add('hidden');
@@ -4861,7 +4744,6 @@
       else if (act === 'wizTableAccess') wizTableAccess(el.dataset.arg, el.value);
       else if (act === 'wizTableColToggle') wizTableColToggle(el.dataset.arg, el.dataset.col, el.checked);
       else if (act === 'wizCodeSel') wizCodeSel(el.dataset.arg, el.checked);
-      else if (act === 'wizTermToggle') wizTermToggle(el.dataset.arg, el.checked);
       else if (act === 'scopeChanged') scopeChanged(el.dataset.arg);
       else if (act === 'loadActivity') loadActivity();
       else if (act === 'wizToggleAgentDlp') wizToggleAgentDlp(el.dataset.arg, el.checked);

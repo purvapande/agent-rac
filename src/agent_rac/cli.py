@@ -669,7 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument(
         "--target",
         required=True,
-        choices=["postgres", "egress", "docker-mounts", "git-hooks"],
+        choices=["postgres", "egress", "docker-mounts"],
         help="Native enforcement target format.",
     )
     p_comp.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
@@ -690,16 +690,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--max-ttl", type=int, default=None, help="Maximum allowed signed grant TTL in seconds.")
     p_comp.add_argument("--revocation-watermark", default=None, help="External revocation watermark file path.")
     p_comp.set_defaults(func=_cmd_compile)
-
-    p_exec = subparsers.add_parser(
-        "exec",
-        help="Check a local terminal/Git command against Agent RAC and run it only if allowed.",
-    )
-    p_exec.add_argument("--agent", required=True, help="Agent identifier.")
-    p_exec.add_argument("--store", default=None, help="Path to embedded Oxigraph store.")
-    p_exec.add_argument("--run-id", default=None, help="Optional active run_id for step conditions & recording.")
-    p_exec.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --).")
-    p_exec.set_defaults(func=_cmd_exec)
 
     p_doc = subparsers.add_parser(
         "doctor",
@@ -806,22 +796,6 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .compiler import compile_policy
-    from .shell_guard import compile_git_hooks
-
-    if args.target == "git-hooks":
-        hooks = compile_git_hooks(args.agent, store_path=args.store)
-        if args.out:
-            out_dir = Path(args.out)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            for name, content in hooks.items():
-                p = out_dir / name
-                p.write_text(content, encoding="utf-8")
-                p.chmod(0o755)
-            print(f"Wrote executable Git hooks ({', '.join(hooks)}) -> {out_dir}")
-        else:
-            for name, content in hooks.items():
-                sys.stdout.write(f"# === {name} ===\n{content}\n")
-        return 0
 
     try:
         graph = _open_graph(
@@ -852,45 +826,6 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(output)
     return 0
-
-
-def _cmd_exec(args: argparse.Namespace) -> int:
-    import shlex
-    import subprocess
-
-    from .shell_guard import check_shell_command
-
-    cmd_parts = list(args.command or [])
-    if cmd_parts and cmd_parts[0] == "--":
-        cmd_parts = cmd_parts[1:]
-    if not cmd_parts:
-        print("Error: supply a command after -- (e.g. rac exec --agent bot -- git status)", file=sys.stderr)
-        return 2
-    cmd_str = " ".join(shlex.quote(p) for p in cmd_parts) if len(cmd_parts) > 1 else cmd_parts[0]
-    agent_id = args.agent if args.agent.startswith("agent:") else f"agent:{args.agent}"
-    graph = _open_graph(args.store)
-    result = check_shell_command(graph, agent_id, cmd_str, run_id=args.run_id)
-    if result.decision == "deny":
-        print(f"DENY: {result.reason or result.failed_command}", file=sys.stderr)
-        return 1
-    if result.decision == "approval_required":
-        print(f"APPROVAL_REQUIRED: {result.reason or result.failed_command}", file=sys.stderr)
-        return 3
-    proc = subprocess.run(cmd_parts, check=False)
-    if args.run_id and result.commands:
-        outcome = "success" if proc.returncode == 0 else "error"
-        for c in result.commands:
-            try:
-                graph.activity.record_step(
-                    args.run_id,
-                    agent_id=agent_id,
-                    action="execute",
-                    resource=c.resource,
-                    outcome=outcome,
-                )
-            except Exception:
-                pass
-    return proc.returncode
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:

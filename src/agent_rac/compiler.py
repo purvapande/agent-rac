@@ -22,11 +22,12 @@ from typing import Any
 
 from .data_scope import DataScope, merge_columns
 from .grants import ExecutionMode, GrantNode, _ensure_utc, _normalize_subject
-from .hierarchy import resource_sensitivity
+from .hierarchy import is_permission_system_resource, resource_sensitivity
 from .netsafety import is_public_egress_host
 from .vocabulary import VOCABULARY, ActionTier, SensitivityLevel, normalize_action
 
-_SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_$]*$")
+# M-2: Disallow '$' so '$$' can never break out of PostgreSQL DO $$ ... $$ blocks.
+_SAFE_SQL_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _SAFE_MOUNT_REL_RE = re.compile(r"^[a-zA-Z0-9_./-]+$")
 _VALID_HOSTNAME_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
@@ -137,6 +138,10 @@ def _active_verified_grants(
         # C1: Never compile require_human_approval grants into standing executor privileges
         if g.execution_mode != ExecutionMode.STANDING:
             continue
+        # M-2: Never widen grants with runtime param_constraints or step_conditions into
+        # unconstrained native executor rules.
+        if getattr(g, "param_constraints", None) or getattr(g, "step_conditions", None):
+            continue
         if grant_refusal(g, policy, t) is not None:
             continue
         out.append(g)
@@ -144,6 +149,8 @@ def _active_verified_grants(
 
 
 def _is_audit_table(table_name: str) -> bool:
+    if is_permission_system_resource(f"table/{table_name}"):
+        return True
     return "auditlog" in re.sub(r"[^a-z0-9]", "", table_name.lower())
 
 
@@ -402,6 +409,14 @@ def _refuse_if_sensitive(root: Path, rel: str) -> None:
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         here = Path(dirpath).relative_to(root).as_posix()
         for name in (*dirnames, *filenames):
+            entry = Path(dirpath) / name
+            if entry.is_symlink():
+                try:
+                    target = entry.resolve()
+                    target.relative_to(root)
+                except (OSError, ValueError):
+                    msg = f"Refusing to mount directory 'code/{rel}': nested symlink 'code/{here}/{name}' escapes workspace root."
+                    raise ValueError(msg)
             if resource_sensitivity(f"code/{here}/{name}").rank >= restricted:
                 msg = (
                     f"Refusing to mount directory 'code/{rel}': it contains sensitive path "
@@ -421,7 +436,12 @@ def compile_docker_mounts(
     """Compile active approved standing ``code/*`` grants into safe Docker ``--mount`` bind flags."""
     root = Path(workspace_root).resolve()
     c_root = container_root.rstrip("/")
-    if not _SAFE_MOUNT_REL_RE.match(c_root) or "," in c_root:
+    if (
+        not c_root.startswith("/")
+        or not _SAFE_MOUNT_REL_RE.match(c_root)
+        or "," in c_root
+        or any(seg == ".." for seg in c_root.split("/"))
+    ):
         msg = f"Unsafe container_root for Docker mounts: {container_root!r}"
         raise ValueError(msg)
     if not _SAFE_MOUNT_REL_RE.match(str(root)) or "," in str(root):

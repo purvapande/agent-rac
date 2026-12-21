@@ -144,24 +144,72 @@ def serve_graph_inspector(
     port: int = 8799,
     open_browser: bool = True,
 ) -> int:
-    """Start the localhost-only read-only RDF Graph Inspector server."""
+    """Start the localhost-only read-only RDF Graph Inspector server (M-1 hardened)."""
+    import hmac
+    import secrets
+
+    from ..hierarchy import register_permission_system_host
+
     resolved = Path(store_path).expanduser().resolve()
     if not resolved.exists():
         raise FileNotFoundError(f"Permission store not found: {resolved}")
+
+    register_permission_system_host(f"127.0.0.1:{port}")
+    session_token = secrets.token_urlsafe(32)
+    allowed_hosts = frozenset(
+        {
+            f"127.0.0.1:{port}",
+            f"localhost:{port}",
+            f"[::1]:{port}",
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+        }
+    )
 
     class _InspectorHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _check_loopback_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"Invalid Host header"}')
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and not origin.startswith(
+                (f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}")
+            ):
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"Cross-origin request blocked"}')
+                return False
+            return True
+
         def do_GET(self) -> None:
+            if not self._check_loopback_host():
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/api/graph":
+                provided = (self.headers.get("X-RAC-Inspector-Token") or "").strip()
+                if not provided or not hmac.compare_digest(provided, session_token):
+                    self.send_response(HTTPStatus.UNAUTHORIZED)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"Missing or invalid inspector token"}')
+                    return
                 qs = parse_qs(parsed.query)
                 gf = (qs.get("graph") or [None])[0]
                 try:
                     payload = json.dumps(read_rdf_snapshot(resolved, gf)).encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
@@ -174,9 +222,23 @@ def serve_graph_inspector(
                     self.wfile.write(err)
                 return
 
-            body = _STATIC_HTML.read_bytes()
+            nonce = secrets.token_urlsafe(18)
+            html = _STATIC_HTML.read_text(encoding="utf-8")
+            html = html.replace("<script>", f'<script nonce="{nonce}">', 1)
+            html = html.replace(
+                "</head>",
+                f'<meta name="rac-inspector-token" content="{session_token}"></head>',
+                1,
+            )
+            body = html.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header(
+                "Content-Security-Policy",
+                f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

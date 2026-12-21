@@ -1095,8 +1095,17 @@ def is_permission_system_resource(
     if low == "permissions" or low.startswith("permissions/"):
         return True
     head, _, rest = low.partition("/")
-    if head in _URL_HEADS and _is_permission_system_host(rest.split("/", 1)[0]):
-        return True
+    if head in _URL_HEADS:
+        # M-7: Strip optional scheme (api/http://localhost:8787) and userinfo
+        # (api/user@localhost:8787) before checking the host against protected UI hosts.
+        host_candidate = rest
+        if "://" in host_candidate:
+            host_candidate = host_candidate.split("://", 1)[1]
+        host_candidate = host_candidate.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if "@" in host_candidate:
+            host_candidate = host_candidate.rsplit("@", 1)[1]
+        if _is_permission_system_host(host_candidate):
+            return True
     for prefix in protected_paths:
         p = normalize_for_matching(prefix).strip().rstrip("/")
         if p and (low == p or low.startswith(p + "/")):
@@ -1445,13 +1454,9 @@ def can_inherit_from_parent(
 
         if child_tool_mode is not None:
             mode = child_tool_mode.strip().lower()
-            if tier == ActionTier.EXECUTE:
-                allowed_modes = (
-                    {"read", "write", "read-write", "delete", "admin"}
-                    if is_explicit_wildcard
-                    else {"read", "write", "read-write", "delete"}
-                )
-            elif tier == ActionTier.WRITE:
+            # M-7: Keep MCP tool-mode inheritance monotonic with the action lattice
+            # (EXECUTE < WRITE < DELETE < ADMIN).
+            if tier in (ActionTier.EXECUTE, ActionTier.WRITE):
                 allowed_modes = {"read", "write", "read-write"}
             elif tier == ActionTier.DELETE:
                 allowed_modes = {"read", "write", "read-write", "delete"}

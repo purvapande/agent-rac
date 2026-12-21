@@ -376,10 +376,22 @@ class PermissionGraph:
                     if path.is_dir():
                         self._watermark_fail(f"watermark path is a directory: {path}")
                         return
+                    import tempfile
+
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = path.with_name(f"{path.name}.tmp")
-                    tmp.write_text(str(seq), encoding="utf-8")
-                    tmp.replace(path)
+                    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(str(seq))
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.replace(tmp_name, path)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
                 except OSError as exc:
                     self._watermark_fail(f"cannot write watermark file {path}: {exc}")
 

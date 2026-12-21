@@ -585,7 +585,9 @@ def hydrate_step_conditions(
     if grant_ids is not None:
         if not grant_ids:
             return {}
-        iris = " ".join(f"<{_BASE}/grant/{gid}>" for gid in grant_ids)
+        from .iri import sparql_iri
+
+        iris = " ".join(sparql_iri(f"{_BASE}/grant/{gid}") for gid in grant_ids)
         values_clause = f"VALUES ?g {{ {iris} }}"
 
     query = f"""
@@ -937,13 +939,16 @@ def evaluate_step_conditions_sparql(
     # Single generic SPARQL superposition query across BOTH named graphs:
     # joins the grant's StepCondition nodes in <permissions> with all ActivityStep
     # nodes (and any extracted result fields) in <run/{run_id}>.
+    from .iri import sparql_iri
+
+    grant_term = sparql_iri(f"{_BASE}/grant/{grant_id}")
     p_grant_subject = f"{_GP}/subject"
     query = f"""
     SELECT ?grantSubj ?cIdx ?kind ?step ?seq ?stepAgent ?stepAct ?stepRes ?stepSens ?stepOut ?resKey ?resVal
     WHERE {{
       GRAPH <{GRAPH_IRI}> {{
-        <{_BASE}/grant/{grant_id}> <{P_STEP_CONDITION}> ?c .
-        OPTIONAL {{ <{_BASE}/grant/{grant_id}> <{p_grant_subject}> ?grantSubj }}
+        {grant_term} <{P_STEP_CONDITION}> ?c .
+        OPTIONAL {{ {grant_term} <{p_grant_subject}> ?grantSubj }}
         ?c <{P_SC_KIND}> ?kind .
         OPTIONAL {{ ?c <{P_SC_INDEX}> ?cIdx }}
       }}
@@ -998,12 +1003,14 @@ def evaluate_step_conditions_sparql(
 
     def _step_matches_base(step: dict[str, Any], cond: StepCondition) -> bool:
         if cond.source_agent is not None:
-            expected_agent = (
-                (grant_subject or "").lower()
-                if cond.source_agent == "self"
-                else cond.source_agent.lower()
-            )
-            if expected_agent and step.get("agent") != expected_agent:
+            if cond.source_agent == "self":
+                expected_agent = (grant_subject or "").lower()
+                if not expected_agent:
+                    # H-9: Fail closed if grant_subject is unbound for source_agent="self".
+                    return False
+            else:
+                expected_agent = cond.source_agent.lower()
+            if step.get("agent") != expected_agent:
                 return False
         if cond.outcome is not None and step["outcome"] != cond.outcome:
             return False
@@ -1119,6 +1126,9 @@ class RunActivityStore:
         )
         self._default_ttl_seconds = default_ttl_seconds
         self._default_max_steps = default_max_steps
+        import threading
+
+        self._approval_lock = threading.RLock()
 
     def _write_run_meta(self, meta: RunMeta) -> None:
         m_iri = _run_meta_iri(meta.run_id)
@@ -1322,9 +1332,9 @@ class RunActivityStore:
 
         norm_act = normalize_action(action).value
         if sensitivity is None:
-            from .vocabulary import VOCABULARY
+            from .hierarchy import resource_sensitivity
 
-            sens_str = VOCABULARY.classify_resource(resource).default_sensitivity.value
+            sens_str = resource_sensitivity(resource).value
         elif isinstance(sensitivity, SensitivityLevel):
             sens_str = sensitivity.value
         else:
@@ -1543,61 +1553,64 @@ class RunActivityStore:
         at: datetime | None = None,
     ) -> ActivityStep:
         """Record human approval or denial for a paused runtime step in the run activity graph."""
-        if not approver_id or not str(approver_id).startswith("human:"):
-            raise ValueError(f"Runtime approvals require a human: approver_id (got {approver_id!r})")
+        from .invariants import _is_valid_human_approver
+
+        if not approver_id or not _is_valid_human_approver(str(approver_id)):
+            raise ValueError(f"Runtime approvals require a valid human: approver_id (got {approver_id!r})")
         rid = validate_run_id(run_id)
         sid = validate_run_id(step_id)
-        steps = self.get_run_steps(rid)
-        target = next((s for s in steps if s.step_id == sid), None)
-        if target is None:
-            raise LookupError(f"Step {sid!r} not found in run {rid!r}")
-        if target.outcome != "approval_required":
-            raise ValueError(f"Step {sid!r} is not awaiting approval (outcome={target.outcome!r})")
-        if target.approval_decision is not None:
-            raise ValueError(f"Step {sid!r} was already resolved as {target.approval_decision!r}")
+        with self._approval_lock:
+            steps = self.get_run_steps(rid)
+            target = next((s for s in steps if s.step_id == sid), None)
+            if target is None:
+                raise LookupError(f"Step {sid!r} not found in run {rid!r}")
+            if target.outcome != "approval_required":
+                raise ValueError(f"Step {sid!r} is not awaiting approval (outcome={target.outcome!r})")
+            if target.approval_decision is not None:
+                raise ValueError(f"Step {sid!r} was already resolved as {target.approval_decision!r}")
 
-        ts = _ensure_utc(at or _utcnow())
-        rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
-        t_node = pyoxigraph.NamedNode(_step_iri(rid, sid))
-        for q in (
-            pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVAL_DECISION), _lit(decision), rg_node),
-            pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVED_BY), _lit(approver_id), rg_node),
-            pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVED_AT), _dt_lit(ts), rg_node),
-        ):
-            self._store.add(q)
+            ts = _ensure_utc(at or _utcnow())
+            rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
+            t_node = pyoxigraph.NamedNode(_step_iri(rid, sid))
+            for q in (
+                pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVAL_DECISION), _lit(decision), rg_node),
+                pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVED_BY), _lit(approver_id), rg_node),
+                pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVED_AT), _dt_lit(ts), rg_node),
+            ):
+                self._store.add(q)
 
-        # Append an explicit chronological resolution step in the run activity graph
-        res_step = self.record_step(
-            rid,
-            agent_id=target.agent_id,
-            action=target.action,
-            resource=target.resource,
-            outcome="approved" if decision == "approved" else "denied",
-            sensitivity=target.sensitivity,
-            decision_id=target.decision_id,
-            parent_step_id=sid,
-            timestamp=ts,
-        )
-        r_node = pyoxigraph.NamedNode(_step_iri(rid, res_step.step_id))
-        for q in (
-            pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVED_BY), _lit(approver_id), rg_node),
-            pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVED_AT), _dt_lit(ts), rg_node),
-            pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVAL_DECISION), _lit(decision), rg_node),
-        ):
-            self._store.add(q)
+            # Append an explicit chronological resolution step in the run activity graph
+            res_step = self.record_step(
+                rid,
+                agent_id=target.agent_id,
+                action=target.action,
+                resource=target.resource,
+                outcome="approved" if decision == "approved" else "denied",
+                sensitivity=target.sensitivity,
+                decision_id=target.decision_id,
+                parent_step_id=sid,
+                timestamp=ts,
+            )
+            r_node = pyoxigraph.NamedNode(_step_iri(rid, res_step.step_id))
+            for q in (
+                pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVED_BY), _lit(approver_id), rg_node),
+                pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVED_AT), _dt_lit(ts), rg_node),
+                pyoxigraph.Quad(r_node, pyoxigraph.NamedNode(P_ACT_APPROVAL_DECISION), _lit(decision), rg_node),
+            ):
+                self._store.add(q)
 
-        # Resume run if no other pending approval steps remain in this run
-        still_waiting = any(
-            s.step_id != sid and s.outcome == "approval_required" and s.approval_decision is None
-            for s in steps
-        )
-        if not still_waiting:
-            self.set_run_status(rid, "active")
+            # Resume run if no other pending approval steps remain in this run
+            still_waiting = any(
+                s.step_id != sid and s.outcome == "approval_required" and s.approval_decision is None
+                for s in steps
+            )
+            if not still_waiting:
+                self.set_run_status(rid, "active")
 
-        res_step.approved_by = approver_id
-        res_step.approved_at = ts
-        res_step.approval_decision = decision
-        return res_step
+            res_step.approved_by = approver_id
+            res_step.approved_at = ts
+            res_step.approval_decision = decision
+            return res_step
 
     def consume_one_time_approval(
         self,
@@ -1606,36 +1619,46 @@ class RunActivityStore:
         agent_id: str,
         action: str,
         resource: str,
+        arguments: dict[str, Any] | None = None,
         at: datetime | None = None,
     ) -> ActivityStep | None:
-        """Consume a matching unconsumed one-time human approval in *run_id* (non-replayable)."""
+        """Atomically consume a matching unconsumed one-time human approval in *run_id*.
+
+        H-9: Serialized with ``_approval_lock`` to prevent concurrent TOCTOU replay,
+        and binds runtime ``arguments`` against the arguments approved by the human.
+        """
         rid = validate_run_id(run_id)
         norm_act = normalize_action(action).value
         norm_agent = agent_id.lower()
-        steps = self.get_run_steps(rid)
-        for step in steps:
-            if (
-                step.outcome == "approval_required"
-                and step.approval_decision == "approved"
-                and step.approval_consumed_at is None
-                and step.agent_id.lower() == norm_agent
-                and step.action == norm_act
-                and step.resource == resource
-            ):
-                ts = _ensure_utc(at or _utcnow())
-                rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
-                s_node = pyoxigraph.NamedNode(_step_iri(rid, step.step_id))
-                self._store.add(
-                    pyoxigraph.Quad(
-                        s_node,
-                        pyoxigraph.NamedNode(P_ACT_APPROVAL_CONSUMED_AT),
-                        _dt_lit(ts),
-                        rg_node,
+        req_args = {str(k): str(v) for k, v in (arguments or {}).items()}
+        with self._approval_lock:
+            steps = self.get_run_steps(rid)
+            for step in steps:
+                if (
+                    step.outcome == "approval_required"
+                    and step.approval_decision == "approved"
+                    and step.approval_consumed_at is None
+                    and step.agent_id.lower() == norm_agent
+                    and step.action == norm_act
+                    and step.resource == resource
+                ):
+                    approved_args = {str(k): str(v) for k, v in (step.result_fields or {}).items()}
+                    if approved_args != req_args:
+                        continue
+                    ts = _ensure_utc(at or _utcnow())
+                    rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
+                    s_node = pyoxigraph.NamedNode(_step_iri(rid, step.step_id))
+                    self._store.add(
+                        pyoxigraph.Quad(
+                            s_node,
+                            pyoxigraph.NamedNode(P_ACT_APPROVAL_CONSUMED_AT),
+                            _dt_lit(ts),
+                            rg_node,
+                        )
                     )
-                )
-                step.approval_consumed_at = ts
-                return step
-        return None
+                    step.approval_consumed_at = ts
+                    return step
+            return None
 
     def end_run(
         self,

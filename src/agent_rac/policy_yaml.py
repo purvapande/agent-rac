@@ -499,7 +499,7 @@ def parse_policy_yaml(
     yaml_str: str,
     *,
     source: str | None = None,
-    register_custom_categories: bool = True,
+    register_custom_categories: bool = False,
 ) -> PolicySpec:
     """Parse and validate a raw ``rac.yaml`` string into a ``PolicySpec``."""
     try:

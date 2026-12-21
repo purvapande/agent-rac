@@ -117,9 +117,15 @@
     }
     window.addEventListener('resize', resize);
 
+    function escHtml(s) {
+      return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
     async function loadData() {
       const qs = currentGraph !== 'ALL' ? `?graph=${encodeURIComponent(currentGraph)}` : '';
-      const res = await fetch('/api/graph' + qs);
+      const tokMeta = document.querySelector('meta[name="rac-inspector-token"]');
+      const headers = tokMeta ? { 'X-RAC-Inspector-Token': tokMeta.content } : {};
+      const res = await fetch('/api/graph' + qs, { headers });
       data = await res.json();
       document.getElementById('stats').textContent = `${data.nodes.length} nodes · ${data.edges.length} edges · ${data.total_quads} quads`;
       renderGraphPills();
@@ -132,7 +138,7 @@
       const totalNodes = data.named_graphs.reduce((a, b) => a + b.nodes, 0);
       const totalQuads = data.named_graphs.reduce((a, b) => a + b.quads, 0);
       const pills = [{ iri: 'ALL', label: 'All Named Graphs', nodes: totalNodes, quads: totalQuads }, ...data.named_graphs];
-      box.innerHTML = pills.map(g => `<span class="pill ${currentGraph === g.iri ? 'active' : ''}" data-g="${g.iri.replace(/"/g, '&quot;')}" title="${g.nodes} nodes (${g.quads} RDF quads)">${g.label} (${g.nodes})</span>`).join('');
+      box.innerHTML = pills.map(g => `<span class="pill ${currentGraph === g.iri ? 'active' : ''}" data-g="${escHtml(g.iri)}" title="${escHtml(g.nodes)} nodes (${escHtml(g.quads)} RDF quads)">${escHtml(g.label)} (${escHtml(g.nodes)})</span>`).join('');
       box.querySelectorAll('.pill').forEach(el => {
         el.onclick = () => { currentGraph = el.dataset.g; loadData(); };
       });

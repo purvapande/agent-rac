@@ -93,7 +93,7 @@ class SqlColumns(BaseModel):
     implicit: list[str] = []
 
 
-_NAMED_FROM_ITEMS = ("RangeSubselect", "RangeFunction", "RangeTableFunc", "JoinExpr")
+_NAMED_FROM_ITEMS = ("RangeSubselect", "RangeFunction", "RangeTableFunc")
 
 
 def sql_columns(raw: str) -> SqlColumns:
@@ -116,8 +116,19 @@ def sql_columns(raw: str) -> SqlColumns:
     implicit: list[str] = []
 
     def rv_name(rv: dict[str, Any]) -> str:
+        if isinstance(rv.get("catalogname"), str) and rv.get("catalogname"):
+            implicit.append("three-part catalog-qualified table names are not permitted under column scope")
         parts = [rv.get("schemaname"), rv.get("relname")]
         return ".".join(p.lower() for p in parts if isinstance(p, str) and p)
+
+    def merge_target(name: str, cols: list[str] | None) -> None:
+        if name not in targets:
+            targets[name] = None if cols is None else list(dict.fromkeys(cols))
+            return
+        if targets[name] is None or cols is None:
+            targets[name] = None
+            return
+        targets[name] = list(dict.fromkeys([*targets[name], *cols]))
 
     def add_rv(rv: dict[str, Any]) -> str:
         name = rv_name(rv)
@@ -159,12 +170,19 @@ def sql_columns(raw: str) -> SqlColumns:
                 alias = val.get("alias")
                 if isinstance(alias, dict) and alias.get("aliasname"):
                     other_names.add(str(alias["aliasname"]).lower())
-                if key == "JoinExpr":
-                    if val.get("isNatural"):
-                        implicit.append("a NATURAL JOIN compares every column the tables share")
-                    # JOIN ... USING (col) compares that column of both sides.
-                    for item in val.get("usingClause") or []:
-                        refs.append((None, str(item.get("String", {}).get("sval", "")).lower()))
+                walk(val)
+            elif key == "JoinExpr" and isinstance(val, dict):
+                alias = val.get("alias")
+                if isinstance(alias, dict) and alias.get("aliasname"):
+                    implicit.append("an aliased JOIN exposes joined table columns under an alias")
+                if val.get("isNatural"):
+                    implicit.append("a NATURAL JOIN compares every column the tables share")
+                # JOIN ... USING (col) compares that column of both sides.
+                for item in val.get("usingClause") or []:
+                    refs.append((None, str(item.get("String", {}).get("sval", "")).lower()))
+                walk(val)
+            elif key == "AlterTableStmt" and isinstance(val, dict):
+                implicit.append("ALTER TABLE is not permitted under a column-scoped grant")
                 walk(val)
             elif key == "IndexElem" and isinstance(val, dict):
                 # ON CONFLICT (col): the conflict test reads that column.
@@ -190,13 +208,13 @@ def sql_columns(raw: str) -> SqlColumns:
                             str(t.get("ResTarget", {}).get("name", "")).lower()
                             for t in occ.get("targetList") or []
                         ]
-                        targets[name] = (names + upd) if names else None
+                        merge_target(name, (names + upd) if names else None)
                     else:
                         names = [
                             str(t.get("ResTarget", {}).get("name", "")).lower()
                             for t in val.get("targetList") or []
                         ]
-                        targets[name] = names
+                        merge_target(name, names)
                 walk({k: v for k, v in val.items() if k != "relation"})
             else:
                 walk(val)
@@ -437,7 +455,8 @@ class ScopedSession:
         if row is None or bool(row[0]):
             raise self._refuse(dec, PRIVILEGED_CONNECTION, ADMIN_LOGIN_MESSAGE)
         for full in dict.fromkeys(canonical_table(ts.table, self.schema) for ts in dec.tables):
-            schema, _, table = full.rpartition(".")
+            parts = full.split(".")
+            schema, table = (parts[-2], parts[-1]) if len(parts) >= 2 else (self.schema, full)
             cur.execute(_OWNER_SQL, (schema, table))
             got = cur.fetchone()
             if got is not None and bool(got[0]):
