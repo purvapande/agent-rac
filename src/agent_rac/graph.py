@@ -1837,9 +1837,10 @@ class PermissionGraph:
                     yield meta
             finally:
                 cur = self.activity.get_run(meta.run_id)
-                if cur is not None:
-                    if not (keep_open_on_approval and cur.status == "awaiting_approval"):
-                        self.end_run(meta.run_id, archive_path=archive_path)
+                if cur is not None and not (
+                    keep_open_on_approval and cur.status == "awaiting_approval"
+                ):
+                    self.end_run(meta.run_id, archive_path=archive_path)
 
         return _ctx()
 

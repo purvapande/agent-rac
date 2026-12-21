@@ -1435,7 +1435,6 @@ def can_inherit_from_parent(
         )
 
     if child_cat == "mcp":
-        is_explicit_wildcard = parent_resource.strip().endswith("/*")
         if tier == ActionTier.PROPOSE:
             return (
                 False,

@@ -95,7 +95,7 @@ def coerce_param_constraints(raw: Any) -> list[ParamConstraint]:
         except ValueError as exc:
             raise ValueError(f"Invalid param_constraints JSON: {exc}") from exc
     if not isinstance(raw, list):
-        raise ValueError("param_constraints must be a list")
+        raise TypeError("param_constraints must be a list")
     if len(raw) > _MAX_CONSTRAINTS:
         raise ValueError(f"At most {_MAX_CONSTRAINTS} parameter constraints are allowed per grant")
     out: list[ParamConstraint] = []
@@ -105,7 +105,7 @@ def coerce_param_constraints(raw: Any) -> list[ParamConstraint]:
         elif isinstance(item, dict):
             out.append(ParamConstraint.model_validate(item))
         else:
-            raise ValueError("Each parameter constraint must be an object with param, op, value")
+            raise TypeError("Each parameter constraint must be an object with param, op, value")
     return out
 
 

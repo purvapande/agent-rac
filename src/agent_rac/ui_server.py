@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -47,6 +48,8 @@ from .onboarding import (
     load_sample_billing_agent,
     scan_mapped_directories,
 )
+
+logger = logging.getLogger(__name__)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 _INDEX_HTML = _STATIC_DIR / "index.html"
@@ -889,8 +892,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     {"detail": _STORE_UNAVAILABLE_DETAIL, "code": "store_unavailable"},
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 )
-            except Exception:  # noqa: BLE001  # pragma: no cover - defensive fallback
-                logger.exception("Unhandled error in POST %s", path)
+            except Exception:  # pragma: no cover - defensive fallback
+                logger.exception("Unhandled error in GET %s", path)
                 self._send_json(
                     {"detail": "Internal server error", "code": "internal_error"},
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1222,6 +1225,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/onboarding/github/repos":
                     import shutil
                     import subprocess
+
                     import httpx
 
                     explicit_tok = str(body.get("token") or "").strip()
@@ -1321,6 +1325,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     import re as _re
                     import shutil
                     import subprocess
+
                     import httpx
 
                     raw_repo = str(body.get("repo") or "").strip().removesuffix(".git").rstrip("/")
@@ -1400,6 +1405,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     import re as _re
                     import shutil
                     import subprocess
+
                     import httpx
 
                     from .schema_discovery import (
@@ -1917,8 +1923,8 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             signer=state.approval_signer,
                             acknowledge_recommendation=acknowledged,
                             data_scope=_scope_from_body(body),
-                            param_constraints=body["param_constraints"] if "param_constraints" in body else None,
-                            step_conditions=body["step_conditions"] if "step_conditions" in body else None,
+                            param_constraints=body.get("param_constraints"),
+                            step_conditions=body.get("step_conditions"),
                         )
                         self._send_json(_serialize_grant(node))
                         return
@@ -1985,7 +1991,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     {"detail": _STORE_UNAVAILABLE_DETAIL, "code": "store_unavailable"},
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 )
-            except Exception:  # noqa: BLE001  # pragma: no cover - defensive fallback
+            except Exception:  # pragma: no cover - defensive fallback
                 logger.exception("Unhandled error in POST %s", path)
                 self._send_json(
                     {"detail": "Internal server error", "code": "internal_error"},

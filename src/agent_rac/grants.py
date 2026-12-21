@@ -79,7 +79,7 @@ def _resource_node_iri(resource: str) -> str:
     registered directory node instead of creating a duplicate ``%2A`` node.
     """
     base = resource
-    while base.endswith("/**") or base.endswith("/*"):
+    while base.endswith(("/**", "/*")):
         base = base.rsplit("/", 1)[0]
     key = _url_quote(base, safe="/:@-._~")
     return f"{_BASE}/resource/{key}"
@@ -2705,7 +2705,7 @@ class GrantStore:
         graph = self._graph
         if graph._revocation_watermark_path is None:
             return False, {}
-        wm_ok, file_val, file_present = graph._current_watermark_state()
+        wm_ok, file_val, _file_present = graph._current_watermark_state()
         if not wm_ok:
             return False, {}
         proc_seq = type(graph)._process_revocation_seq.get(graph._process_seq_key(), 0)
@@ -2832,7 +2832,9 @@ class GrantStore:
                     if str(prof.get("data_leak_protection") or "").lower() == "true":
                         eff_rt_overrides.add("dynamic-no-lethal-trifecta")
                 except Exception:
-                    pass
+                    logger.debug(
+                        "Skipping agent profile lookup for %r", norm_subject, exc_info=True
+                    )
             ok_rt, rt_violation = RUNTIME_INVARIANTS.evaluate(
                 self._store,
                 run_id=run_id,

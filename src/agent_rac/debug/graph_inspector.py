@@ -168,7 +168,7 @@ def serve_graph_inspector(
     )
 
     class _InspectorHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _check_loopback_host(self) -> bool:

@@ -65,7 +65,9 @@ _CODE_PARAM_NAMES = frozenset({"code", "script", "javascript", "js"})
 _CRUD_DESC_RE = re.compile(
     r"\b(?:read|create|update|delete|GET|POST|PUT|PATCH|DELETE|SELECT|INSERT|UPDATE)\b"
 )
-_SQL_DESC_RE = re.compile(r"\b(?:sql|postgres|postgresql|mysql|sqlite|database|select|insert)\b", re.I)
+_SQL_DESC_RE = re.compile(
+    r"\b(?:sql|postgres|postgresql|mysql|sqlite|database|select|insert)\b", re.IGNORECASE
+)
 
 
 def _map_token(raw: str) -> Operation | None:
@@ -84,7 +86,7 @@ def _map_token(raw: str) -> Operation | None:
         ("delete", "delete"),
         ("remove", "delete"),
     ):
-        if cleaned.startswith(prefix + "_") or cleaned.startswith(prefix + "-"):
+        if cleaned.startswith((prefix + "_", prefix + "-")):
             return op
     return None
 

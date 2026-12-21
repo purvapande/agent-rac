@@ -18,9 +18,9 @@ from agent_rac.access_check import (
 from agent_rac.column_scope import check_scoped_request
 from agent_rac.data_scope import DataScope
 from agent_rac.grants import (
+    _REVOCATION_LIST_IRI,
     P_PARAM_CONSTRAINTS,
     P_REVOCATION_LIST_JSON,
-    _REVOCATION_LIST_IRI,
     _grant_iri,
 )
 from agent_rac.invariants import GRAPH_IRI
@@ -30,7 +30,6 @@ from agent_rac.mcp_proxy import McpPolicyProxy
 from agent_rac.param_constraints import ParamConstraint, evaluate_param_constraints
 from agent_rac.relations import Relation
 from agent_rac.signing import Ed25519Signer, SignedRevocationList, generate_approver_keypair
-
 
 # ── P0: C-3 SPARQL / IRI Injection ─────────────────────────────────────────
 
@@ -418,7 +417,7 @@ def test_m2_compiler_sql_ident_param_constraints_and_container_root(tmp_path: Pa
 
 
 def test_h10_invariants_reserved_categories_sensitivity_and_transitive_groups(tmp_path: Path) -> None:
-    from agent_rac.invariants import PermissionInvariantViolation, _BASE
+    from agent_rac.invariants import _BASE, PermissionInvariantViolation
     from agent_rac.vocabulary import VOCABULARY
 
     for reserved in ("rac", "schema", "permissions"):

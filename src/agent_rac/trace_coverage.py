@@ -831,12 +831,12 @@ def reconcile_trace_with_archived_run(
             if st.seq in used_step_seqs:
                 continue
             st_ts = st.timestamp if st.timestamp.tzinfo else st.timestamp.replace(tzinfo=UTC)
-            if (sp_start - skew) <= st_ts <= (sp_end + skew):
-                if sp.tool_name.lower() in st.resource.lower() or st.resource.lower().endswith(
-                    f"/{sp.tool_name.lower()}"
-                ):
-                    best_step = st
-                    break
+            if (sp_start - skew) <= st_ts <= (sp_end + skew) and (
+                sp.tool_name.lower() in st.resource.lower()
+                or st.resource.lower().endswith(f"/{sp.tool_name.lower()}")
+            ):
+                best_step = st
+                break
         if best_step is None:
             for st in steps:
                 if st.seq in used_step_seqs:
@@ -859,7 +859,7 @@ def reconcile_trace_with_archived_run(
                 after_seq = st.seq
             elif before_seq is None:
                 before_seq = st.seq
-        obs_res = list(_resources_in_arguments(sp.arguments)) if sp.arguments else []
+        obs_res = sorted(_span_resources(sp)) if sp.arguments else []
         gaps.append(
             UnguardedSequenceGap(
                 tool_name=sp.tool_name,
