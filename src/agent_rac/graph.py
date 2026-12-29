@@ -227,7 +227,27 @@ class PermissionGraph:
         decision_spool_path: str | Path | None = None,
         decision_log: Any = None,
         store: SparqlStore | None = None,
+        tenant_id: str | None = None,
+        tenant_namespace: Any = None,
     ) -> None:
+        from .tenancy import TenantNamespace
+
+        if (
+            tenant_namespace is not None
+            and tenant_id is not None
+            and tenant_namespace.tenant_id != tenant_id
+        ):
+            msg = (
+                f"Conflicting tenant_id={tenant_id!r} and "
+                f"tenant_namespace.tenant_id={tenant_namespace.tenant_id!r}"
+            )
+            raise ValueError(msg)
+        if tenant_namespace is not None:
+            self._tenant_namespace: TenantNamespace | None = tenant_namespace
+        elif tenant_id is not None:
+            self._tenant_namespace = TenantNamespace(tenant_id=tenant_id, base_iri=_BASE)
+        else:
+            self._tenant_namespace = None
         self._explicit_store = store
         self._decision_log_path_arg = decision_log_path
         self._decision_spool_path_arg = decision_spool_path
@@ -359,10 +379,11 @@ class PermissionGraph:
         return True, val, present
 
     def _process_seq_key(self) -> str:
+        t_part = f"|tenant:{self._tenant_namespace.tenant_id}" if self._tenant_namespace else ""
         try:
-            return f"{self._store_cache_key()[0]}|{self.store_id}"
+            return f"{self._store_cache_key()[0]}{t_part}|{self.store_id}"
         except Exception:  # noqa: BLE001
-            return self._store_cache_key()[0]
+            return f"{self._store_cache_key()[0]}{t_part}"
 
     def _update_revocation_watermark(self, seq: int) -> None:
         key = self._process_seq_key()
@@ -486,9 +507,29 @@ class PermissionGraph:
         resolved = Path(path_str).resolve()
         return f"path:{resolved}", None, resolved
 
+    @property
+    def tenant_id(self) -> str | None:
+        return self._tenant_namespace.tenant_id if self._tenant_namespace is not None else None
+
+    @property
+    def tenant_namespace(self) -> Any:
+        return self._tenant_namespace
+
+    def _wrap_tenant_store(self, raw_store: SparqlStore) -> SparqlStore:
+        if self._tenant_namespace is None:
+            return raw_store
+        from .tenancy import TenantScopedSparqlStore
+
+        if (
+            isinstance(raw_store, TenantScopedSparqlStore)
+            and raw_store.namespace == self._tenant_namespace
+        ):
+            return raw_store
+        return TenantScopedSparqlStore(raw_store, self._tenant_namespace)
+
     def _ensure_store(self) -> SparqlStore:
         if self._explicit_store is not None:
-            return self._explicit_store
+            return self._wrap_tenant_store(self._explicit_store)
         # Backward compatibility: if a test fixture reset PermissionGraph._store = None, clear the cache
         if PermissionGraph._store is None and PermissionGraph._stores_by_key:
             PermissionGraph._stores_by_key.clear()
@@ -496,7 +537,7 @@ class PermissionGraph:
         cached = PermissionGraph._stores_by_key.get(key)
         if cached is not None:
             PermissionGraph._store = cached
-            return cached
+            return self._wrap_tenant_store(cached)
         # Keep open store cache bounded so RocksDB does not exhaust open file descriptors
         while len(PermissionGraph._stores_by_key) >= 8:
             oldest_key = next(iter(PermissionGraph._stores_by_key))
@@ -509,30 +550,31 @@ class PermissionGraph:
             http_store = HttpSparqlStore(store_url)
             PermissionGraph._stores_by_key[key] = http_store
             PermissionGraph._store = http_store
-            return http_store
+            return self._wrap_tenant_store(http_store)
         assert resolved_path is not None
         resolved_path.mkdir(parents=True, exist_ok=True)
         store = pyoxigraph.Store(path=str(resolved_path))
-        graph = pyoxigraph.NamedNode(GRAPH_IRI)
-        has_data = _named_graph_triple_count(store) > 0
-        ttl_path = Path(__file__).resolve().parent / "initial_graph.ttl"
-        if not has_data and ttl_path.is_file():
-            data = ttl_path.read_text(encoding="utf-8")
-            if _BASE != "urn:agent-rac":
-                data = data.replace("urn:agent-rac", _BASE)
-            for triple in pyoxigraph.parse(data, format=pyoxigraph.RdfFormat.TURTLE):
-                store.add(
-                    pyoxigraph.Quad(
-                        triple.subject,
-                        triple.predicate,
-                        triple.object,
-                        graph,
-                    ),
-                )
-            logger.info("Loaded initial permission graph from %s", ttl_path)
+        if self._tenant_namespace is None:
+            graph = pyoxigraph.NamedNode(GRAPH_IRI)
+            has_data = _named_graph_triple_count(store) > 0
+            ttl_path = Path(__file__).resolve().parent / "initial_graph.ttl"
+            if not has_data and ttl_path.is_file():
+                data = ttl_path.read_text(encoding="utf-8")
+                if _BASE != "urn:agent-rac":
+                    data = data.replace("urn:agent-rac", _BASE)
+                for triple in pyoxigraph.parse(data, format=pyoxigraph.RdfFormat.TURTLE):
+                    store.add(
+                        pyoxigraph.Quad(
+                            triple.subject,
+                            triple.predicate,
+                            triple.object,
+                            graph,
+                        ),
+                    )
+                logger.info("Loaded initial permission graph from %s", ttl_path)
         PermissionGraph._stores_by_key[key] = store
         PermissionGraph._store = store
-        return store
+        return self._wrap_tenant_store(store)
 
     @classmethod
     def reset_store_for_tests(cls) -> None:

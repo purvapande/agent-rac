@@ -479,7 +479,7 @@ def audit_store(store: pyoxigraph.Store) -> list[ShapeViolation]:
     # 5. Activity runs & steps missing agentNode
     q_missing_run_node = f"""
     SELECT ?r ?ag WHERE {{
-      GRAPH ?gn {{
+      GRAPH <{_RUNS_INDEX_GRAPH}> {{
         ?r <{_RUN}/agent> ?ag .
         FILTER NOT EXISTS {{ ?r <{_RUN}/agentNode> ?an }}
       }}
@@ -498,26 +498,36 @@ def audit_store(store: pyoxigraph.Store) -> list[ShapeViolation]:
             )
         )
 
-    q_missing_step_node = f"""
-    SELECT ?st ?ag WHERE {{
-      GRAPH ?gn {{
-        ?st <{_ACT}/agent> ?ag .
-        FILTER NOT EXISTS {{ ?st <{_ACT}/agentNode> ?an }}
+    q_active_runs = f"""
+    SELECT ?rid WHERE {{
+      GRAPH <{_RUNS_INDEX_GRAPH}> {{
+        ?r <{_RUN}/runId> ?rid .
       }}
     }}
     """
-    for row in store.query(q_missing_step_node):
-        violations.append(
-            ShapeViolation(
-                shape_id="ActivityStepShape.agentNodeRequired",
-                severity="block",
-                category="audit",
-                operation="health_check",
-                focus_node=row["st"].value,
-                message="Activity step is missing canonical agentNode IRI link",
-                offending_value=row["ag"].value,
+    run_ids = [row["rid"].value for row in store.query(q_active_runs)]
+    for rid in run_ids:
+        run_graph_iri = f"{_BASE}/run/{rid}"
+        q_missing_step_node = f"""
+        SELECT ?st ?ag WHERE {{
+          GRAPH <{run_graph_iri}> {{
+            ?st <{_ACT}/agent> ?ag .
+            FILTER NOT EXISTS {{ ?st <{_ACT}/agentNode> ?an }}
+          }}
+        }}
+        """
+        for row in store.query(q_missing_step_node):
+            violations.append(
+                ShapeViolation(
+                    shape_id="ActivityStepShape.agentNodeRequired",
+                    severity="block",
+                    category="audit",
+                    operation="health_check",
+                    focus_node=row["st"].value,
+                    message="Activity step is missing canonical agentNode IRI link",
+                    offending_value=row["ag"].value,
+                )
             )
-        )
 
     # 6. Referential integrity warnings (advisory, never blocks writes)
     q_unused_agents = f"""

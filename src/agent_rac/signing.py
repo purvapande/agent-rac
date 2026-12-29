@@ -1,10 +1,14 @@
-"""Ed25519 asymmetric approval signing, signed revocation lists, and verification.
+"""Asymmetric approval signing (FIPS 204 ML-DSA & Ed25519), signed revocation lists, and snapshots.
 
 Enables cryptographic separation between the **human approval authority** (which
-holds the Ed25519 private signing key — e.g. passphrase-encrypted PEM, OS keychain,
-hardware key, or separate approver service) and the **enforcement runtime**
-(`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`), which only holds the
-corresponding **public key(s)**.
+holds the private signing key — e.g. Cloud KMS, passphrase-encrypted PEM, OS
+keychain, hardware key, or separate approver service) and the **enforcement
+runtime** (`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`,
+`RemotePermissionClient`), which only holds the corresponding **public key(s)**.
+
+Supported algorithms:
+- **FIPS 204 Post-Quantum ML-DSA:** ``ml-dsa-65`` (default), ``ml-dsa-44``, ``ml-dsa-87``
+- **Legacy Ed25519:** ``ed25519`` (retained for backwards compatibility with existing stores)
 
 When trusted approver public keys are configured:
 - Any unsigned grant, grant signed by an untrusted key, or grant tampered with
@@ -12,6 +16,8 @@ When trusted approver public keys are configured:
 - Revocations and supersedes update a **Signed Monotonic Revocation List**
   (`SignedRevocationList`) with a strictly increasing sequence number. Deleting
   revocation triples or rolling back the revocation list fails closed (`DENY`).
+- Short-TTL ``SignedPolicySnapshot`` bundles allow cloud-connected agents to
+  verify cached standing grants offline/locally and fail closed on expiry.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -33,8 +39,48 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from pydantic import BaseModel, Field
 
+try:
+    from cryptography.hazmat.primitives.asymmetric.mldsa import (
+        MLDSA44PrivateKey,
+        MLDSA44PublicKey,
+        MLDSA65PrivateKey,
+        MLDSA65PublicKey,
+        MLDSA87PrivateKey,
+        MLDSA87PublicKey,
+    )
+
+    HAS_MLDSA = True
+except ImportError:  # pragma: no cover - older cryptography without FIPS 204
+    MLDSA44PrivateKey = None  # type: ignore[assignment,misc]
+    MLDSA44PublicKey = None  # type: ignore[assignment,misc]
+    MLDSA65PrivateKey = None  # type: ignore[assignment,misc]
+    MLDSA65PublicKey = None  # type: ignore[assignment,misc]
+    MLDSA87PrivateKey = None  # type: ignore[assignment,misc]
+    MLDSA87PublicKey = None  # type: ignore[assignment,misc]
+    HAS_MLDSA = False
+
+DEFAULT_SIGNING_ALGORITHM = "ml-dsa-65" if HAS_MLDSA else "ed25519"
+SUPPORTED_ALGORITHMS = (
+    ("ml-dsa-65", "ml-dsa-44", "ml-dsa-87", "ed25519") if HAS_MLDSA else ("ed25519",)
+)
+
+ApproverPrivateKey = Any
+ApproverPublicKey = Any
+
+_PRIVATE_KEY_TYPES: tuple[type[Any], ...] = (
+    (Ed25519PrivateKey, MLDSA44PrivateKey, MLDSA65PrivateKey, MLDSA87PrivateKey)
+    if HAS_MLDSA
+    else (Ed25519PrivateKey,)
+)
+_PUBLIC_KEY_TYPES: tuple[type[Any], ...] = (
+    (Ed25519PublicKey, MLDSA44PublicKey, MLDSA65PublicKey, MLDSA87PublicKey)
+    if HAS_MLDSA
+    else (Ed25519PublicKey,)
+)
+
 _DOMAIN_PREFIX = b"agent-rac:approval:v1\n"
 _REVOCATION_DOMAIN_PREFIX = b"agent-rac:revocation-list:v1\n"
+_SNAPSHOT_DOMAIN_PREFIX = b"agent-rac:policy-snapshot:v1\n"
 
 ENV_TRUSTED_PUBKEYS = "AGENT_RAC_TRUSTED_APPROVER_PUBKEYS"
 ENV_REQUIRE_SIGNED = "AGENT_RAC_REQUIRE_SIGNED_APPROVALS"
@@ -59,26 +105,75 @@ def _iso_utc(dt: datetime | None) -> str | None:
     return dt.astimezone(UTC).isoformat()
 
 
-def public_key_id(pub: Ed25519PublicKey) -> str:
-    """Return a stable fingerprint ID ``ed25519:<16-hex>`` for *pub*."""
-    raw = pub.public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
-    return f"ed25519:{hashlib.sha256(raw).hexdigest()[:16]}"
+def key_algorithm(key: ApproverPrivateKey | ApproverPublicKey) -> str:
+    """Return canonical algorithm identifier for a supported key object."""
+    if isinstance(key, (Ed25519PrivateKey, Ed25519PublicKey)):
+        return "ed25519"
+    if HAS_MLDSA:
+        if isinstance(key, (MLDSA44PrivateKey, MLDSA44PublicKey)):
+            return "ml-dsa-44"
+        if isinstance(key, (MLDSA65PrivateKey, MLDSA65PublicKey)):
+            return "ml-dsa-65"
+        if isinstance(key, (MLDSA87PrivateKey, MLDSA87PublicKey)):
+            return "ml-dsa-87"
+    msg = f"Unsupported approver key type: {type(key).__name__}"
+    raise TypeError(msg)
+
+
+def public_key_id(pub: ApproverPublicKey) -> str:
+    """Return a stable algorithm-tagged fingerprint ID ``<alg>:<16-hex>`` for *pub*."""
+    alg = key_algorithm(pub)
+    if alg == "ed25519":
+        raw = pub.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    else:
+        raw = pub.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    return f"{alg}:{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
 def generate_approver_keypair(
     *,
+    algorithm: str = DEFAULT_SIGNING_ALGORITHM,
     passphrase: str | bytes | None = None,
 ) -> tuple[str, str, str]:
-    """Generate a new Ed25519 approver keypair ``(private_pem, public_pem, key_id)``.
+    """Generate a new approver keypair ``(private_pem, public_pem, key_id)``.
+
+    Defaults to post-quantum **FIPS 204 ML-DSA-65** (``ml-dsa-65``) when
+    supported by the installed ``cryptography`` library. Also supports
+    ``ml-dsa-44``, ``ml-dsa-87``, and legacy ``ed25519``.
 
     Pass *passphrase* to encrypt the private key PEM with BestAvailableEncryption
     so an agent running as the same OS user cannot use the key file without the
     human's passphrase.
     """
-    priv = Ed25519PrivateKey.generate()
+    alg = algorithm.strip().lower()
+    if alg == "ed25519":
+        priv: ApproverPrivateKey = Ed25519PrivateKey.generate()
+    elif alg in {"ml-dsa-44", "ml-dsa-65", "ml-dsa-87"}:
+        if not HAS_MLDSA:
+            msg = (
+                f"Algorithm {alg!r} (FIPS 204 ML-DSA) requires cryptography with "
+                "OpenSSL 3.5+ ML-DSA support."
+            )
+            raise RuntimeError(msg)
+        cls_map = {
+            "ml-dsa-44": MLDSA44PrivateKey,
+            "ml-dsa-65": MLDSA65PrivateKey,
+            "ml-dsa-87": MLDSA87PrivateKey,
+        }
+        priv = cls_map[alg].generate()
+    else:
+        msg = (
+            f"Unsupported signing algorithm {algorithm!r}. "
+            f"Supported: {', '.join(SUPPORTED_ALGORITHMS)}"
+        )
+        raise ValueError(msg)
+
     pub = priv.public_key()
     if passphrase is not None:
         pw_bytes = passphrase.encode("utf-8") if isinstance(passphrase, str) else passphrase
@@ -116,12 +211,12 @@ def is_encrypted_pem(source: str | bytes | Path) -> bool:
 
 
 def load_private_key(
-    source: str | bytes | Path | Ed25519PrivateKey,
+    source: str | bytes | Path | ApproverPrivateKey,
     *,
     passphrase: str | bytes | None = None,
-) -> Ed25519PrivateKey:
-    """Load an Ed25519 private key from a PEM string/bytes, file path, or key object."""
-    if isinstance(source, Ed25519PrivateKey):
+) -> ApproverPrivateKey:
+    """Load an ML-DSA or Ed25519 private key from a PEM string/bytes, file path, or key object."""
+    if isinstance(source, _PRIVATE_KEY_TYPES):
         return source
     if isinstance(source, Path):
         raw = source.read_bytes()
@@ -136,15 +231,15 @@ def load_private_key(
         else (bytes(passphrase) if passphrase is not None else None)
     )
     key = serialization.load_pem_private_key(raw, password=pw_bytes)
-    if not isinstance(key, Ed25519PrivateKey):
-        msg = f"Expected an Ed25519 private key, got {type(key).__name__}"
+    if not isinstance(key, _PRIVATE_KEY_TYPES):
+        msg = f"Expected an ML-DSA or Ed25519 private key, got {type(key).__name__}"
         raise TypeError(msg)
     return key
 
 
-def load_public_key(source: str | bytes | Path | Ed25519PublicKey) -> Ed25519PublicKey:
-    """Load an Ed25519 public key from a PEM string/bytes, file path, or key object."""
-    if isinstance(source, Ed25519PublicKey):
+def load_public_key(source: str | bytes | Path | ApproverPublicKey) -> ApproverPublicKey:
+    """Load an ML-DSA or Ed25519 public key from a PEM string/bytes, file path, or key object."""
+    if isinstance(source, _PUBLIC_KEY_TYPES):
         return source
     if isinstance(source, Path):
         raw = source.read_bytes()
@@ -154,8 +249,8 @@ def load_public_key(source: str | bytes | Path | Ed25519PublicKey) -> Ed25519Pub
         s = source.strip()
         raw = s.encode("utf-8") if "BEGIN" in s else Path(s).read_bytes()
     key = serialization.load_pem_public_key(raw)
-    if not isinstance(key, Ed25519PublicKey):
-        msg = f"Expected an Ed25519 public key, got {type(key).__name__}"
+    if not isinstance(key, _PUBLIC_KEY_TYPES):
+        msg = f"Expected an ML-DSA or Ed25519 public key, got {type(key).__name__}"
         raise TypeError(msg)
     return key
 
@@ -165,17 +260,17 @@ def parse_trusted_public_keys(
         str
         | bytes
         | Path
-        | Ed25519PublicKey
-        | Sequence[str | bytes | Path | Ed25519PublicKey]
-        | Mapping[str, str | bytes | Path | Ed25519PublicKey]
+        | ApproverPublicKey
+        | Sequence[str | bytes | Path | ApproverPublicKey]
+        | Mapping[str, str | bytes | Path | ApproverPublicKey]
         | None
     ),
-) -> dict[str, Ed25519PublicKey]:
-    """Normalize one or more Ed25519 public key sources into ``{key_id: Ed25519PublicKey}``."""
+) -> dict[str, ApproverPublicKey]:
+    """Normalize one or more ML-DSA / Ed25519 public key sources into ``{key_id: PublicKey}``."""
     if sources is None:
         return {}
 
-    result: dict[str, Ed25519PublicKey] = {}
+    result: dict[str, ApproverPublicKey] = {}
     if isinstance(sources, Mapping):
         for explicit_id, val in sources.items():
             pub = load_public_key(val)
@@ -183,8 +278,8 @@ def parse_trusted_public_keys(
             result.setdefault(public_key_id(pub), pub)
         return result
 
-    items: list[str | bytes | Path | Ed25519PublicKey]
-    if isinstance(sources, (Path, bytes, Ed25519PublicKey)):
+    items: list[str | bytes | Path | ApproverPublicKey]
+    if isinstance(sources, (Path, bytes) + _PUBLIC_KEY_TYPES):
         items = [sources]
     elif isinstance(sources, str):
         s = sources.strip()
@@ -210,8 +305,8 @@ def parse_trusted_public_keys(
 
 def load_trusted_public_keys_from_env(
     env_var: str = ENV_TRUSTED_PUBKEYS,
-) -> dict[str, Ed25519PublicKey]:
-    """Load trusted Ed25519 public keys from ``AGENT_RAC_TRUSTED_APPROVER_PUBKEYS``."""
+) -> dict[str, ApproverPublicKey]:
+    """Load trusted ML-DSA / Ed25519 public keys from ``AGENT_RAC_TRUSTED_APPROVER_PUBKEYS``."""
     raw = (os.getenv(env_var) or "").strip()
     if not raw:
         return {}
@@ -286,8 +381,33 @@ def canonical_revocation_list_payload(
     return _REVOCATION_DOMAIN_PREFIX + encoded
 
 
+def canonical_policy_snapshot_payload(
+    *,
+    tenant_id: str,
+    agent_id: str,
+    store_id: str,
+    issued_at: datetime,
+    expires_at: datetime,
+    grants: Sequence[Mapping[str, Any]],
+    revocation_sequence: int = 0,
+) -> bytes:
+    """Build the canonical, domain-separated byte payload for a SignedPolicySnapshot."""
+    sorted_grants = sorted(grants, key=lambda g: str(g.get("grant_id", "")))
+    obj = {
+        "tenant_id": tenant_id,
+        "agent_id": agent_id,
+        "store_id": store_id,
+        "issued_at": _iso_utc(issued_at),
+        "expires_at": _iso_utc(expires_at),
+        "grants": sorted_grants,
+        "revocation_sequence": int(revocation_sequence),
+    }
+    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return _SNAPSHOT_DOMAIN_PREFIX + encoded
+
+
 class SignedRevocationList(BaseModel):
-    """Monotonic Ed25519-signed map of revoked/superseded ``{grant_id: iso_revoked_at}``."""
+    """Monotonic signed map of revoked/superseded ``{grant_id: iso_revoked_at}``."""
 
     sequence: int = Field(ge=1)
     updated_at: datetime
@@ -298,7 +418,7 @@ class SignedRevocationList(BaseModel):
 
     def verify(
         self,
-        trusted_keys: Mapping[str, Ed25519PublicKey],
+        trusted_keys: Mapping[str, ApproverPublicKey],
         *,
         expected_store_id: str | None = None,
     ) -> bool:
@@ -309,6 +429,70 @@ class SignedRevocationList(BaseModel):
             updated_at=self.updated_at,
             revoked_grants=self.revoked_grants,
             store_id=self.store_id,
+        )
+        return verify_approval_signature(
+            payload,
+            self.signature,
+            trusted_keys=trusted_keys,
+            key_id=self.key_id,
+        )
+
+
+class SignedPolicySnapshot(BaseModel):
+    """Short-TTL signed policy bundle for local fail-closed agent caching."""
+
+    tenant_id: str
+    agent_id: str
+    store_id: str
+    issued_at: datetime
+    expires_at: datetime
+    grants: list[dict[str, Any]] = Field(default_factory=list)
+    revocation_list: SignedRevocationList | None = None
+    key_id: str
+    signature: str
+
+    def is_expired(self, *, now: datetime | None = None) -> bool:
+        ts = now or datetime.now(UTC)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        exp = self.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=UTC)
+        return ts >= exp
+
+    def verify(
+        self,
+        trusted_keys: Mapping[str, ApproverPublicKey],
+        *,
+        expected_tenant_id: str | None = None,
+        expected_agent_id: str | None = None,
+        expected_store_id: str | None = None,
+        min_revocation_sequence: int = 0,
+        now: datetime | None = None,
+    ) -> bool:
+        if expected_tenant_id is not None and self.tenant_id != expected_tenant_id:
+            return False
+        if expected_agent_id is not None and self.agent_id != expected_agent_id:
+            return False
+        if expected_store_id is not None and self.store_id != expected_store_id:
+            return False
+        if self.is_expired(now=now):
+            return False
+        rev_seq = 0
+        if self.revocation_list is not None:
+            if not self.revocation_list.verify(trusted_keys, expected_store_id=self.store_id):
+                return False
+            rev_seq = self.revocation_list.sequence
+        if rev_seq < min_revocation_sequence:
+            return False
+        payload = canonical_policy_snapshot_payload(
+            tenant_id=self.tenant_id,
+            agent_id=self.agent_id,
+            store_id=self.store_id,
+            issued_at=self.issued_at,
+            expires_at=self.expires_at,
+            grants=self.grants,
+            revocation_sequence=rev_seq,
         )
         return verify_approval_signature(
             payload,
@@ -330,25 +514,30 @@ class ApprovalSigner(Protocol):
         ...
 
 
-class Ed25519Signer:
-    """Local Ed25519 signer backed by a private key PEM or file (optionally encrypted)."""
+class LocalKeySigner:
+    """Algorithm-agile local signer supporting FIPS 204 ML-DSA (44/65/87) and Ed25519."""
 
     def __init__(
         self,
-        private_key: str | bytes | Path | Ed25519PrivateKey,
+        private_key: str | bytes | Path | ApproverPrivateKey,
         *,
         passphrase: str | bytes | None = None,
     ) -> None:
         self._private_key = load_private_key(private_key, passphrase=passphrase)
         self._public_key = self._private_key.public_key()
+        self._algorithm = key_algorithm(self._public_key)
         self._key_id = public_key_id(self._public_key)
+
+    @property
+    def algorithm(self) -> str:
+        return self._algorithm
 
     @property
     def key_id(self) -> str:
         return self._key_id
 
     @property
-    def public_key(self) -> Ed25519PublicKey:
+    def public_key(self) -> ApproverPublicKey:
         return self._public_key
 
     def public_key_pem(self) -> str:
@@ -360,6 +549,25 @@ class Ed25519Signer:
     def sign(self, payload: bytes) -> str:
         sig = self._private_key.sign(payload)
         return _b64u_encode(sig)
+
+
+class MLDSASigner(LocalKeySigner):
+    """FIPS 204 Post-Quantum ML-DSA signer (ML-DSA-44 / ML-DSA-65 / ML-DSA-87)."""
+
+    def __init__(
+        self,
+        private_key: str | bytes | Path | ApproverPrivateKey,
+        *,
+        passphrase: str | bytes | None = None,
+    ) -> None:
+        super().__init__(private_key, passphrase=passphrase)
+        if not self._algorithm.startswith("ml-dsa-"):
+            msg = f"MLDSASigner requires an ML-DSA private key, got {self._algorithm!r}"
+            raise TypeError(msg)
+
+
+class Ed25519Signer(LocalKeySigner):
+    """Backwards-compatible local signer (accepts Ed25519 and ML-DSA private keys)."""
 
 
 class CallbackApprovalSigner:
@@ -418,16 +626,57 @@ def sign_revocation_list(
     )
 
 
+def sign_policy_snapshot(
+    signer: ApprovalSigner,
+    *,
+    tenant_id: str,
+    agent_id: str,
+    store_id: str,
+    grants: Sequence[Mapping[str, Any]],
+    expires_at: datetime,
+    issued_at: datetime | None = None,
+    revocation_list: SignedRevocationList | None = None,
+) -> SignedPolicySnapshot:
+    """Create and sign a short-TTL ``SignedPolicySnapshot`` with *signer*."""
+    ts = issued_at or datetime.now(UTC)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=UTC)
+    exp = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=UTC)
+    rev_seq = revocation_list.sequence if revocation_list is not None else 0
+    grant_dicts = [dict(g) for g in grants]
+    payload = canonical_policy_snapshot_payload(
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        store_id=store_id,
+        issued_at=ts,
+        expires_at=exp,
+        grants=grant_dicts,
+        revocation_sequence=rev_seq,
+    )
+    sig = signer.sign(payload)
+    return SignedPolicySnapshot(
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        store_id=store_id,
+        issued_at=ts,
+        expires_at=exp,
+        grants=grant_dicts,
+        revocation_list=revocation_list,
+        key_id=signer.key_id,
+        signature=sig,
+    )
+
+
 def verify_approval_signature(
     payload: bytes,
     signature_b64: str | None,
     *,
-    trusted_keys: Mapping[str, Ed25519PublicKey],
+    trusted_keys: Mapping[str, ApproverPublicKey],
     key_id: str | None = None,
 ) -> bool:
-    """Verify an Ed25519 signature against *trusted_keys*.
+    """Verify an ML-DSA or Ed25519 signature against *trusted_keys*.
 
-    Returns ``True`` iff *signature_b64* is a valid Ed25519 signature over *payload*
+    Returns ``True`` iff *signature_b64* is a valid signature over *payload*
     produced by a key present in *trusted_keys*.
     """
     if not signature_b64 or not trusted_keys:
@@ -437,7 +686,7 @@ def verify_approval_signature(
     except Exception:  # noqa: BLE001
         return False
 
-    candidates: list[Ed25519PublicKey]
+    candidates: list[ApproverPublicKey]
     if key_id and key_id in trusted_keys:
         candidates = [trusted_keys[key_id]]
     elif key_id:
@@ -455,22 +704,34 @@ def verify_approval_signature(
 
 
 __all__ = [
+    "DEFAULT_SIGNING_ALGORITHM",
     "ENV_MAX_APPROVAL_TTL",
     "ENV_REQUIRE_SIGNED",
+    "ENV_REVOCATION_WATERMARK",
     "ENV_TRUSTED_PUBKEYS",
+    "HAS_MLDSA",
+    "SUPPORTED_ALGORITHMS",
     "ApprovalSigner",
+    "ApproverPrivateKey",
+    "ApproverPublicKey",
     "CallbackApprovalSigner",
     "Ed25519Signer",
+    "LocalKeySigner",
+    "MLDSASigner",
+    "SignedPolicySnapshot",
     "SignedRevocationList",
     "canonical_approval_payload",
+    "canonical_policy_snapshot_payload",
     "canonical_revocation_list_payload",
     "generate_approver_keypair",
     "is_encrypted_pem",
+    "key_algorithm",
     "load_private_key",
     "load_public_key",
     "load_trusted_public_keys_from_env",
     "parse_trusted_public_keys",
     "public_key_id",
+    "sign_policy_snapshot",
     "sign_revocation_list",
     "verify_approval_signature",
 ]

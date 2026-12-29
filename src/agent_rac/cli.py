@@ -228,18 +228,45 @@ def _cmd_mcp_proxy(args: argparse.Namespace) -> int:
 
     from .integrations.telemetry import build_audit_sink_from_env, make_mcp_proxy_audit_hook
 
-    try:
-        graph = _open_graph(
-            args.store,
-            require_signed=bool(getattr(args, "require_signed", False)),
-            trusted_pubkeys=getattr(args, "trusted_pubkeys", None),
-            max_ttl=getattr(args, "max_ttl", None),
-            revocation_watermark=getattr(args, "revocation_watermark", None),
-        )
-        graph.assert_signing_configured()
-    except (ValueError, RuntimeError, FileNotFoundError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
+    graph: Any
+    use_cloud = bool(
+        getattr(args, "cloud", False)
+        or getattr(args, "api_url", None)
+        or os.getenv("AGENT_RAC_API_URL")
+    )
+    if use_cloud:
+        from .remote_client import RemotePermissionClient, load_cloud_credentials
+
+        saved = load_cloud_credentials() or {}
+        api_url = getattr(args, "api_url", None) or os.getenv("AGENT_RAC_API_URL") or saved.get("api_url")
+        api_key = getattr(args, "api_key", None) or os.getenv("AGENT_RAC_API_KEY") or saved.get("api_key")
+        tenant_id = getattr(args, "tenant_id", None) or os.getenv("AGENT_RAC_TENANT_ID") or saved.get("tenant_id")
+        trusted_pubkeys = getattr(args, "trusted_pubkeys", None) or saved.get("public_key_pem")
+        try:
+            graph = RemotePermissionClient(
+                api_url=api_url,
+                api_key=api_key,
+                tenant_id=tenant_id,
+                trusted_approver_keys=trusted_pubkeys,
+                cache_ttl_seconds=getattr(args, "cache_ttl", None),
+                approval_wait_seconds=getattr(args, "approval_wait", None),
+            )
+        except (ValueError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        try:
+            graph = _open_graph(
+                args.store,
+                require_signed=bool(getattr(args, "require_signed", False)),
+                trusted_pubkeys=getattr(args, "trusted_pubkeys", None),
+                max_ttl=getattr(args, "max_ttl", None),
+                revocation_watermark=getattr(args, "revocation_watermark", None),
+            )
+            graph.assert_signing_configured()
+        except (ValueError, RuntimeError, FileNotFoundError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     sink = build_audit_sink_from_env(
         jsonl_path=getattr(args, "audit_jsonl", None),
@@ -354,12 +381,12 @@ def _cmd_ui(args: argparse.Namespace) -> int:
 
 
 def _cmd_keygen(args: argparse.Namespace) -> int:
-    """Generate an Ed25519 approver keypair for cryptographically signed approvals."""
+    """Generate an approver keypair (FIPS 204 ML-DSA or Ed25519) for signed approvals."""
     import getpass
     import os
     from pathlib import Path
 
-    from .signing import generate_approver_keypair
+    from .signing import DEFAULT_SIGNING_ALGORITHM, generate_approver_keypair
 
     passphrase: str | None = None
     if getattr(args, "encrypt", False):
@@ -370,7 +397,8 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
             return 2
         passphrase = pw1
 
-    priv_pem, pub_pem, key_id = generate_approver_keypair(passphrase=passphrase)
+    alg = getattr(args, "alg", None) or DEFAULT_SIGNING_ALGORITHM
+    priv_pem, pub_pem, key_id = generate_approver_keypair(algorithm=alg, passphrase=passphrase)
     priv_path = Path(args.out_private)
     pub_path = Path(args.out_public)
 
@@ -384,7 +412,7 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
     pub_path.write_text(pub_pem, encoding="utf-8")
 
     enc_note = "passphrase-encrypted, mode 0600" if passphrase else "UNENCRYPTED — pass --encrypt for passphrase protection, mode 0600"
-    print(f"Generated Ed25519 approver keypair ({key_id}):")
+    print(f"Generated {alg.upper()} approver keypair ({key_id}):")
     print(f"  Private key ({enc_note}): {priv_path}")
     print(f"  Public key  (share with enforcement runtime): {pub_path}")
     print("\nEnable fail-closed enforcement-time signature verification:")
@@ -392,6 +420,83 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
     print("  export AGENT_RAC_REQUIRE_SIGNED_APPROVALS=true")
     print("\nSign approvals in local UI:")
     print(f"  rac ui --signing-key {priv_path.resolve()}")
+    return 0
+
+
+def _cmd_connect(args: argparse.Namespace) -> int:
+    """Pair this developer machine with Agent RAC Cloud and upload local discovery proposals."""
+    from pathlib import Path
+
+    from .mcp_discovery import discover_local_mcp_servers
+    from .remote_client import (
+        RemoteControlPlaneError,
+        RemotePermissionClient,
+        save_cloud_credentials,
+    )
+
+    api_url = (args.api_url or os.getenv("AGENT_RAC_API_URL") or "").strip()
+    if not api_url:
+        print(
+            "Error: --api-url (or AGENT_RAC_API_URL) is required to connect to Agent RAC Cloud.",
+            file=sys.stderr,
+        )
+        return 2
+
+    discovered: dict[str, Any] = {"mcp_servers": [], "scan_findings": []}
+    if not getattr(args, "no_scan", False):
+        try:
+            mcp_result = discover_local_mcp_servers()
+            if isinstance(mcp_result, dict):
+                discovered["mcp_servers"] = list(mcp_result.get("servers") or [])
+            elif isinstance(mcp_result, list):
+                discovered["mcp_servers"] = [
+                    s.model_dump(mode="json") if hasattr(s, "model_dump") else dict(s)
+                    for s in mcp_result
+                ]
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: local MCP discovery skipped: {exc}", file=sys.stderr)
+
+        if getattr(args, "scan_root", None):
+            scope = Path(args.scan_root).resolve()
+            if scope.exists():
+                report = scan_directory(
+                    scope,
+                    agent_id=args.agent or scope.name.lower().replace(" ", "-"),
+                    graph=None,
+                    stage_proposals=False,
+                )
+                discovered["scan_findings"] = [
+                    f.model_dump(mode="json") if hasattr(f, "model_dump") else str(f)
+                    for f in getattr(report, "findings", [])
+                ]
+
+    try:
+        res = RemotePermissionClient.pair_device(
+            api_url=api_url,
+            pairing_code=args.code,
+            discovered_payload=discovered,
+        )
+    except RemoteControlPlaneError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    api_key = str(res.get("api_key") or res.get("connect_token") or "")
+    if api_key:
+        cred_path = save_cloud_credentials(
+            api_url=api_url,
+            api_key=api_key,
+            tenant_id=res.get("tenant_id"),
+            public_key_pem=res.get("public_key_pem"),
+        )
+        print(f"Connected to Agent RAC Cloud ({api_url}) — credentials saved to {cred_path} (mode 0600).")
+    else:
+        print(f"Paired with Agent RAC Cloud ({api_url}).")
+    print(
+        f"Uploaded {len(discovered['mcp_servers'])} discovered MCP server(s) and "
+        f"{len(discovered['scan_findings'])} scan finding(s)."
+    )
+    print("\nWrap any local MCP server with:")
+    print(f"  rac mcp-proxy --cloud --agent {args.agent or 'dev-assistant'} --server <name> -- <upstream-cmd>")
     return 0
 
 
@@ -547,6 +652,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional JSONL file path for audit telemetry (overrides AGENT_RAC_AUDIT_JSONL_PATH).",
     )
     p_proxy.add_argument(
+        "--cloud",
+        action="store_true",
+        help="Evaluate permissions against Agent RAC Cloud Control Plane API instead of local Oxigraph.",
+    )
+    p_proxy.add_argument(
+        "--api-url",
+        default=None,
+        help="Agent RAC Cloud API URL (overrides AGENT_RAC_API_URL and ~/.agent_rac/cloud.json).",
+    )
+    p_proxy.add_argument(
+        "--api-key",
+        default=None,
+        help="Scoped per-agent API token (overrides AGENT_RAC_API_KEY and ~/.agent_rac/cloud.json).",
+    )
+    p_proxy.add_argument(
+        "--tenant-id",
+        default=None,
+        help="Expected tenant ID for signed policy snapshot verification.",
+    )
+    p_proxy.add_argument(
+        "--cache-ttl",
+        type=int,
+        default=None,
+        help="Optional short-TTL (seconds) for local ML-DSA signed policy snapshot caching (0 = live API only).",
+    )
+    p_proxy.add_argument(
+        "--approval-wait",
+        type=float,
+        default=None,
+        help="Seconds to hold-and-wait for live Review approval in cloud mode (default: 90).",
+    )
+    p_proxy.add_argument(
         "upstream_cmd",
         nargs=argparse.REMAINDER,
         help="Upstream MCP server command (preceded by '--').",
@@ -608,24 +745,62 @@ def build_parser() -> argparse.ArgumentParser:
     # rac keygen
     p_kg = subparsers.add_parser(
         "keygen",
-        help="Generate an Ed25519 approver keypair for cryptographically signed approvals.",
+        help="Generate an approver keypair (FIPS 204 ML-DSA or Ed25519) for signed approvals.",
+    )
+    p_kg.add_argument(
+        "--alg",
+        default=None,
+        choices=["ml-dsa-65", "ml-dsa-44", "ml-dsa-87", "ed25519"],
+        help="Signing algorithm (default: ml-dsa-65 post-quantum FIPS 204).",
     )
     p_kg.add_argument(
         "--out-private",
         default="rac-approver-private.pem",
-        help="Destination path for Ed25519 private key PEM (mode 0600).",
+        help="Destination path for private key PEM (mode 0600).",
     )
     p_kg.add_argument(
         "--out-public",
         default="rac-approver-public.pem",
-        help="Destination path for Ed25519 public key PEM.",
+        help="Destination path for public key PEM.",
     )
     p_kg.add_argument(
         "--encrypt",
         action="store_true",
-        help="Prompt for a passphrase to encrypt the Ed25519 private key PEM.",
+        help="Prompt for a passphrase to encrypt the private key PEM.",
     )
     p_kg.set_defaults(func=_cmd_keygen)
+
+    # rac connect
+    p_conn = subparsers.add_parser(
+        "connect",
+        help="Pair this developer machine with Agent RAC Cloud and upload local MCP/folder proposals.",
+    )
+    p_conn.add_argument(
+        "--code",
+        required=True,
+        help="One-time pairing code displayed in the Agent RAC Cloud Web UI onboarding wizard.",
+    )
+    p_conn.add_argument(
+        "--api-url",
+        default=None,
+        help="Agent RAC Cloud API URL (overrides AGENT_RAC_API_URL).",
+    )
+    p_conn.add_argument(
+        "--agent",
+        default=None,
+        help="Optional agent identifier for local scan attribution.",
+    )
+    p_conn.add_argument(
+        "--scan-root",
+        default=None,
+        help="Optional local directory to scan and include in onboarding proposals.",
+    )
+    p_conn.add_argument(
+        "--no-scan",
+        action="store_true",
+        help="Skip local MCP and codebase discovery during pairing.",
+    )
+    p_conn.set_defaults(func=_cmd_connect)
 
     # rac onboard-agent
     p_onb = subparsers.add_parser(
