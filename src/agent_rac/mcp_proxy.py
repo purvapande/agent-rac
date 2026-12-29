@@ -1262,8 +1262,13 @@ class McpPolicyProxy:
         any per-operation grant ``mcp/{server_name}/{tool_name}/{read|create|update|delete}``
         so operation-scoped tools remain visible in ``tools/list``.
         """
-        if self._evaluate_tool_access(tool_name, on_behalf_of=on_behalf_of) == "allow":
+        decision = self._evaluate_tool_access(tool_name, on_behalf_of=on_behalf_of)
+        if decision == "allow":
             return True
+        if decision == "approval_required":
+            # E1: a tool-level Review grant hides the tool. The per-operation lookup below
+            # must not let a broader standing grant (``mcp/*``) make it visible again.
+            return False
         from .mcp_operations import ALL_OPERATIONS
 
         if not isinstance(tool_name, str) or not tool_name.strip() or _has_unsafe_chars(tool_name):

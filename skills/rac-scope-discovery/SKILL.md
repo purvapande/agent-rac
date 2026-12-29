@@ -116,7 +116,7 @@ rac onboard-agent --for agent:<name> --close agent:rac-onboarding-<id>
 
 > **HARD SECURITY RULE — NEVER SELF-APPROVE GRANTS**
 >
-> Agents **MUST NEVER** approve their own grants or any other agent's grants.
+> Agents **MUST NEVER** approve their own grants or any other agent's grants (separation-of-duties).
 > - `approve_grant(...)` strictly rejects any `approver_id` starting with `agent:` (`ValueError`).
 > - The `no-self-escalation` SPARQL invariant blocks any `agent:*` from appearing as `approvedBy` or holding `write`/`delete`/`admin` on `permissions/*`.
 > - Unapproved (`status="proposed"`) grants **never** authorize access (`can_act(...)` returns `False` until a human approves).

@@ -121,7 +121,7 @@ Gate any MCP client (**Antigravity, Claude Desktop/Code, Cursor, OpenClaw, Grokb
 }
 ```
 
-- Use `--mode shadow` first to observe live traffic and log would-be denials without blocking.
+- Use `--mode shadow` first to observe live traffic and log would-be denials without blocking. Add `--auto-propose` to stage `proposed` grants for the denied calls.
 - Enforces `tools/list` filtering, `tools/call` per-operation scopes, parameter ABAC constraints, derived file/HTTP/SQL arguments, and `Review` (`require_human_approval`, JSON-RPC `-32004`).
 
 ### 2. Python Framework Adapters (`agent_rac.integrations`)
@@ -165,6 +165,8 @@ rac = RacGuard(graph, agent_id="billing-bot", mode="enforce")
 def run_query(query: str) -> list[dict]:
     return execute_sql(query)
 ```
+
+To hand one approved call to another process, mint a short-lived, single-use HMAC token with `issue_capability_token` and check it with `verify_capability_token`.
 
 For SQL column-level enforcement, wrap your Postgres/DB-API connection with `ScopedSession` from `agent_rac.column_scope` (parses queries with PostgreSQL's own `pglast` parser and refuses unlisted columns and admin logins).
 

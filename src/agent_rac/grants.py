@@ -77,7 +77,11 @@ def _resource_node_iri(resource: str) -> str:
     Wildcard folder patterns ending in ``/*`` or ``/**`` resolve to their
     owning directory resource node so folder grants link directly to the
     registered directory node instead of creating a duplicate ``%2A`` node.
+    The global wildcard ``*`` has no owning directory, so it links to the
+    resource root.
     """
+    if resource == "*":
+        return f"{_BASE}/resource"
     base = resource
     while base.endswith(("/**", "/*")):
         base = base.rsplit("/", 1)[0]

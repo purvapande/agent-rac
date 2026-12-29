@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from agent_rac import GrantStatus, PermissionGraph, RiskLevel
+from agent_rac.grants import _resource_node_iri
 
 
 def test_proposed_grant_never_evaluates_true(oxigraph_tmp_path: Path) -> None:
@@ -170,3 +171,14 @@ def test_on_behalf_of_delegation_intersection(oxigraph_tmp_path: Path) -> None:
 
     assert pg.can_act("rag-bot", "read", "doc/payroll", on_behalf_of="alice") is True
     assert pg.can_act("rag-bot", "read", "doc/payroll", on_behalf_of="bob") is False
+
+
+def test_global_wildcard_can_be_proposed_and_links_to_resource_root(
+    oxigraph_tmp_path: Path,
+) -> None:
+    pg = PermissionGraph()
+    p = pg.propose_grant("agent:star", "read", "*", proposed_by="scanner")
+    assert _resource_node_iri("*") == "urn:agent-rac/resource"
+    assert pg.audit_shapes() == []
+    assert pg.can_act("agent:star", "read", "table/orders") is False
+    assert p.status == GrantStatus.PROPOSED

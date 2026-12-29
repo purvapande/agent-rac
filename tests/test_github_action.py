@@ -119,7 +119,7 @@ def test_ci_workflow_triggers_and_jobs() -> None:
     py_setup = [s for s in py_steps if str(s.get("uses", "")).startswith("actions/setup-python@")]
     assert py_setup and str(py_setup[0]["with"]["python-version"]) == "3.12"
     py_runs = _step_commands(py_steps)
-    assert ".[dev]" in py_runs
+    assert ".[dev,polyglot]" in py_runs
     assert "ruff check src tests" in py_runs
     assert "pytest -v" in py_runs
 

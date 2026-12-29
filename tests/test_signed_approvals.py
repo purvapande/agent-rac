@@ -356,7 +356,9 @@ def test_adversarial_revocation_list_deletion_and_rollback_fail_closed(
     human.approve_grant(p2.grant_id, "human:alice", execution_mode="standing")
     human.revoke_grant(p2.grant_id, "human:alice")
 
-    # Enforcer observes sequence=1 and records high-water mark
+    # A signed list with no watermark file fails closed until an operator initialises it (H-3)
+    assert enf.can_act("agent:bot", "read", "table/orders") is False
+    enf.init_revocation_watermark(1)
     assert enf.can_act("agent:bot", "read", "table/orders") is True
     assert enf.can_act("agent:bot", "write", "table/orders") is False
     assert watermark_file.read_text(encoding="utf-8").strip() == "1"

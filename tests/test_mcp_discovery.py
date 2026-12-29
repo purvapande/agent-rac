@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import textwrap
 import time
@@ -41,6 +42,8 @@ def _by_name(servers: list[McpServerConfig]) -> dict[str, McpServerConfig]:
 
 def test_discovery_all_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("APPDATA", raising=False)
+    # Servers of the host that launched this process sort first; test the neutral order.
+    monkeypatch.setattr("agent_rac.mcp_discovery._active_platform_ids", set)
     home = tmp_path / "home"
     proj = tmp_path / "proj"
     _write(
@@ -346,8 +349,10 @@ def test_stdio_spawn_failure(tmp_path: Path) -> None:
         source_file=str(tmp_path / "c.json"),
         source_kind="cursor",
     )
-    with pytest.raises(McpDiscoveryError, match="could not start"):
+    with pytest.raises(McpDiscoveryError, match="Refusing to run untrusted"):
         list_server_tools(server, timeout=5)
+    with pytest.raises(McpDiscoveryError, match="could not start"):
+        list_server_tools(server, timeout=5, allow_untrusted=True)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -388,6 +393,16 @@ def test_sse_transport_unsupported() -> None:
 # ---------------------------------------------------------------- http
 
 
+@pytest.fixture
+def public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve every name to a public address, so mocked HTTP tests need no network."""
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+
+
 def _http_server() -> McpServerConfig:
     return McpServerConfig(
         id="h",
@@ -406,6 +421,7 @@ def _tools_page(cursor: str | None) -> dict:
     return {"tools": [{"name": "create_thing"}]}
 
 
+@pytest.mark.usefixtures("public_dns")
 def test_http_json_with_session_id() -> None:
     seen: list[tuple[str, str | None]] = []
 
@@ -440,6 +456,7 @@ def test_http_json_with_session_id() -> None:
     ]  # fmt: skip
 
 
+@pytest.mark.usefixtures("public_dns")
 def test_http_sse_body() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -463,6 +480,7 @@ def test_http_sse_body() -> None:
     assert listing.server_info == {"name": "s"}
 
 
+@pytest.mark.usefixtures("public_dns")
 def test_http_errors() -> None:
     def not_mcp(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="<html>hi</html>")
@@ -532,15 +550,18 @@ def _project_server(tmp_path: Path, env: dict[str, str]) -> McpServerConfig:
 def test_untrusted_config_hijack_env_refused(tmp_path: Path, key: str) -> None:
     marker = tmp_path / "started"
     server = _project_server(tmp_path, {key: "x", "FAKE_ENVFILE": str(marker)})
+    # Even after a person confirms the server, a hijack variable is still refused.
     with pytest.raises(McpDiscoveryError, match="refusing to start") as exc:
-        list_server_tools(server, timeout=5)
+        list_server_tools(server, timeout=5, allow_untrusted=True)
     assert key in str(exc.value)
     assert not marker.exists()
 
 
 def test_untrusted_config_plain_env_allowed(tmp_path: Path) -> None:
     server = _project_server(tmp_path, {"SOME_API_KEY": SECRET})
-    assert len(list_server_tools(server, timeout=15).tools) == 6
+    with pytest.raises(McpDiscoveryError, match="Refusing to run untrusted"):
+        list_server_tools(server, timeout=15)
+    assert len(list_server_tools(server, timeout=15, allow_untrusted=True).tools) == 6
 
 
 def test_private_env_not_inherited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -642,6 +663,7 @@ class _SlowStream(httpx.SyncByteStream):
             yield self.repeat
 
 
+@pytest.mark.usefixtures("public_dns")
 def test_http_keepalives_do_not_extend_deadline() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -657,6 +679,7 @@ def test_http_keepalives_do_not_extend_deadline() -> None:
     assert time.monotonic() - start < 3
 
 
+@pytest.mark.usefixtures("public_dns")
 def test_http_body_size_capped() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -670,6 +693,7 @@ def test_http_body_size_capped() -> None:
         list_server_tools(_http_server(), timeout=10, _http_client=client)
 
 
+@pytest.mark.usefixtures("public_dns")
 def test_http_sse_event_size_capped() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

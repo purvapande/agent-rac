@@ -1535,7 +1535,8 @@
     }
 
     function renderStats() {
-      const pendingApprovals = (pendingRuntimeApprovals || []).length;
+      const pendingApprovals = (pendingRuntimeApprovals || []).length
+        + allGrants.filter(g => g.status === 'proposed').length;
       const approved = allGrants.filter(g => g.status === 'approved').length;
       const closed = allGrants.filter(g => g.status === 'revoked' || g.status === 'rejected').length;
       const agentSet = new Set([
@@ -1554,9 +1555,65 @@
       document.getElementById('stat-agents').textContent = agents;
     }
 
+    function getQueueMode(g) {
+      const sel = Array.from(document.querySelectorAll('.grant-exec-select')).find(el => el.dataset.grantId === g.grant_id);
+      return sel ? sel.value : defaultExecModeFor(g.action, g.risk_level, g.resource);
+    }
+
+    // Staged permission proposals (from a scan, an import, or a held onboarding item)
+    // with their screening mark, so a person can see why an item was flagged.
+    function renderProposals(proposals) {
+      return proposals.map(g => {
+        const mode = g.requested_execution_mode === 'require_human_approval'
+          ? 'require_human_approval'
+          : defaultExecModeFor(g.action, g.risk_level, g.resource);
+        const rec = g.recommendation || 'review';
+        const reasons = (g.recommendation_reasons || []).map(r => `<li>${esc(r)}</li>`).join('');
+        const mark = rec === 'blocked'
+          ? `<div style="margin-top:8px;font-size:12px;color:var(--red);"><strong>&#10007; Cannot be approved</strong>: a permanent rule refuses this for an agent.<ul style="margin:4px 0 0 16px;">${reasons}</ul></div>`
+          : rec === 'reject'
+            ? `<div style="margin-top:8px;font-size:12px;color:var(--amber);"><strong>&#10007; Not recommended</strong>: you decide, but read why first.<ul style="margin:4px 0 0 16px;">${reasons}</ul></div>`
+            : '';
+        const approveBtn = rec === 'blocked'
+          ? ''
+          : `<select class="sm grant-exec-select" data-grant-id="${esc(g.grant_id)}" title="Execution mode">
+              <option value="standing" ${mode === 'standing' ? 'selected' : ''}>Auto</option>
+              <option value="require_human_approval" ${mode === 'require_human_approval' ? 'selected' : ''}>Review</option>
+            </select>
+            <select class="sm grant-ttl-select" data-grant-id="${esc(g.grant_id)}" title="Duration">
+              <option value="">Indefinite</option>
+              <option value="900">15 minutes</option>
+              <option value="3600" selected>1 hour</option>
+              <option value="86400">24 hours</option>
+            </select>
+            <button type="button" class="success sm" data-action="approveGrant" data-arg="${esc(g.grant_id)}">${rec === 'reject' ? 'Approve anyway' : 'Approve'}</button>`;
+        return `<div class="card" style="margin-bottom:12px;padding:14px 16px;">
+          <code class="mono-pill" style="font-size:12px;">${esc(g.subject)}</code>
+          <span class="badge ${esc(g.risk_level)}">${esc(g.risk_level)}</span>
+          <div style="font-size:15px;line-height:1.4;margin-top:8px;">${formatHumanPermission(g.action, g.resource)}</div>
+          ${g.reasoning ? `<div style="font-size:12px;color:var(--muted);margin-top:4px;">${esc(g.reasoning)}</div>` : ''}
+          <div style="font-size:11px;color:var(--muted);margin-top:8px;">Proposed ${fmtTime(g.proposed_at)} by <code>${esc(g.proposed_by)}</code>${g.evidence ? ` · Evidence <code>${esc(g.evidence)}</code>` : ''}</div>
+          ${mark}
+          ${isTableResource(g.resource) && rec !== 'blocked' ? `<div style="margin-top:8px;">${scopeFormHtml('q-' + g.grant_id, true)}</div>` : ''}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+            ${approveBtn}
+            <button type="button" class="danger sm" data-action="rejectGrant" data-arg="${esc(g.grant_id)}">Reject</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
     function renderQueue() {
       const list = pendingRuntimeApprovals || [];
+      const proposals = (allGrants || []).filter(g => g.status === 'proposed');
       const el = document.getElementById('queue-list');
+      const proposalsHtml = proposals.length
+        ? `<div style="font-size:13px;color:var(--muted);margin:14px 0 10px;"><strong>${proposals.length}</strong> proposed permission(s) waiting for a decision.</div>` + renderProposals(proposals)
+        : '';
+      if (!list.length && proposals.length) {
+        el.innerHTML = proposalsHtml;
+        return;
+      }
       if (!list.length) {
         el.innerHTML = `<div class="card empty-state" style="padding:28px;">
           <h3>Approval Queue is clear</h3>
@@ -1602,7 +1659,7 @@
       el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <div style="font-size:13px;color:var(--muted);"><strong>${list.length}</strong> live agent request(s) waiting for human review.</div>
         <button class="sm" data-action="refreshAll">Refresh</button>
-      </div>` + rows;
+      </div>` + rows + proposalsHtml;
     }
 
     async function resolveRuntimeApproval(runId, stepId, mode) {

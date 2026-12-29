@@ -923,7 +923,8 @@ def test_ui_simulator_shows_reasons(ui: Any) -> None:
 def test_ui_page_has_decisions_tab(ui: Any) -> None:
     client, _, _ = ui
     html = client.get("/").text
-    assert 'data-tab="decisions"' in html
+    assert 'data-arg="decisions"' in html
+    assert 'id="act-sub-decisions"' in html
     assert "showDecision" in html
 
 

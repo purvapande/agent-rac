@@ -250,8 +250,8 @@ def test_ui_resource_tree_endpoint_and_approval_mode(oxigraph_tmp_path: Path) ->
             assert "onclick=" not in html_resp.text
             assert "onchange=" not in html_resp.text
             assert "oninput=" not in html_resp.text
-            assert "Resource Tree" in html_resp.text
-            assert "Require Human Approval" in html_resp.text
+            assert "By Resource" in html_resp.text
+            assert '<option value="require_human_approval">Review</option>' in html_resp.text
 
             unlock = client.post("/api/auth/unlock", json={"token": server.auth_token})
             assert unlock.status_code == 200

@@ -86,7 +86,7 @@ Agent RAC represents every authorization grant as an immutable, reified RDF **Gr
 
 Defined in `agent_rac.vocabulary` and `agent_rac.hierarchy`, Agent RAC normalizes heterogeneous agent surfaces into an extensible taxonomy:
 
-### 10 Resource Categories
+### 10-Category Resource Vocabulary
 
 | Category | Aliases | Default Sensitivity | Examples |
 | --- | --- | --- | --- |

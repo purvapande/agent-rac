@@ -316,8 +316,8 @@ def test_cli_ui_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--no-open" in out
 
 
-def test_ui_html_omits_load_sample_agent(authed_client: tuple[httpx.Client, Path]) -> None:
-    client, _ = authed_client
+def test_ui_html_omits_load_sample_agent(ui_client: tuple[httpx.Client, Path]) -> None:
+    client, _ = ui_client
     r = client.get("/")
     assert r.status_code == 200
     assert "Load Sample Agent" not in r.text

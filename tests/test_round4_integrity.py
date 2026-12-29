@@ -460,9 +460,11 @@ def test_b12_directory_at_watermark_path_fails_closed_without_crash(
     assert human.can_act("agent:bot", "read", "table/orders") is False
     with pytest.raises(RuntimeError, match="directory"):
         human.assert_signing_configured()
-    # Writing the watermark (signed revocation) must not raise IsADirectoryError
+    # A signed revocation is refused with a clear error (H-2), not an IsADirectoryError
     g = _approve(human, "agent:bot", "write", "table/orders")
-    human.revoke_grant(g.grant_id, "human:alice")
+    with pytest.raises(ValueError, match="watermark is corrupt"):
+        human.revoke_grant(g.grant_id, "human:alice")
+    assert human.can_act("agent:bot", "write", "table/orders") is False
     assert human.can_act("agent:bot", "read", "table/orders") is False
 
 
@@ -500,6 +502,9 @@ def test_b12_deleted_or_lowered_watermark_after_write_fails_closed(
     human, enf, pub = _signed_pair(store_dir, wm)
     _approve(human, "agent:bot", "read", "table/orders")
     _revoke_one(human)
+    # No watermark file yet: fails closed until an operator initialises it (H-3)
+    assert enf.can_act("agent:bot", "read", "table/orders") is False
+    enf.init_revocation_watermark(1)
     assert enf.can_act("agent:bot", "read", "table/orders") is True
     assert wm.read_text(encoding="utf-8").strip() == "1"
 
@@ -510,6 +515,7 @@ def test_b12_deleted_or_lowered_watermark_after_write_fails_closed(
         store_path=store_dir, trusted_approver_keys=[pub], revocation_watermark_path=wm
     )
     _revoke_one(human)  # sequence 2
+    enf2.init_revocation_watermark(2)
     assert enf2.can_act("agent:bot", "read", "table/orders") is True
     wm.write_text("1", encoding="utf-8")  # lowered
     assert enf2.can_act("agent:bot", "read", "table/orders") is False

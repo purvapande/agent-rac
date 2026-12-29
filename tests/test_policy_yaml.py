@@ -312,6 +312,9 @@ agents:
     reloaded = load_policy_yaml(exported)
     assert len(reloaded.custom_categories) == 1
     assert reloaded.custom_categories[0].name == "erp"
+    # Parsing alone never changes the process-wide vocabulary; importing does.
+    assert VOCABULARY.is_known_prefix("erp") is False
+    import_yaml_as_proposals(pg, exported)
     assert VOCABULARY.is_known_prefix("erp") is True
 
 
