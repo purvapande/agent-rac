@@ -1,0 +1,576 @@
+"""An agent must not get around its permissions, or clear its own Review, by what it sends.
+
+Every refusal here is paired with a control that is allowed, so a proxy that denies
+everything cannot pass.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pyoxigraph
+import pytest
+
+from agent_rac import PermissionGraph
+from agent_rac.activity import (
+    ONE_TIME_APPROVAL_TTL_SECONDS,
+    P_ACT_APPROVAL_CONSUMED_AT,
+    P_ACT_APPROVAL_DECISION,
+    P_ACT_APPROVED_AT,
+    P_ACT_APPROVED_BY,
+    P_ACT_ARGUMENTS,
+    _step_iri,
+    run_graph_iri,
+)
+from agent_rac.guard import RacGuard, guard
+from agent_rac.integrations.frameworks import _derive_all_tool_action_resources
+from agent_rac.mcp_proxy import McpPolicyProxy
+from agent_rac.param_constraints import coerce_param_constraints, evaluate_param_constraints
+from agent_rac.remote_client import RemotePermissionClient
+from agent_rac.signing import LocalKeySigner, generate_approver_keypair
+from agent_rac.tool_contracts import load_tool_contracts
+
+AUTO = "standing"
+REVIEW = "require_human_approval"
+
+
+@pytest.fixture
+def graph(tmp_path: Path) -> PermissionGraph:
+    return PermissionGraph(store_path=tmp_path / "store")
+
+
+def allow(pg: PermissionGraph, action: str, resource: str, mode: str = AUTO, **kw: Any) -> None:
+    signer = kw.pop("signer", None)
+    scope = kw.pop("data_scope", None)
+    node = pg.propose_grant("agent:bot", action, resource, proposed_by="agent:scanner", **kw)
+    pg.approve_grant(
+        node.grant_id, "human:alice", execution_mode=mode, signer=signer, data_scope=scope
+    )
+
+
+def reaches(pg: Any, tool: str, args: Any, meta: dict[str, Any] | None = None, **kw: Any) -> bool:
+    """True if the call was forwarded to the MCP server."""
+    seen: list[Any] = []
+
+    def upstream(msg: dict[str, Any]) -> dict[str, Any]:
+        seen.append(msg)
+        return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {}}
+
+    proxy = McpPolicyProxy(pg, upstream, agent_id="bot", server_name="srv", **kw)
+    params: dict[str, Any] = {"name": tool, "arguments": args}
+    if meta:
+        params["_meta"] = meta
+    proxy.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+    return bool(seen)
+
+
+# ── 1. Unclear operations do not skip Review ───────────────────────────────
+
+
+@pytest.mark.parametrize("standing", ["mcp/*", "mcp/srv/*", "mcp/srv/db"])
+def test_unclear_operation_needs_the_strictest_review(graph: PermissionGraph, standing: str) -> None:
+    allow(graph, "execute", standing)
+    allow(graph, "execute", "mcp/srv/db/delete", REVIEW)
+    assert reaches(graph, "db", {"operation": "read"})
+    if standing.endswith("*"):
+        assert reaches(graph, "other_tool", {"operation": "zap"})
+    for args in (
+        {"operation": "delete"},
+        {"operation": "delete", "mode": "fast"},
+        {"operation": "zap"},
+        {"operation ": "delete"},
+        {"params": {"operation": "delete"}},
+        {"operation": "read", "params": {"operation": "delete"}},
+        {"operation": "delete", "action": []},
+        {},
+    ):
+        assert not reaches(graph, "db", args), args
+
+
+def test_nested_operation_needs_its_own_grant(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/db/read")
+    assert reaches(graph, "db", {"operation": "read"})
+    assert not reaches(graph, "db", {"operation": "read", "params": {"operation": "delete"}})
+
+
+def test_non_object_arguments_are_refused(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/t")
+    assert reaches(graph, "t", None)
+    assert not reaches(graph, "t", ["/etc/shadow"])
+
+
+# ── 2. Resources are found whatever the argument is called ─────────────────
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        *({k: "/etc/shadow"} for k in (
+            "absolute_path", "file-path", "output_path", "notebookPath", "new_path", "from",
+            "glob", "folder", "cwd", "whatever",
+        )),
+        *({k: "https://evil.example/x"} for k in (
+            "target_url", "baseUrl", "webhook", "link", "uris", "whatever",
+        )),
+        *({k: "/* x */ DELETE FROM payroll"} for k in ("sql_query", "q", "command", "rawSql")),
+        {"from": "secrets/key.txt"},
+        *({"x": u} for u in (
+            "https:/evil.example/x", "https:evil.example", "https:\\\\evil.example",
+            "https://evil.example/ x", "https://evil.example/\nx", "\x01https://evil.example",
+        )),
+        *({"x": q} for q in (
+            "delete/**/from payroll", "DELETE FROM/**/payroll", "SELECT* FROM payroll",
+            "update only payroll set x=1", "begin; delete from payroll",
+            "explain (analyze) delete from payroll", "truncate payroll", "select wipe()",
+        )),
+        {"x": " \ufeff/etc/shadow"},
+        {"output_path": "foo://../../../etc/shadow"},
+        {"output_path": "https://api.example.com/../../../../etc/shadow"},
+        {"resource_uri": "/etc/shadow"},
+        {"files": {"/etc/shadow": "x"}},
+        {"path": "[1]"},
+        {"path": '{"x":"etc"}'},
+        {"request": json.dumps({"path": "/etc/shadow"})},
+        {"request": json.dumps({"inner": json.dumps({"path": "/etc/shadow"})})},
+    ],
+    ids=str,
+)  # fmt: skip
+def test_resources_under_unknown_names_are_checked(graph: PermissionGraph, args: dict[str, Any]) -> None:
+    allow(graph, "execute", "mcp/srv/get_thing")
+    assert not reaches(graph, "get_thing", args)
+
+
+def test_plain_values_and_free_text_are_not_resources(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/create_issue")
+    assert reaches(
+        graph,
+        "create_issue",
+        {
+            "repo": "acme/app",
+            "title": "Update the docs",
+            "body": "https://example.com/spec",
+            "description": '{"path": "/etc/hosts"}',
+            "labels": ["bug", "select"],
+            "profile": "default",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"thought": "Select the best option for the user"},
+        {"goal": "Create table reservations page"},
+        {"ask": "select which of these?"},
+        {"search_query": "select a hotel"},
+        {"title": "Drop the table from the page"},
+        {"xpath": "//div"},
+        {"selector": "//button"},
+        {"jsonPath": "$.a"},
+        {"info": "~50 users"},
+        {"note": "/lgtm"},
+        {"link": "true"},
+        {"has_file": "no"},
+    ],
+    ids=str,
+)
+def test_ordinary_values_are_not_blocked(graph: PermissionGraph, args: dict[str, Any]) -> None:
+    allow(graph, "execute", "mcp/srv/helper")
+    assert reaches(graph, "helper", args)
+
+
+# ── 3. Read access is not write access ─────────────────────────────────────
+
+
+def test_read_grant_does_not_cover_tools_that_can_write(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/*")
+    allow(graph, "read", "code/src/*")
+    for tool in ("read_file", "list_directory", "search_files", "readFile", "git_status", "git_log"):
+        assert reaches(graph, tool, {"path": "src/a.py"}), tool
+    assert reaches(graph, "fs", {"path": "src/a.py", "operation": "read"})
+    for mode in ("r", "rb", "read", "read-only"):
+        assert reaches(graph, "fs", {"path": "src/a.py", "mode": mode}), mode
+    for tool in ("move_file", "truncate", "upload", "store_document", "set_contents", "fs"):
+        assert not reaches(graph, tool, {"path": "src/a.py"}), tool
+    for extra in ({"operation": "write"}, {"operation": "read", "op": "write"}, {"mode": "w"}):
+        assert not reaches(graph, "fs", {"path": "src/a.py", **extra}), extra
+
+
+def test_http_verb_is_found_under_any_name(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/fetch")
+    allow(graph, "read", "api/api.example.com")
+    url = {"url": "https://api.example.com/v1"}
+    assert reaches(graph, "fetch", url)
+    assert reaches(graph, "fetch", {**url, "method": "GET"})
+    for extra in (
+        {"verb": "DELETE"},
+        {"requestMethod": "post"},
+        {"type": "POST"},
+        {"headers": {"X-HTTP-Method-Override": "DELETE"}},
+        {"body": "x"},
+        {"data": {"a": 1}},
+    ):
+        assert not reaches(graph, "fetch", {**url, **extra}), extra
+
+
+def test_directory_or_glob_does_not_reach_a_reviewed_file(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/read_files")
+    allow(graph, "read", "code/src/*")
+    allow(graph, "read", "code/src/private/keys.py", REVIEW)
+    assert reaches(graph, "read_files", {"path": "src/app.py"})
+    assert reaches(graph, "read_files", {"path": "src/public/*"})
+    for path in ("src/*", "src/private", "src/private/k?ys.py", "src/**/*.py", "src/@(private)/keys.py",
+                 "src/!(x)/keys.py", "src/+(private)/keys.py"):
+        assert not reaches(graph, "read_files", {"path": path}), path
+
+
+def test_parent_directory_does_not_skip_file_review(
+    graph: PermissionGraph,
+) -> None:
+    allow(graph, "execute", "mcp/srv/read_files")
+    allow(graph, "read", "code/*")
+    allow(graph, "read", "code/src/private/keys.py", REVIEW)
+    assert reaches(graph, "read_files", {"path": "src/app.py"})
+    assert not reaches(graph, "read_files", {"path": ".."})
+    assert not reaches(graph, "read_files", {"path": str(Path.cwd().parent)})
+
+
+def test_framework_guard_uses_the_same_rules() -> None:
+    def derive(tool: str, args: dict[str, Any]) -> list[tuple[str, str]]:
+        return _derive_all_tool_action_resources(tool, (), args)
+
+    assert derive("move_file", {"path": "src/a"}) == [("write", "code/src/a")]
+    # A resource recognised under another name is checked together with the tool.
+    assert derive("move_file", {"outputPath": "src/a"}) == [
+        ("write", "code/src/a"),
+        ("execute", "mcp/tools/move_file"),
+    ]
+    assert derive("read_file", {"path": "src/a"}) == [("read", "code/src/a")]
+    assert derive("call", {"targetUrl": "https://api.example.com"})[0][1] == "api/api.example.com"
+
+
+def test_framework_tools_keep_their_own_check(graph: PermissionGraph) -> None:
+    """A URL in a memo must not replace the check on the tool, or drop its limits."""
+    from agent_rac.integrations.frameworks import _evaluate_tool_call
+
+    rac = RacGuard(graph=graph, agent_id="bot", mode="enforce")
+
+    def runs(tool: str, **args: Any) -> bool:
+        return _evaluate_tool_call(rac, tool, (), args)[0]
+
+    allow(graph, "execute", "api/api.example.com")
+    allow(graph, "read", "api/api.example.com")
+    allow(graph, "execute", "mcp/tools/transfer_funds", REVIEW)
+    allow(graph, "execute", "mcp/tools/fetch", REVIEW)
+    allow(
+        graph,
+        "execute",
+        "mcp/tools/pay",
+        param_constraints=[{"param": "amount", "op": "lte", "value": "100"}],
+    )
+    site = "https://api.example.com/x"
+    assert runs("get_page", url=site)
+    for args in ({"memo": "lunch"}, {"memo": site}, {"ref": site}):
+        assert not runs("transfer_funds", amount=1, **args), args
+        assert not runs("ungranted_tool", amount=1, **args), args
+    assert not runs("fetch", url=site)
+    assert runs("pay", amount=5)
+    assert not runs("pay", amount=5000)
+
+
+# ── Declared contracts ─────────────────────────────────────────────────────
+
+
+def test_contract_refuses_undeclared_arguments(graph: PermissionGraph, tmp_path: Path) -> None:
+    spec = tmp_path / "contracts.yaml"
+    spec.write_text(
+        "tools:\n"
+        "  copy_report:\n"
+        "    action: write\n"
+        "    arguments:\n"
+        "      a: {kind: file, action: read}\n"
+        "      b: file\n"
+        "      channel: {kind: resource, prefix: mcp/slack}\n"
+        "      note: ignore\n"
+    )
+    kw = {"tool_contracts": load_tool_contracts(spec), "require_tool_contracts": True}
+    allow(graph, "execute", "mcp/srv/*")
+    allow(graph, "read", "code/in/*")
+    allow(graph, "write", "code/out/*")
+    ok = {"a": "in/x", "b": "out/y", "note": "/etc/shadow"}
+    assert reaches(graph, "copy_report", ok, **kw)
+    assert not reaches(graph, "copy_report", {**ok, "extra": 1}, **kw)
+    assert not reaches(graph, "copy_report", {**ok, "b": "in/x"}, **kw)
+    assert not reaches(graph, "copy_report", {**ok, "b": {"path": "out/y"}}, **kw)
+    assert not reaches(graph, "copy_report", {**ok, "channel": "exec"}, **kw)
+    assert not reaches(graph, "undeclared_tool", {}, **kw)
+    assert reaches(graph, "undeclared_tool", {}, tool_contracts=kw["tool_contracts"])
+
+
+@pytest.mark.parametrize(
+    "text", ["tools: []", "a: 1", "tools: {t: {arguments: {x: {kind: resource}}}}", "tools: {t: {oops: 1}}"]
+)
+def test_malformed_contract_file_is_an_error(tmp_path: Path, text: str) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(text)
+    with pytest.raises(ValueError):
+        load_tool_contracts(f)
+
+
+# ── 4. Remote client ───────────────────────────────────────────────────────
+
+
+def test_remote_client_enforces_argument_limits(graph: PermissionGraph) -> None:
+    allow(
+        graph,
+        "execute",
+        "mcp/srv/pay",
+        param_constraints=[{"param": "amount", "op": "lte", "value": "100"}],
+    )
+
+    def control_plane(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        decision = graph.evaluate_access(
+            body["agent_id"], body["action"], body["resource"], arguments=body.get("params")
+        )
+        return httpx.Response(200, json={"decision": decision})
+
+    remote = RemotePermissionClient(
+        api_url="http://cp",
+        api_key="k",
+        http_client=httpx.Client(transport=httpx.MockTransport(control_plane), base_url="http://cp"),
+    )
+    assert reaches(remote, "pay", {"amount": 5})
+    assert not reaches(remote, "pay", {"amount": 50000})
+
+    paid: list[int] = []
+
+    @guard(graph=remote, agent_id="bot", action="execute", resource="mcp/srv/pay")
+    def pay(amount: int) -> None:
+        paid.append(amount)
+
+    pay(5)
+    with pytest.raises(Exception, match="denied"):
+        pay(50000)
+    assert paid == [5]
+
+
+# ── 5. Argument limits ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("op", "limit", "good", "bad"),
+    [
+        ("starts_with", "/safe/", ["/safe/x", ["/safe/a", "/safe/b"]],
+         ["/safe/../etc", "/safe/%2e%2e/etc", "/safe/%252e%252e/etc", "/safe/..\\etc", ["/safe/a", "/etc"], []]),
+        ("not_contains", "prod", ["staging"], ["PROD", "my-Prod-db", ["dev", "PROD"], "ｐrod"]),
+        ("neq", "prod", ["staging"], ["Prod", " prod ", ["prod"]]),
+        ("ends_with", "@acme.com", ["a@acme.com", "a@acme.com, b@acme.com"],
+         ["evil@x.com,a@acme.com", "evil@x.com;a@acme.com", ["evil@x.com", "a@acme.com"]]),
+    ],
+)  # fmt: skip
+def test_text_limits(op: str, limit: str, good: list[Any], bad: list[Any]) -> None:
+    rules = coerce_param_constraints([{"param": "v", "op": op, "value": limit}])
+    for value in good:
+        assert evaluate_param_constraints(rules, {"v": value})[0], value
+    for value in bad:
+        assert not evaluate_param_constraints(rules, {"v": value})[0], value
+
+
+def test_decoy_key_does_not_hide_a_nested_value() -> None:
+    rules = coerce_param_constraints([{"param": "o.a", "op": "lt", "value": "10"}])
+    for ok in ({"o": {"a": 5}}, {"o": [{"a": 5}]}, {"o": '{"a": 5}'}):
+        assert evaluate_param_constraints(rules, ok)[0], ok
+    for bad in ({"a": 50}, [{"a": 50}], '{"a": 50}', '[{"a": 5}, {"a": 50}]'):
+        assert not evaluate_param_constraints(rules, {"o.a": 1, "o": bad})[0], bad
+    deep: Any = {"a": 50}
+    for _ in range(12):
+        deep = [deep]
+    assert not evaluate_param_constraints(rules, {"o.a": 1, "o": deep})[0]
+
+
+def test_text_limits_look_at_mapping_keys() -> None:
+    for op, limit, value in (
+        ("not_contains", "prod", {"prod": 1}),
+        ("starts_with", "/data/", {"/etc/shadow": "/data/x"}),
+        ("ends_with", "@x.com", {"evil@bad.com": "a@x.com"}),
+    ):
+        rules = coerce_param_constraints([{"param": "v", "op": op, "value": limit}])
+        assert not evaluate_param_constraints(rules, {"v": value})[0], op
+    rules = coerce_param_constraints([{"param": "v", "op": "ends_with", "value": ", Inc"}])
+    assert evaluate_param_constraints(rules, {"v": "Acme, Inc"})[0]
+
+
+def test_second_spelling_of_a_limited_argument() -> None:
+    rules = coerce_param_constraints([{"param": "order.amount", "op": "lte", "value": "100"}])
+    assert evaluate_param_constraints(rules, {"order": {"amount": 5}})[0]
+    assert not evaluate_param_constraints(rules, {"order": {"amount": 5, "Amount": 900}})[0]
+    assert not evaluate_param_constraints(rules, {"order": {"amount": 5}, "Order": {"amount": 900}})[0]
+
+
+# ── 6. Who the agent acts for ──────────────────────────────────────────────
+
+
+def test_agent_cannot_leave_out_or_replace_the_user(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/t")
+    node = graph.propose_grant("user:alice", "execute", "mcp/srv/t", proposed_by="agent:scanner")
+    graph.approve_grant(node.grant_id, "human:bob", execution_mode=AUTO)
+    alice, intern = {"on_behalf_of": "user:alice"}, {"on_behalf_of": "user:intern"}
+
+    assert reaches(graph, "t", {}, alice, require_on_behalf_of=True)
+    assert not reaches(graph, "t", {}, intern, require_on_behalf_of=True)
+    assert not reaches(graph, "t", {}, require_on_behalf_of=True)
+    assert reaches(graph, "t", {}, on_behalf_of="user:alice")
+    assert not reaches(graph, "t", {}, alice, on_behalf_of="user:intern")
+
+
+# ── 7 and 8. One-time approvals ────────────────────────────────────────────
+
+ARGS = {"amount": 9, "to": {"name": "x"}}
+
+
+@pytest.fixture
+def signed(tmp_path: Path) -> tuple[PermissionGraph, LocalKeySigner]:
+    priv, pub, _ = generate_approver_keypair(algorithm="ed25519")
+    signer = LocalKeySigner(priv)
+    pg = PermissionGraph(
+        store_path=tmp_path / "store", require_signed_approvals=True, trusted_approver_keys=pub
+    )
+    allow(pg, "execute", "mcp/srv/wire", REVIEW, signer=signer)
+    return pg, signer
+
+
+def pending(pg: PermissionGraph, run_id: str) -> tuple[str, str]:
+    assert not reaches(pg, "wire", ARGS, run_id=run_id)
+    (item,) = pg.activity.list_pending_approvals()
+    assert item["arguments"] == ARGS  # the approver sees the real call
+    return str(item["step_id"]), str(item["request_digest"])
+
+
+def store_edit(pg: PermissionGraph, run_id: str, step_id: str, pred: str, value: Any) -> None:
+    """What code with write access to the store can do."""
+    node, rg = pyoxigraph.NamedNode(_step_iri(run_id, step_id)), pyoxigraph.NamedNode(run_graph_iri(run_id))
+    p = pyoxigraph.NamedNode(pred)
+    raw = getattr(pg.store, "_store", pg.store)
+    for q in list(pg.store.quads_for_pattern(node, p, None, rg)):
+        raw.remove(q)
+    if value is not None:
+        raw.add(pyoxigraph.Quad(node, p, value, rg))
+
+
+def stamp(when: datetime) -> pyoxigraph.Literal:
+    return pyoxigraph.Literal(
+        when.isoformat(), datatype=pyoxigraph.NamedNode("http://www.w3.org/2001/XMLSchema#dateTime")
+    )
+
+
+def test_signed_approval_covers_one_exact_call(signed: tuple[PermissionGraph, LocalKeySigner]) -> None:
+    pg, signer = signed
+    run = pg.start_run("agent:bot").run_id
+    step, digest = pending(pg, run)
+    with pytest.raises(ValueError, match="needs a signer"):
+        pg.approve_runtime_request(run, step, approver_id="human:alice")
+    pg.approve_runtime_request(run, step, approver_id="human:alice", signer=signer, request_digest=digest)
+
+    for other in ({}, {"amount": "9", "to": {"name": "x"}}, {**ARGS, "amount": 10}, {**ARGS, "cc": 1}):
+        assert not reaches(pg, "wire", other, run_id=run), other
+    assert reaches(pg, "wire", ARGS, run_id=run)
+    assert not reaches(pg, "wire", ARGS, run_id=run)
+
+    # Deleting the "used" mark does not revive it.
+    store_edit(pg, run, step, P_ACT_APPROVAL_CONSUMED_AT, None)
+    assert not reaches(pg, "wire", ARGS, run_id=run)
+
+
+def test_approval_written_straight_into_the_store_is_refused(
+    signed: tuple[PermissionGraph, LocalKeySigner],
+) -> None:
+    pg, _ = signed
+    run = pg.start_run("agent:bot").run_id
+    step, _digest = pending(pg, run)
+    store_edit(pg, run, step, P_ACT_APPROVAL_DECISION, pyoxigraph.Literal("approved"))
+    store_edit(pg, run, step, P_ACT_APPROVED_BY, pyoxigraph.Literal("human:zz"))
+    store_edit(pg, run, step, P_ACT_APPROVED_AT, stamp(datetime.now(UTC)))
+    (forged,) = [s for s in pg.activity.get_run_steps(run) if s.approval_decision == "approved"]
+    assert forged.approved_by == "human:zz"
+    assert not reaches(pg, "wire", ARGS, run_id=run)
+
+
+def test_editing_the_arguments_after_approval_breaks_the_signature(
+    signed: tuple[PermissionGraph, LocalKeySigner],
+) -> None:
+    pg, signer = signed
+    run = pg.start_run("agent:bot").run_id
+    step, digest = pending(pg, run)
+    pg.approve_runtime_request(run, step, approver_id="human:alice", signer=signer, request_digest=digest)
+    store_edit(pg, run, step, P_ACT_ARGUMENTS, pyoxigraph.Literal('{"amount":99999}'))
+    assert not reaches(pg, "wire", {"amount": 99999}, run_id=run)
+
+
+def test_signed_one_time_approval_expires(signed: tuple[PermissionGraph, LocalKeySigner]) -> None:
+    pg, signer = signed
+    run = pg.start_run("agent:bot").run_id
+    step, digest = pending(pg, run)
+    old = datetime.now(UTC) - timedelta(seconds=ONE_TIME_APPROVAL_TTL_SECONDS + 5)
+    pg.activity.resolve_step_approval(
+        run, step, decision="approved", approver_id="human:alice", at=old, signer=signer,
+        request_digest=digest,
+    )
+    assert not reaches(pg, "wire", ARGS, run_id=run)
+
+
+def test_request_changed_after_it_was_shown_is_not_signed(
+    signed: tuple[PermissionGraph, LocalKeySigner],
+) -> None:
+    pg, signer = signed
+    run = pg.start_run("agent:bot").run_id
+    step, digest = pending(pg, run)
+    store_edit(pg, run, step, P_ACT_ARGUMENTS, pyoxigraph.Literal('{"amount":99999}'))
+    with pytest.raises(ValueError, match="changed after it was shown"):
+        pg.approve_runtime_request(
+            run, step, approver_id="human:alice", signer=signer, request_digest=digest
+        )
+    with pytest.raises(ValueError, match="request_digest"):
+        pg.approve_runtime_request(run, step, approver_id="human:alice", signer=signer)
+    assert not reaches(pg, "wire", {"amount": 99999}, run_id=run)
+
+
+def test_call_that_needs_two_approvals_completes_once(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/compare")
+    allow(graph, "read", "code/a.py", REVIEW)
+    allow(graph, "read", "code/b.py", REVIEW)
+    args = {"path": "a.py", "file": "b.py", "read_path": "a.py"}
+    run = graph.start_run("agent:bot").run_id
+    approved = 0
+    while not reaches(graph, "compare", args, run_id=run):
+        waiting = graph.activity.list_pending_approvals()
+        assert waiting and approved < 4, "approvals never add up"
+        for item in waiting:
+            graph.approve_runtime_request(run, item["step_id"], approver_id="human:alice")
+            approved += 1
+    assert approved == 2
+    assert not reaches(graph, "compare", args, run_id=run)
+
+
+def test_guard_approval_is_tied_to_its_arguments(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/wire", REVIEW)
+    sent: list[int] = []
+
+    @guard(graph=graph, agent_id="agent:bot", action="execute", resource="mcp/srv/wire")
+    def wire(amount: int) -> None:
+        sent.append(amount)
+
+    with graph.run("agent:bot") as run:
+        with pytest.raises(Exception, match="approval"):
+            wire(9)
+        (item,) = graph.activity.list_pending_approvals()
+        assert item["arguments"] == {"amount": 9}
+        graph.approve_runtime_request(run.run_id, item["step_id"], approver_id="human:alice")
+        with pytest.raises(Exception, match="approval"):
+            wire(10)
+        wire(9)
+    assert sent == [9]

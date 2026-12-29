@@ -57,6 +57,8 @@ Enforcement (`can_act`, `@rac.guard`, `rac mcp-proxy`, `rac check`) verifies:
 - Earliest expiry `min(effective_until, approved_effective_until)` and absence of stripped or duplicate injected triples.
 - The Ed25519-signed monotonic `SignedRevocationList` (failing closed if deleted, tampered with, or rolled back below the enforcer's high-water mark).
 
+**One-time approvals** of a single Review call are signed as well. The signature covers the run, agent, action, resource and exact arguments, so an approval written into the store by hand, or reused for a different call, is refused. The approver's tool also sends back a fingerprint of the request it displayed (`request_digest`), and nothing is signed if the stored request has changed since. A signed one-time approval is valid for 15 minutes and is used once. The record of used approvals is held in memory: after an enforcer restart, an agent that can delete marks from the store could reuse an approval until those 15 minutes end.
+
 ### 3. Cold-Start Full-Disk Rollback Boundary
 
 - If an agent has full write access to the host filesystem and rolls back the embedded Oxigraph directory before a fresh enforcer starts, `--max-ttl` caps the maximum exposure window.

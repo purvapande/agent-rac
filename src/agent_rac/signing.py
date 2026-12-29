@@ -79,6 +79,7 @@ _PUBLIC_KEY_TYPES: tuple[type[Any], ...] = (
 )
 
 _DOMAIN_PREFIX = b"agent-rac:approval:v1\n"
+_RUNTIME_DOMAIN_PREFIX = b"agent-rac:runtime-approval:v1\n"
 _REVOCATION_DOMAIN_PREFIX = b"agent-rac:revocation-list:v1\n"
 _SNAPSHOT_DOMAIN_PREFIX = b"agent-rac:policy-snapshot:v1\n"
 
@@ -361,6 +362,34 @@ def canonical_approval_payload(
         obj["param_constraints"] = param_constraints
     encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return _DOMAIN_PREFIX + encoded
+
+
+def canonical_runtime_approval_payload(
+    *,
+    store_id: str,
+    run_id: str,
+    step_id: str,
+    agent_id: str,
+    action: str,
+    resource: str,
+    arguments_json: str,
+    approved_by: str,
+    approved_at: datetime,
+) -> bytes:
+    """Bytes signed for one approval of one call, including its exact arguments."""
+    obj = {
+        "store_id": store_id,
+        "run_id": run_id,
+        "step_id": step_id,
+        "agent_id": agent_id,
+        "action": action,
+        "resource": resource,
+        "arguments": arguments_json,
+        "approved_by": approved_by,
+        "approved_at": _iso_utc(approved_at),
+    }
+    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return _RUNTIME_DOMAIN_PREFIX + encoded
 
 
 def canonical_revocation_list_payload(

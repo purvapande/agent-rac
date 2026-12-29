@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
+from urllib.parse import unquote
 
 from pydantic import BaseModel, field_validator
 
@@ -142,21 +144,83 @@ def _lookup_param_values(arguments: dict[str, Any], path: str) -> list[Any]:
     ``{"order.amount": 10, "order": {"amount": 50000}}`` from bypassing a
     nested constraint on ``order.amount``.
     """
-    found: list[Any] = []
-    if path in arguments:
-        found.append(arguments[path])
+    found = _spellings(arguments, path)
     if "." in path:
-        cur: Any = arguments
-        matched_nested = True
+        level: list[Any] = [arguments]
         for part in path.split("."):
-            if isinstance(cur, dict) and part in cur:
-                cur = cur[part]
-            else:
-                matched_nested = False
-                break
-        if matched_nested:
-            found.append(cur)
+            level = [v for cur in level for obj in _objects(cur) for v in _spellings(obj, part)]
+        found.extend(level)
     return found
+
+
+def _objects(val: Any, depth: int = 8) -> list[dict[str, Any]]:
+    """Mappings at *val*: itself, the items of a list, or an object packed in a JSON string."""
+    if depth <= 0:
+        msg = "Tool arguments exceed maximum inspection depth (fail-closed)"
+        raise ValueError(msg)
+    if isinstance(val, dict):
+        return [val]
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return [o for v in val for o in _objects(v, depth - 1)]
+    if isinstance(val, str) and val.strip()[:1] in ("{", "["):
+        try:
+            return _objects(json.loads(val), depth - 1)
+        except json.JSONDecodeError:
+            return []
+    return []
+
+
+def _spellings(obj: dict[str, Any], name: str) -> list[Any]:
+    """Values under *name* in any letter case or padding, so a second spelling cannot hide."""
+    want = name.strip().casefold()
+    return [v for k, v in obj.items() if str(k).strip().casefold() == want]
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold().strip()
+
+
+def _string_leaves(val: Any) -> list[str]:
+    if isinstance(val, dict):
+        return [s for k, v in val.items() for s in (str(k), *_string_leaves(v))]
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return [s for v in val for s in _string_leaves(v)]
+    return [str(val)]
+
+
+def _holds_mapping(val: Any) -> bool:
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return any(_holds_mapping(v) for v in val)
+    return isinstance(val, dict)
+
+
+def _escapes_prefix(text: str) -> bool:
+    """True if *text* contains a ``..`` path segment, plain or percent-encoded."""
+    for _ in range(4):
+        if ".." in re.split(r"[/\\]", text):
+            return True
+        decoded = unquote(text)
+        if decoded == text:
+            return False
+        text = decoded
+    return True
+
+
+def _string_op_ok(op: str, actual: str, expected: str) -> bool:
+    if op == "contains":
+        return expected in actual
+    if op == "not_contains":
+        # Refusals ignore letter case and look-alike forms: ``PROD`` is still ``prod``.
+        return _fold(expected) not in _fold(actual)
+    if op == "starts_with":
+        return actual.startswith(expected) and not (
+            re.search(r"[/\\]", expected) and _escapes_prefix(actual)
+        )
+    # ends_with: every entry of a separated list ("a@x.com, b@y.com") must match.
+    if re.search(r"[,;\n]", expected):
+        return actual.endswith(expected)
+    parts = [p.strip() for p in re.split(r"[,;\n]", actual) if p.strip()]
+    return bool(parts) and all(p.endswith(expected) for p in parts)
 
 
 def _lookup_param(arguments: dict[str, Any], path: str) -> tuple[bool, Any]:
@@ -177,7 +241,10 @@ def evaluate_param_constraints(
         return False, "Missing runtime tool arguments for constrained grant"
 
     for c in constraints:
-        values = _lookup_param_values(arguments, c.param)
+        try:
+            values = _lookup_param_values(arguments, c.param)
+        except (ValueError, RecursionError) as exc:
+            return False, f"Constraint failed: cannot read '{c.param}' ({exc})"
         if not values or any(v is None for v in values):
             return False, f"Constraint failed: missing parameter '{c.param}' (requires {c.label()})"
 
@@ -202,17 +269,16 @@ def evaluate_param_constraints(
                     equal = a_num == t_num
                 else:
                     equal = str(actual) == c.value
+                if c.op == "neq" and not equal:
+                    # A refused value stays refused in another case or inside a list.
+                    equal = any(_fold(s) == _fold(c.value) for s in _string_leaves(actual))
                 if (c.op == "eq" and not equal) or (c.op == "neq" and equal):
                     return False, f"Constraint failed: {c.label()} (got {actual!r})"
             else:
-                s_actual = str(actual)
-                if c.op == "contains" and c.value not in s_actual:
-                    return False, f"Constraint failed: {c.label()}"
-                if c.op == "not_contains" and c.value in s_actual:
-                    return False, f"Constraint failed: {c.label()}"
-                if c.op == "starts_with" and not s_actual.startswith(c.value):
-                    return False, f"Constraint failed: {c.label()}"
-                if c.op == "ends_with" and not s_actual.endswith(c.value):
+                leaves = _string_leaves(actual)
+                # A mapping has no single text, so it cannot satisfy a limit on what must match.
+                shapeless = c.op != "not_contains" and _holds_mapping(actual)
+                if not leaves or shapeless or not all(_string_op_ok(c.op, s, c.value) for s in leaves):
                     return False, f"Constraint failed: {c.label()}"
 
     return True, ""

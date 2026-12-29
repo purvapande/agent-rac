@@ -21,7 +21,6 @@ import functools
 import inspect
 import json
 import logging
-import os
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from typing import Any
 
@@ -46,9 +45,6 @@ from ..guard import (
 logger = logging.getLogger(__name__)
 
 ResourceMapping = Mapping[str, str | tuple[str, str]]
-
-_FILE_WRITE_HINTS = ("write", "edit", "save", "create", "update", "append", "patch")
-_FILE_DELETE_HINTS = ("delete", "remove", "unlink", "rm", "purge")
 
 
 class GuardrailDecision(BaseModel):
@@ -77,16 +73,15 @@ def _merge_call_kwargs(
     return merged
 
 
-def _infer_file_action(tool_name: str, default_action: str) -> str:
+def _infer_file_action(
+    tool_name: str, default_action: str, arguments: Mapping[str, Any] | None = None
+) -> str:
+    from ..argument_rules import infer_file_action
+
     norm_default = _norm_action(default_action)
     if norm_default != "execute":
         return norm_default
-    lower = tool_name.lower()
-    if any(hint in lower for hint in _FILE_DELETE_HINTS):
-        return "delete"
-    if any(hint in lower for hint in _FILE_WRITE_HINTS):
-        return "write"
-    return "read"
+    return infer_file_action(tool_name, arguments)
 
 
 _SQL_TOOL_HINTS = (
@@ -114,7 +109,7 @@ def _iter_framework_arg_items(
     *,
     max_depth: int = 8,
 ) -> tuple[list[tuple[str, Any]], list[str]]:
-    """Recursively collect ``(lowercased_key, value)`` pairs and bare positional strings (B4, B5)."""
+    """Recursively collect ``(key, value)`` pairs and bare positional strings (B4, B5)."""
     kv_items: list[tuple[str, Any]] = []
     bare_strings: list[str] = []
 
@@ -126,7 +121,7 @@ def _iter_framework_arg_items(
             if isinstance(obj.get("args"), Mapping) and "name" in obj:
                 _walk(obj["args"], depth - 1)
             for raw_k, val in obj.items():
-                k = str(raw_k).strip().lower()
+                k = str(raw_k).strip()
                 if isinstance(val, Mapping):
                     _walk(val, depth - 1, k)
                 elif isinstance(val, (list, tuple)):
@@ -160,13 +155,8 @@ def _derive_all_tool_action_resources(
     extractor: ResourceExtractor | None = None,
 ) -> list[tuple[str, str]]:
     """Deterministically derive ALL ``(action, resource)`` pairs for a framework tool call (A7, B4, B5)."""
-    from ..mcp_proxy import (
-        _ALL_FILE_ARG_KEYS,
-        _ALL_SQL_ARG_KEYS,
-        _ALL_URI_ARG_KEYS,
-        _ALL_URL_ARG_KEYS,
-        map_resource_uri,
-    )
+    from ..argument_rules import RESOURCE_KEYS, classify_items
+    from ..mcp_proxy import map_resource_uri
 
     kw = _merge_call_kwargs(args, kwargs)
     norm_default = _norm_action(default_action)
@@ -194,43 +184,20 @@ def _derive_all_tool_action_resources(
             derived.append(pair)
 
     sql_tool = any(h in (tool_name or "").strip().lower() for h in _SQL_TOOL_HINTS)
-    file_action = _infer_file_action(tool_name, norm_default)
+    file_action = _infer_file_action(tool_name, norm_default, kw)
     kv_items, bare_strings = _iter_framework_arg_items(args, kw)
 
-    # Check ALL recognized arguments — never short-circuit on the first match (B4)
-    for key, val in kv_items:
-        if isinstance(val, os.PathLike):
-            val = os.fspath(val)
-        if not isinstance(val, str):
-            continue
-        cleaned = val.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
-        if not cleaned:
-            continue
-
-        if key in _ALL_SQL_ARG_KEYS:
-            strict_sql = key in ("sql", "statement") or sql_tool or looks_like_sql(cleaned)
-            if strict_sql:
-                for a, r in parse_sql_resources(cleaned):
-                    _push(a, r)
-        elif key in _ALL_URI_ARG_KEYS:
-            low_val = cleaned.lower()
-            if low_val.startswith("file:"):
-                _push(file_action, map_resource_uri(cleaned))
-            elif low_val.startswith(("http://", "https://", "//")):
-                a, r = extract_http_resource("url", action=norm_default)((), {"url": cleaned})
+    # Check ALL recognized arguments, never short-circuit on the first match (B4)
+    for kind, value in classify_items(kv_items, sql_tool=sql_tool):
+        if kind == "sql":
+            for a, r in parse_sql_resources(value):
                 _push(a, r)
-        elif key in _ALL_URL_ARG_KEYS:
-            if cleaned.lower().startswith("file:"):
-                _push(file_action, map_resource_uri(cleaned))
-            else:
-                a, r = extract_http_resource("url", action=norm_default)((), {"url": cleaned})
-                _push(a, r)
-        elif key in _ALL_FILE_ARG_KEYS:
-            if cleaned.lower().startswith("file:"):
-                _push(file_action, map_resource_uri(cleaned))
-            else:
-                a, r = extract_file_resource("path", action=file_action)((), {"path": cleaned})
-                _push(a, r)
+        elif value.lower().startswith("file:"):
+            _push(file_action, map_resource_uri(value))
+        elif kind == "file":
+            _push(*extract_file_resource("path", action=file_action)((), {"path": value}))
+        elif kind == "url" or value.lower().startswith(("http://", "https://", "//")):
+            _push(*extract_http_resource("url", action=norm_default)((), {"url": value}))
 
     # Also inspect bare positional string arguments for SQL/URLs/file URIs (B5)
     for raw_s in bare_strings:
@@ -247,13 +214,18 @@ def _derive_all_tool_action_resources(
         elif low_s.startswith("file:"):
             _push(file_action, map_resource_uri(cleaned))
 
-    if derived:
+    # Resources named by the tool's own parameters (``path``, ``url``, ``query``) stand in for
+    # the tool. Anything merely recognised in a value is checked in addition to the tool:
+    # otherwise a URL in a memo field would replace the check on ``transfer_funds``.
+    if derived and any(str(k).strip().lower() in RESOURCE_KEYS for k, _ in kv_items):
         return derived
+    return [*derived, (norm_default, _tool_resource(tool_name, server_name))]
 
-    clean_name = tool_name.strip() or "unknown_tool"
-    clean_server = (server_name or "").strip()
-    fallback_resource = f"mcp/{clean_server}/{clean_name}" if clean_server else f"mcp/{clean_name}"
-    return [(norm_default, fallback_resource)]
+
+def _tool_resource(tool_name: str, server_name: str) -> str:
+    name = tool_name.strip() or "unknown_tool"
+    server = (server_name or "").strip()
+    return f"mcp/{server}/{name}" if server else f"mcp/{name}"
 
 
 def _derive_tool_action_resource(
@@ -375,12 +347,7 @@ def _evaluate_tool_call(
                 extractor=extractor,
             )
         except (ValueError, TypeError) as exc:
-            clean_name = tool_name.strip() or "unknown_tool"
-            clean_server = (server_name or "").strip()
-            fallback_res = (
-                f"mcp/{clean_server}/{clean_name}" if clean_server else f"mcp/{clean_name}"
-            )
-            derived_pairs = [(_norm_action(action), fallback_res)]
+            derived_pairs = [(_norm_action(action), _tool_resource(tool_name, server_name))]
             parse_error_reason = (
                 f"Failed to deterministically parse tool arguments (fail-closed): {exc}"
             )
@@ -390,9 +357,20 @@ def _evaluate_tool_call(
         denied_pair = derived_pairs[0]
     else:
         for req_act, req_res in derived_pairs:
-            if not guard._check_graph(req_act, req_res, on_behalf_of=resolved_obo):
+            decision, _ = guard._decide(
+                req_act, req_res, on_behalf_of=resolved_obo, arguments=merged_kwargs
+            )
+            if decision != "allow":
                 denied_pair = (req_act, req_res)
                 break
+        # A Review grant on the tool itself holds even when its arguments name resources.
+        tool_pair = ("execute", _tool_resource(tool_name, server_name))
+        if denied_pair is None and resource is None and tool_pair not in derived_pairs:
+            decision, _ = guard._decide(
+                *tool_pair, on_behalf_of=resolved_obo, arguments=merged_kwargs
+            )
+            if decision == "approval_required":
+                denied_pair = tool_pair
 
     if denied_pair is None:
         derived_action, derived_resource = derived_pairs[0]

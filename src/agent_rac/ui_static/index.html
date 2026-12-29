@@ -1630,7 +1630,7 @@
         const argsEntries = Object.entries(req.arguments || {});
         const argsHtml = argsEntries.length
           ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">${argsEntries.map(([k, v]) =>
-              `<span style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;border:1px solid var(--border);background:rgba(15,23,42,0.6);font-size:12px;"><span style="color:var(--muted);">${esc(k)}:</span> <code>${esc(v)}</code></span>`
+              `<span style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;border:1px solid var(--border);background:rgba(15,23,42,0.6);font-size:12px;"><span style="color:var(--muted);">${esc(k)}:</span> <code>${esc(v !== null && typeof v === 'object' ? JSON.stringify(v) : v)}</code></span>`
             ).join('')}</div>`
           : '';
         return `<div class="card" style="margin-bottom:12px;border-left:3px solid var(--amber);padding:14px 16px;">
@@ -1648,10 +1648,10 @@
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="sm" style="background:#16a34a;border-color:#16a34a;color:#fff;font-weight:600;padding:6px 12px;" data-action="approveRuntimeOnce" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" title="Allow only this single call in this run">Approve Once</button>
-              <button type="button" class="sm" style="padding:6px 12px;" data-action="approveRuntimeAndAuto" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" title="Allow this call and switch this permission from Review to Auto">Approve &amp; Switch to Auto</button>
+              <button type="button" class="sm" style="background:#16a34a;border-color:#16a34a;color:#fff;font-weight:600;padding:6px 12px;" data-action="approveRuntimeOnce" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" data-digest="${esc(req.request_digest)}" title="Allow only this single call in this run">Approve Once</button>
+              <button type="button" class="sm" style="padding:6px 12px;" data-action="approveRuntimeAndAuto" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" data-digest="${esc(req.request_digest)}" title="Allow this call and switch this permission from Review to Auto">Approve &amp; Switch to Auto</button>
             </div>
-            <button type="button" class="danger sm" style="padding:6px 12px;" data-action="denyRuntimeReq" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" title="Deny this call">Deny</button>
+            <button type="button" class="danger sm" style="padding:6px 12px;" data-action="denyRuntimeReq" data-run="${esc(req.run_id)}" data-step="${esc(req.step_id)}" data-digest="${esc(req.request_digest)}" title="Deny this call">Deny</button>
           </div>
         </div>`;
       }).join('');
@@ -1662,7 +1662,7 @@
       </div>` + rows + proposalsHtml;
     }
 
-    async function resolveRuntimeApproval(runId, stepId, mode) {
+    async function resolveRuntimeApproval(runId, stepId, mode, digest) {
       try {
         if (mode === 'deny') {
           await api(`/api/approvals/${encodeURIComponent(runId)}/${encodeURIComponent(stepId)}/deny`, {
@@ -1674,7 +1674,7 @@
           const switchToAuto = mode === 'auto';
           const res = await api(`/api/approvals/${encodeURIComponent(runId)}/${encodeURIComponent(stepId)}/approve`, {
             method: 'POST',
-            body: JSON.stringify({ switch_to_auto: switchToAuto }),
+            body: JSON.stringify({ switch_to_auto: switchToAuto, request_digest: digest }),
           });
           showBanner(
             res.switched_to_auto
@@ -4749,8 +4749,8 @@
       else if (act === 'closeLineageModal') document.getElementById('lineage-modal').classList.add('hidden');
       else if (act === 'unlockSession') unlockSession();
       else if (act === 'dismissBanner') btn.parentElement.classList.add('hidden');
-      else if (act === 'approveRuntimeOnce') resolveRuntimeApproval(btn.dataset.run, btn.dataset.step, 'once');
-      else if (act === 'approveRuntimeAndAuto') resolveRuntimeApproval(btn.dataset.run, btn.dataset.step, 'auto');
+      else if (act === 'approveRuntimeOnce') resolveRuntimeApproval(btn.dataset.run, btn.dataset.step, 'once', btn.dataset.digest);
+      else if (act === 'approveRuntimeAndAuto') resolveRuntimeApproval(btn.dataset.run, btn.dataset.step, 'auto', btn.dataset.digest);
       else if (act === 'denyRuntimeReq') resolveRuntimeApproval(btn.dataset.run, btn.dataset.step, 'deny');
       else if (act === 'approveGrant') approveGrant(arg);
       else if (act === 'rejectGrant') rejectGrant(arg);

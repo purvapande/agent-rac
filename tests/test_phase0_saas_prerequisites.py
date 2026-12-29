@@ -335,7 +335,7 @@ class TestRemotePermissionClient(unittest.TestCase):
                 {
                     "grant_id": "g-review",
                     "action": "write",
-                    "resource": "table/orders",
+                    "resource": "table/invoices",
                     "execution_mode": "require_human_approval",
                     "status": "approved",
                 },
@@ -375,13 +375,67 @@ class TestRemotePermissionClient(unittest.TestCase):
         self.assertEqual(check_calls, 0)
 
         # Review grant MUST bypass snapshot cache and evaluate live
-        rec_rev = remote.explain_access("bot-1", "write", "table/orders", at=now)
+        rec_rev = remote.explain_access("bot-1", "write", "table/invoices", at=now)
         self.assertEqual(rec_rev.decision, "deny")
         self.assertEqual(check_calls, 1)
 
         # Parameterized check MUST bypass snapshot cache and evaluate live
         remote.explain_access("bot-1", "read", "table/orders", params={"amount": 10}, at=now)
         self.assertEqual(check_calls, 2)
+
+    def test_snapshot_cache_goes_live_for_review_and_other_times(self) -> None:
+        priv_pem, pub_pem, _ = generate_approver_keypair(algorithm="ed25519")
+        now = datetime.now(UTC)
+
+        def grant(gid: str, action: str, resource: str, mode: str) -> dict[str, str]:
+            return {
+                "grant_id": gid,
+                "action": action,
+                "resource": resource,
+                "execution_mode": mode,
+                "status": "approved",
+            }
+
+        snap = sign_policy_snapshot(
+            LocalKeySigner(priv_pem),
+            tenant_id="acme",
+            agent_id="bot-1",
+            store_id="store-acme",
+            grants=[
+                grant("a", "read", "table/orders", "standing"),
+                grant("b", "read", "table/pay", "standing"),
+                grant("c", "write", "table/pay", "require_human_approval"),
+                grant("d", "read", "mcp/gh/delete", "standing"),
+                grant("e", "execute", "mcp/gh/*", "require_human_approval"),
+            ],
+            issued_at=now,
+            expires_at=now + timedelta(seconds=60),
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/snapshot"):
+                return httpx.Response(200, json=snap.model_dump(mode="json"))
+            return httpx.Response(200, json={"decision": "deny"})
+
+        remote = RemotePermissionClient(
+            api_url="https://api.agentrac.test",
+            api_key="tok-123",
+            tenant_id="acme",
+            trusted_approver_keys=pub_pem,
+            cache_ttl_seconds=60,
+            http_client=httpx.Client(
+                base_url="https://api.agentrac.test", transport=httpx.MockTransport(handler)
+            ),
+        )
+        ask = remote.explain_access
+        self.assertEqual(ask("bot-1", "read", "table/orders").decision, "allow")
+        self.assertEqual(ask("bot-1", "read", "table/orders", arguments={"x": 1}).decision, "allow")
+        # A Review grant that covers the request wins over the standing one, as it does locally.
+        self.assertEqual(ask("bot-1", "read", "table/pay").decision, "deny")
+        self.assertEqual(ask("bot-1", "read", "mcp/gh/delete").decision, "deny")
+        # A chosen point in time cannot bring an expired snapshot back.
+        past = now - timedelta(hours=1)
+        self.assertEqual(ask("bot-1", "read", "table/orders", at=past).decision, "deny")
 
     def test_pair_device_and_credentials_file_permissions(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

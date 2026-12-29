@@ -232,7 +232,13 @@ class RemotePermissionClient:
         if run_id is not None or params is not None or on_behalf_of is not None:
             return None
 
-        ts = now or datetime.now(UTC)
+        # A question about another point in time is not for the cache, and expiry is always
+        # checked against the real clock.
+        ts = datetime.now(UTC)
+        if now is not None:
+            asked = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+            if abs((asked - ts).total_seconds()) > 5:
+                return None
         with self._lock:
             snap = self._snapshots.get(agent_id)
             min_seq = self._revocation_watermarks.get(snap.store_id, 0) if snap else 0
@@ -250,6 +256,17 @@ class RemotePermissionClient:
 
         revoked = snap.revocation_list.revoked_grants if snap.revocation_list else {}
         req_resource = resource.strip().rstrip("/")
+
+        # A Review grant that covers the resource wins over any standing grant: go live.
+        for g in snap.grants:
+            if g.get("execution_mode") == "standing" or str(g.get("grant_id") or "") in revoked:
+                continue
+            if not action_satisfies(str(g.get("action") or ""), action):
+                continue
+            base = str(g.get("resource") or "").strip().removesuffix("*").rstrip("/").casefold()
+            req = req_resource.casefold()
+            if not base or req == base or req.startswith(base + "/"):
+                return None
 
         for g in snap.grants:
             gid = str(g.get("grant_id") or "")
@@ -423,9 +440,14 @@ class RemotePermissionClient:
         at: datetime | None = None,
         run_id: str | None = None,
         params: dict[str, Any] | None = None,
+        arguments: dict[str, Any] | None = None,
         wait_for_approval: bool = True,
     ) -> DecisionRecord:
-        """Evaluate access via verified snapshot cache (if enabled) or live Control Plane API."""
+        """Evaluate access via verified snapshot cache (if enabled) or live Control Plane API.
+
+        *arguments* are the runtime tool arguments (the name ``PermissionGraph`` uses). They
+        are sent as ``params``, so the control plane can enforce argument limits.
+        """
         cached = self._try_snapshot_allow(
             agent_id,
             action,
@@ -449,8 +471,10 @@ class RemotePermissionClient:
             payload["at"] = at.isoformat()
         if run_id is not None:
             payload["run_id"] = run_id
+        if params is None:
+            params = arguments
         if params is not None:
-            payload["params"] = params
+            payload["params"] = json.loads(json.dumps(params, default=str))
 
         try:
             resp = self._client.post(
@@ -523,6 +547,7 @@ class RemotePermissionClient:
         at: datetime | None = None,
         run_id: str | None = None,
         params: dict[str, Any] | None = None,
+        arguments: dict[str, Any] | None = None,
         wait_for_approval: bool = True,
     ) -> bool:
         """Return ``True`` iff the remote control plane (or verified snapshot) allows access."""
@@ -534,6 +559,7 @@ class RemotePermissionClient:
             at=at,
             run_id=run_id,
             params=params,
+            arguments=arguments,
             wait_for_approval=wait_for_approval,
         )
         return record.decision == "allow"

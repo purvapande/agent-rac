@@ -272,6 +272,15 @@ def _cmd_mcp_proxy(args: argparse.Namespace) -> int:
         jsonl_path=getattr(args, "audit_jsonl", None),
     )
     audit_hook = make_mcp_proxy_audit_hook(sink) if sink is not None else None
+    contracts: Any = None
+    if getattr(args, "tool_contracts", None):
+        from .tool_contracts import load_tool_contracts
+
+        try:
+            contracts = load_tool_contracts(args.tool_contracts)
+        except (OSError, ValueError) as exc:
+            print(f"Error: cannot load tool contracts: {exc}", file=sys.stderr)
+            return 2
     transport = StdioMcpTransport(upstream_cmd)
     proxy: Any = McpPolicyProxy(
         graph,
@@ -281,6 +290,10 @@ def _cmd_mcp_proxy(args: argparse.Namespace) -> int:
         mode=args.mode,
         auto_propose=args.auto_propose,
         audit_hook=audit_hook,
+        on_behalf_of=getattr(args, "on_behalf_of", None),
+        require_on_behalf_of=bool(getattr(args, "require_on_behalf_of", False)),
+        tool_contracts=contracts,
+        require_tool_contracts=bool(getattr(args, "require_tool_contracts", False)),
     )
     try:
         proxy.run_stdio()
@@ -682,6 +695,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Seconds to hold-and-wait for live Review approval in cloud mode (default: 90).",
+    )
+    p_proxy.add_argument(
+        "--on-behalf-of",
+        default=None,
+        help="User every call acts for, e.g. user:alice. The agent can neither change nor omit it.",
+    )
+    p_proxy.add_argument(
+        "--require-on-behalf-of",
+        action="store_true",
+        help="Refuse calls that name no user. Use --on-behalf-of when the user is known.",
+    )
+    p_proxy.add_argument(
+        "--tool-contracts",
+        default=None,
+        help="YAML file declaring which arguments of each tool are files, URLs, SQL or resources.",
+    )
+    p_proxy.add_argument(
+        "--require-tool-contracts",
+        action="store_true",
+        help="Refuse tools without a declared contract instead of guessing from argument names.",
     )
     p_proxy.add_argument(
         "upstream_cmd",

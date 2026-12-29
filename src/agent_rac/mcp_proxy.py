@@ -49,7 +49,6 @@ from .grants import ProposalRefusedError
 from .guard import (
     extract_file_resource,
     extract_http_resource,
-    looks_like_sql,
     parse_sql_resources,
 )
 from .netsafety import (
@@ -59,7 +58,7 @@ from .netsafety import (
     looks_like_network_uri,
     parse_http_url,
 )
-from .paths import canonical_code_path
+from .paths import OUTSIDE_PREFIX, canonical_code_path, workspace_root
 from .tokens import CapabilityTokenError, TokenReplayCache, verify_capability_token
 from .vocabulary import normalize_action
 
@@ -683,18 +682,9 @@ def map_resource_uri(uri: str) -> str:
 
 
 def _infer_file_action(tool_name: str, arguments: dict[str, Any]) -> str:
-    lower_name = tool_name.lower()
-    if any(tok in lower_name for tok in ("delete", "remove", "unlink", "rm", "purge")):
-        return "delete"
-    if any(
-        tok in lower_name
-        for tok in ("write", "edit", "create", "update", "save", "append", "patch", "put", "mkdir")
-    ):
-        return "write"
-    mode_arg = str(arguments.get("mode", "")).lower()
-    if any(ch in mode_arg for ch in ("w", "a", "+")):
-        return "write"
-    return "read"
+    from .argument_rules import infer_file_action
+
+    return infer_file_action(tool_name, arguments)
 
 
 def _collect_http_method_actions(obj: Any, *, depth: int = 0) -> list[str]:
@@ -730,7 +720,14 @@ def _infer_http_action(tool_name: str, arguments: dict[str, Any]) -> str:
     elif any(tok in lower_name for tok in ("get", "fetch", "read", "list", "search")):
         name_floor = "read"
 
-    arg_actions = _collect_http_method_actions(arguments)
+    from .argument_rules import has_request_body, mutating_http_actions
+
+    explicit = _collect_http_method_actions(arguments)
+    # A mutating verb counts under any argument name (``verb``, ``requestMethod``, a method
+    # override header). A body with no stated method is sent as a write.
+    arg_actions = explicit + mutating_http_actions(arguments)
+    if not arg_actions and has_request_body(arguments):
+        arg_actions = ["write"]
     arg_max: str | None = None
     if arg_actions:
         arg_max = max(arg_actions, key=lambda a: normalize_action(a).rank)
@@ -804,39 +801,6 @@ def _is_sql_tool(tool_name: str) -> bool:
     return any(hint in low for hint in _SQL_TOOL_HINTS)
 
 
-def _iter_arg_key_values(
-    obj: Any,
-    *,
-    max_depth: int = 8,
-    parent_key: str | None = None,
-) -> list[tuple[str, Any]]:
-    """Recursively yield ``(lowercased_key, leaf_value)`` pairs from nested dicts/lists (B6, D3).
-
-    Fails closed (raises ``ValueError``) if nesting exceeds ``max_depth`` instead of
-    silently dropping deeply nested arguments.
-    """
-    if max_depth <= 0:
-        msg = "Tool arguments exceed maximum inspection depth (fail-closed)"
-        raise ValueError(msg)
-    out: list[tuple[str, Any]] = []
-    if isinstance(obj, dict):
-        for raw_k, val in obj.items():
-            k = str(raw_k).strip().lower()
-            if isinstance(val, (dict, list)):
-                out.extend(_iter_arg_key_values(val, max_depth=max_depth - 1, parent_key=k))
-            else:
-                out.append((k, val))
-    elif isinstance(obj, list):
-        for item in obj:
-            if isinstance(item, (dict, list)):
-                out.extend(
-                    _iter_arg_key_values(item, max_depth=max_depth - 1, parent_key=parent_key)
-                )
-            elif parent_key is not None:
-                out.append((parent_key, item))
-    return out
-
-
 def derive_argument_resources(
     tool_name: str,
     arguments: dict[str, Any],
@@ -846,6 +810,8 @@ def derive_argument_resources(
     Walks nested dicts and lists recursively with case-insensitive keys and checks ALL
     recognized SQL, URL/URI, and file path arguments.
     """
+    from .argument_rules import classify_arguments
+
     derived: list[tuple[str, str]] = []
     if not isinstance(arguments, dict):
         return derived
@@ -854,66 +820,37 @@ def derive_argument_resources(
     file_action = _infer_file_action(tool_name, arguments)
     http_action = _infer_http_action(tool_name, arguments)
 
-    for key, val in _iter_arg_key_values(arguments):
-        if not isinstance(val, str):
-            continue
-        cleaned = val.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
-        if not cleaned:
-            continue
-
-        # 1. SQL queries -> all referenced (read|write|delete, table/<name>) pairs
-        if key in _ALL_SQL_ARG_KEYS:
-            strict_sql = key in ("sql", "statement") or sql_tool or looks_like_sql(cleaned)
-            if strict_sql:
-                derived.extend(parse_sql_resources(cleaned))
-            continue
-
-        # 2. URIs (file://, http(s)://, etc.)
-        if key in _ALL_URI_ARG_KEYS:
-            low_val = cleaned.lower()
-            if low_val.startswith("file:"):
-                derived.append((file_action, map_resource_uri(cleaned)))
-            elif looks_like_network_uri(cleaned):
-                # http(s), //host, UNC and other network schemes: strict parse, fail closed
-                if is_unc_or_device_path(cleaned):
-                    msg = f"UNC / network-path URI not allowed (fail-closed): {cleaned!r}"
-                    raise ValueError(msg)
-                derived.append(extract_http_resource("url", action=http_action)((), {"url": cleaned}))
-            continue
-
-        # 3. URLs (including scheme-less hosts like //evil.example or evil.example/x, B8)
-        if key in _ALL_URL_ARG_KEYS:
-            low_val = cleaned.lower()
-            if low_val.startswith("file:"):
-                derived.append((file_action, map_resource_uri(cleaned)))
-            else:
-                # Strict parse (E13): backslash, userinfo, bad schemes, internal hosts fail closed
-                derived.append(extract_http_resource("url", action=http_action)((), {"url": cleaned}))
-            continue
-
-        # 4. File paths (including paths: [...], source, dest, nested options.path, B6)
-        if key in _ALL_FILE_ARG_KEYS:
-            if cleaned.lower().startswith("file:"):
-                derived.append((file_action, map_resource_uri(cleaned)))
-            else:
-                derived.append(extract_file_resource("path", action=file_action)((), {"path": cleaned}))
+    for kind, value in classify_arguments(arguments, sql_tool=sql_tool):
+        if kind == "sql":
+            derived.extend(parse_sql_resources(value))
+        elif value.lower().startswith("file:"):
+            derived.append((file_action, map_resource_uri(value)))
+        elif kind == "file":
+            derived.append(extract_file_resource("path", action=file_action)((), {"path": value}))
+        elif kind == "url":
+            # Strict parse (E13): backslash, userinfo, bad schemes, internal hosts fail closed
+            derived.append(extract_http_resource("url", action=http_action)((), {"url": value}))
+        elif looks_like_network_uri(value):
+            # http(s), //host, UNC and other network schemes: strict parse, fail closed
+            if is_unc_or_device_path(value):
+                msg = f"UNC / network-path URI not allowed (fail-closed): {value!r}"
+                raise ValueError(msg)
+            derived.append(extract_http_resource("url", action=http_action)((), {"url": value}))
 
     return derived
 
 
 def _sql_arguments(tool_name: str, arguments: dict[str, Any]) -> list[str]:
     """The SQL strings among *arguments*, found the same way as derive_argument_resources."""
-    out: list[str] = []
+    from .argument_rules import classify_arguments
+
     if not isinstance(arguments, dict):
-        return out
-    sql_tool = _is_sql_tool(tool_name)
-    for key, val in _iter_arg_key_values(arguments):
-        if not isinstance(val, str) or key not in _ALL_SQL_ARG_KEYS:
-            continue
-        cleaned = val.lstrip("\ufeff\u200b\u200c\u200d\u2060").strip()
-        if cleaned and (key in ("sql", "statement") or sql_tool or looks_like_sql(cleaned)):
-            out.append(cleaned)
-    return out
+        return []
+    return [
+        value
+        for kind, value in classify_arguments(arguments, sql_tool=_is_sql_tool(tool_name))
+        if kind == "sql"
+    ]
 
 
 def _norm_action_str(action: str) -> str:
@@ -921,6 +858,14 @@ def _norm_action_str(action: str) -> str:
         return normalize_action(action).value
     except ValueError:
         return action.strip().lower()
+
+
+def _absolute_code_path(resource: str) -> str:
+    """Absolute path of a ``code/`` resource, inside or outside the workspace."""
+    rest = resource.removeprefix("code/")
+    if rest.startswith(OUTSIDE_PREFIX):
+        return "/" + rest.removeprefix(OUTSIDE_PREFIX)
+    return f"{workspace_root().rstrip('/')}/{rest}"
 
 
 def _normalize_subject(subject: str) -> str:
@@ -968,6 +913,9 @@ class McpPolicyProxy:
         run_id: str | None = None,
         tool_result_allowlists: Mapping[str, Sequence[str]] | None = None,
         tool_result_extractors: Mapping[str, Callable[[Any], Mapping[str, Any]]] | None = None,
+        tool_contracts: Mapping[str, Any] | None = None,
+        require_tool_contracts: bool = False,
+        require_on_behalf_of: bool = False,
     ) -> None:
         if mode not in ("enforce", "shadow"):
             msg = f"Invalid proxy mode: {mode!r} (expected 'enforce' or 'shadow')"
@@ -998,6 +946,11 @@ class McpPolicyProxy:
         self._passthrough_methods = _SAFE_PASSTHROUGH_METHODS | extra_pass
         self._token_replay_cache = token_replay_cache or TokenReplayCache()
         self._run_id = run_id
+        from .tool_contracts import coerce_tool_contracts
+
+        self._tool_contracts = coerce_tool_contracts(tool_contracts)
+        self._require_tool_contracts = require_tool_contracts
+        self._require_on_behalf_of = require_on_behalf_of
         self._tool_result_allowlists: dict[str, list[str]] = {
             k: list(v) for k, v in (tool_result_allowlists or {}).items()
         }
@@ -1025,6 +978,7 @@ class McpPolicyProxy:
         outcome: Literal["success", "error", "denied", "approval_required"],
         decision_id: str | None = None,
         result_fields: Mapping[str, str] | None = None,
+        arguments: Mapping[str, Any] | None = None,
     ) -> None:
         run_id = self._active_run_id()
         if not run_id:
@@ -1036,13 +990,14 @@ class McpPolicyProxy:
 
         activity.record_step(
             run_id,
-            agent_id=self.agent_id,
+            agent_id=_normalize_subject(self.agent_id),
             action=action,
             resource=resource,
             outcome=outcome,
             decision_id=decision_id,
             parent_step_id=current_step_id(),
             result_fields=result_fields,
+            arguments=arguments,
         )
         if outcome == "approval_required":
             activity.set_run_status(run_id, "awaiting_approval")
@@ -1293,11 +1248,14 @@ class McpPolicyProxy:
 
         Returns ``(decision, checked_resource)``.
         """
+        from .argument_rules import named_operations
         from .mcp_operations import extract_call_operations
 
-        ops, ambiguous = extract_call_operations(tool_name, arguments)
-        if ambiguous or not ops:
+        found, ambiguous = extract_call_operations(tool_name, arguments)
+        if ambiguous or not found:
             return "deny", f"mcp/{self.server_name}/{tool_name}"
+        # A second operation named deeper in the arguments needs its own permission too.
+        ops = [*found, *sorted(named_operations(arguments) - set(found))]
         worst = "allow"
         worst_res = f"mcp/{self.server_name}/{tool_name}/{ops[0]}"
         for op in ops:
@@ -1311,6 +1269,111 @@ class McpPolicyProxy:
                 worst = "approval_required"
                 worst_res = res
         return worst, worst_res
+
+    def _review_grant_resources(self, on_behalf_of: str | None) -> list[str] | None:
+        """Resources of active Review grants, or None when the graph cannot list them."""
+        if not hasattr(self._graph, "list_grants"):
+            return None
+        subjects = [_normalize_subject(self.agent_id)]
+        if on_behalf_of:
+            subjects.append(on_behalf_of)
+        out: list[str] = []
+        for subject in subjects:
+            for g in self._graph.list_grants(subject=subject, status="approved"):
+                mode = getattr(g.execution_mode, "value", g.execution_mode)
+                if mode == "require_human_approval":
+                    out.append(str(g.resource).strip())
+        return out
+
+    def _operation_under_review(
+        self, tool_name: str, arguments: dict[str, Any], *, on_behalf_of: str | None
+    ) -> str | None:
+        """Return the per-operation resource that needs approval for this call, if any.
+
+        Called when a broader grant already allows the tool. If the operation cannot be
+        determined, the call could be any operation, so every one of them is checked.
+        """
+        from .argument_rules import named_operations
+        from .mcp_operations import ALL_OPERATIONS, extract_call_operations
+
+        names = [tool_name, *self._restrictive_tool_aliases(tool_name)]
+        prefixes = [p for n in names for p in (f"mcp/{self.server_name}/{n}", f"mcp/{n}")]
+        review = self._review_grant_resources(on_behalf_of)
+        if review is not None:
+            bases = {r.removesuffix("/*").casefold() for r in review}
+            prefixes = [
+                p
+                for p in prefixes
+                if any(b == p.casefold() or b.startswith(p.casefold() + "/") for b in bases)
+            ]
+        found, ambiguous = extract_call_operations(tool_name, arguments)
+        ops = set(ALL_OPERATIONS) if ambiguous or not found else {*found, *named_operations(arguments)}
+        for prefix in prefixes:
+            for op in ALL_OPERATIONS:
+                if op not in ops:
+                    continue
+                res = f"{prefix}/{op}"
+                if (
+                    self._evaluate_access(
+                        "execute", res, on_behalf_of=on_behalf_of, arguments=arguments
+                    )
+                    == "approval_required"
+                ):
+                    return res
+        return None
+
+    def _covers_reviewed_file(
+        self,
+        action: str,
+        resource: str,
+        arguments: dict[str, Any],
+        *,
+        on_behalf_of: str | None,
+    ) -> bool:
+        """True if a directory or glob argument reaches a file that is under Review."""
+        if not resource.startswith("code/"):
+            return False
+        review = self._review_grant_resources(on_behalf_of) or []
+        target = _absolute_code_path(resource)
+        # Wildcards (``*``, ``?``, ``[a]``, ``{a,b}``, ``@(a|b)``): the fixed part before them.
+        fixed = re.split(r"[*?\[{]|[!+@]\(", target, maxsplit=1)[0]
+        if fixed == target:
+            reach = target.rstrip("/") + "/"
+        else:
+            reach = fixed.rsplit("/", 1)[0] + "/"
+        if not any(
+            r != resource
+            and r.startswith("code/")
+            and _absolute_code_path(r).casefold().startswith(reach.casefold())
+            for r in review
+        ):
+            return False
+        run_id = self._active_run_id()
+        activity = getattr(self._graph, "activity", None)
+        if run_id is None or activity is None:
+            return True
+        return (
+            activity.consume_one_time_approval(
+                run_id,
+                agent_id=_normalize_subject(self.agent_id),
+                action=action,
+                resource=resource,
+                arguments=arguments,
+            )
+            is None
+        )
+
+    def _derive_call_resources(
+        self, tool_name: str, arguments: dict[str, Any]
+    ) -> list[tuple[str, str]]:
+        """Resources of a call: from the tool's declared contract, else from the shared rules."""
+        contract = self._tool_contracts.get(tool_name)
+        if contract is not None:
+            return contract.derive(tool_name, arguments)
+        if self._require_tool_contracts:
+            msg = f"Tool {tool_name!r} has no declared contract"
+            raise ValueError(msg)
+        return derive_argument_resources(tool_name, arguments)
 
     def _check_param_constraints(
         self, checked_resource: str, arguments: dict[str, Any]
@@ -1703,6 +1766,19 @@ class McpPolicyProxy:
         self,
         msg: dict[str, Any],
     ) -> dict[str, Any] | None:
+        """Evaluate ``tools/call`` policy; use up one-time approvals only if the call goes ahead."""
+        from .activity import approval_transaction
+
+        with approval_transaction() as approvals:
+            blocked = self._evaluate_tools_call_inner(msg)
+            if blocked is None:
+                approvals.commit()
+            return blocked
+
+    def _evaluate_tools_call_inner(
+        self,
+        msg: dict[str, Any],
+    ) -> dict[str, Any] | None:
         """Evaluate ``tools/call`` policy. Returns JSON-RPC error dict to block, or None to forward."""
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         raw_name = params.get("name", "")
@@ -1759,6 +1835,40 @@ class McpPolicyProxy:
             )
 
         primary_resource = f"mcp/{self.server_name}/{tool_name}"
+
+        refused: str | None = None
+        if params.get("arguments") is not None and not isinstance(params["arguments"], dict):
+            refused = "Tool arguments must be an object"
+        elif self._require_on_behalf_of and obo is None:
+            refused = "This proxy requires on_behalf_of, and the call names no user"
+        if refused is not None:
+            self._emit_event(
+                McpProxyEvent(
+                    method="tools/call",
+                    agent_id=self.agent_id,
+                    server_name=self.server_name,
+                    mode=self.mode,
+                    outcome="shadow_deny" if self.mode == "shadow" else "deny",
+                    allowed=False,
+                    action="execute",
+                    resource=primary_resource,
+                    tool_name=tool_name,
+                    reason=refused,
+                )
+            )
+            if self.mode == "shadow":
+                return None
+            return _jsonrpc_error(
+                msg.get("id"),
+                code=ACCESS_DENIED_ERROR_CODE,
+                message="Access denied by Agent RAC",
+                data={
+                    "agent": self.agent_id,
+                    "action": "execute",
+                    "resource": primary_resource,
+                    "reason": refused,
+                },
+            )
 
         # Determine checks to run
         if self._tool_resource_mapper is not None:
@@ -1853,25 +1963,19 @@ class McpPolicyProxy:
                     checked_res = op_res
             elif tool_dec == "allow":
                 # H-7 / E1: Even when a broad standing grant (e.g. mcp/<server>/*) allows
-                # the tool, check whether a narrower per-operation Review grant requires
-                # human approval for any extracted operation on this call.
-                from .mcp_operations import extract_call_operations
-
-                ops, amb = extract_call_operations(tool_name, arguments)
-                if not amb and ops:
-                    for op in ops:
-                        op_res_cand = f"mcp/{self.server_name}/{tool_name}/{op}"
-                        op_dec = self._evaluate_access(
-                            "execute", op_res_cand, on_behalf_of=obo, arguments=arguments
-                        )
-                        if op_dec == "approval_required":
-                            tool_dec = "approval_required"
-                            checked_res = op_res_cand
-                            break
+                # the tool, a narrower per-operation Review grant still needs approval.
+                reviewed = self._operation_under_review(tool_name, arguments, on_behalf_of=obo)
+                if reviewed is not None:
+                    tool_dec = "approval_required"
+                    checked_res = reviewed
             hard_denied = _consider(("execute", checked_res), tool_dec)
-            if not hard_denied and self._check_derived_resources:
+            if not hard_denied and (
+                self._check_derived_resources
+                or self._require_tool_contracts
+                or tool_name in self._tool_contracts
+            ):
                 try:
-                    derived_pairs = derive_argument_resources(tool_name, arguments)
+                    derived_pairs = self._derive_call_resources(tool_name, arguments)
                 except (ValueError, TypeError, RecursionError) as exc:
                     parse_error_reason = f"Failed to deterministically parse tool arguments (fail-closed): {exc}"
                     denied_pair = ("execute", primary_resource)
@@ -1881,6 +1985,10 @@ class McpPolicyProxy:
                         dec = self._evaluate_access(
                             req_action, req_resource, on_behalf_of=obo, arguments=arguments
                         )
+                        if dec == "allow" and self._covers_reviewed_file(
+                            _norm_action_str(req_action), req_resource, arguments, on_behalf_of=obo
+                        ):
+                            dec = "approval_required"
                         if _consider((_norm_action_str(req_action), req_resource), dec):
                             break
         if denied_pair is None and approval_pair is not None:
@@ -1986,6 +2094,8 @@ class McpPolicyProxy:
             resource=denied_resource,
             outcome="approval_required" if is_approval_required else "denied",
             decision_id=decision_id,
+            # The approver sees, and approves, exactly these arguments.
+            arguments=arguments if is_approval_required else None,
         )
 
         err_data: dict[str, Any] = {

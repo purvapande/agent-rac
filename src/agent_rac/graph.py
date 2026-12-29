@@ -1830,7 +1830,7 @@ class PermissionGraph:
         if self._activity_store is None:
             from .activity import RunActivityStore
 
-            self._activity_store = RunActivityStore(self.store)
+            self._activity_store = RunActivityStore(self.store, graph=self)
         return self._activity_store
 
     def start_run(self, agent_id: str, **kwargs: Any) -> Any:
@@ -1907,6 +1907,7 @@ class PermissionGraph:
         approver_id: str,
         switch_to_auto: bool = False,
         signer: Any = None,
+        request_digest: str | None = None,
     ) -> dict[str, Any]:
         """Approve a paused runtime ``approval_required`` step in *run_id*.
 
@@ -1927,6 +1928,8 @@ class PermissionGraph:
             decision="approved",
             approver_id=approver_id,
             at=now,
+            signer=signer,
+            request_digest=request_digest,
         )
         superseded_grant: Any = None
         if switch_to_auto:

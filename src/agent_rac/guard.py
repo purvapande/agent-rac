@@ -944,6 +944,7 @@ class RacGuard:
         step_id: str | None = None,
         sensitivity: str | None = None,
         result_fields: dict[str, str] | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> None:
         if not run_id:
             return
@@ -954,7 +955,7 @@ class RacGuard:
             return
         activity.record_step(
             run_id,
-            agent_id=self.agent_id,
+            agent_id=self.agent_id if ":" in self.agent_id else f"agent:{self.agent_id}",
             action=action,
             resource=resource,
             outcome=outcome,
@@ -963,6 +964,7 @@ class RacGuard:
             parent_step_id=parent_step_id,
             result_fields=result_fields,
             step_id=step_id,
+            arguments=arguments,
         )
         if outcome == "approval_required":
             activity.set_run_status(run_id, "awaiting_approval")
@@ -1105,21 +1107,26 @@ class RacGuard:
                 approval_pair: tuple[str, str] | None = None
                 approval_id: str | None = None
                 allowed_did: str | None = None
-                for req_act, req_res in derived_pairs:
-                    dec, did = self._decide(
-                        req_act,
-                        req_res,
-                        on_behalf_of=resolved_obo,
-                        run_id=active_run_id,
-                        arguments=merged_kwargs,
-                    )
-                    if dec == "deny":
-                        denied_pair, denied_id = (req_act, req_res), did
-                        break
-                    if dec == "approval_required" and approval_pair is None:
-                        approval_pair, approval_id = (req_act, req_res), did
-                    elif allowed_did is None:
-                        allowed_did = did
+                from .activity import approval_transaction
+
+                with approval_transaction() as approvals:
+                    for req_act, req_res in derived_pairs:
+                        dec, did = self._decide(
+                            req_act,
+                            req_res,
+                            on_behalf_of=resolved_obo,
+                            run_id=active_run_id,
+                            arguments=merged_kwargs,
+                        )
+                        if dec == "deny":
+                            denied_pair, denied_id = (req_act, req_res), did
+                            break
+                        if dec == "approval_required" and approval_pair is None:
+                            approval_pair, approval_id = (req_act, req_res), did
+                        elif allowed_did is None:
+                            allowed_did = did
+                    if denied_pair is None and approval_pair is None:
+                        approvals.commit()
                 needs_approval = denied_pair is None and approval_pair is not None
                 if needs_approval:
                     denied_pair, denied_id = approval_pair, approval_id
@@ -1195,6 +1202,7 @@ class RacGuard:
                     decision_id=denied_id,
                     parent_step_id=current_step_id(),
                     sensitivity=sensitivity,
+                    arguments=merged_kwargs if needs_approval else None,
                 )
                 logger.warning("RAC access %s: %s", event.outcome, reason)
                 err_cls = ApprovalRequiredError if needs_approval else AccessDeniedError

@@ -99,6 +99,24 @@ Replace the direct MCP server command in your host's MCP config with `rac mcp-pr
 }
 ```
 
+**What the proxy does with arguments.** Without a contract, it finds files, URLs and SQL by argument name and by the shape of the value, and it assumes a tool can write unless its name or its arguments say it only reads. Guessing cannot be complete, so declare a contract for each tool that matters:
+
+```yaml
+# .agent_rac/tool_contracts.yaml (agents cannot write to .agent_rac)
+tools:
+  copy_report:
+    action: write                       # default for the arguments below
+    arguments:
+      source: {kind: file, action: read}
+      output: file                      # file | url | sql | ignore
+      channel: {kind: resource, prefix: mcp/slack}
+      title: ignore
+```
+
+Pass it with `--tool-contracts .agent_rac/tool_contracts.yaml`. A call with an undeclared argument is refused. Add `--require-tool-contracts` to refuse every tool that has no contract.
+
+**Acting for a user.** Set `--on-behalf-of user:<name>` when the user is known: the agent can then neither change nor omit it. `--require-on-behalf-of` only refuses calls that name no user; the client still chooses the name.
+
 `rac mcp-proxy` filters `tools/list` (hiding unauthorized tools) and enforces `tools/call` — including per-operation grants (`mcp/<server>/<tool>/<read|create|update|delete>`), derived file/HTTP/SQL arguments, parameter ABAC constraints (`amount <= 20`, `code contains my-worker`), and `Review` mode (JSON-RPC error `-32004`).
 
 ### B. Python Framework Agents (`agent_rac.integrations`)

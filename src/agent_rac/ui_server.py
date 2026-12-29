@@ -976,6 +976,9 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             approver_id=state.approver_id,
                             switch_to_auto=bool(body.get("switch_to_auto")),
                             signer=state.approval_signer,
+                            request_digest=(
+                                str(body["request_digest"]) if body.get("request_digest") else None
+                            ),
                         )
                     else:
                         out = state.graph.deny_runtime_request(

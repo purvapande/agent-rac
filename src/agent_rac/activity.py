@@ -100,6 +100,9 @@ P_ACT_RES_VALUE = f"{_ACT}/resultValue"
 P_ACT_APPROVED_BY = f"{_ACT}/approvedBy"
 P_ACT_APPROVED_AT = f"{_ACT}/approvedAt"
 P_ACT_APPROVAL_DECISION = f"{_ACT}/approvalDecision"
+P_ACT_ARGUMENTS = f"{_ACT}/arguments"
+P_ACT_APPROVAL_SIGNATURE = f"{_ACT}/approvalSignature"
+P_ACT_APPROVAL_KEY_ID = f"{_ACT}/approvalKeyId"
 P_ACT_APPROVAL_CONSUMED_AT = f"{_ACT}/approvalConsumedAt"
 P_ACT_MATCHED_GRANT_ID = f"{_ACT}/matchedGrantId"
 
@@ -706,6 +709,28 @@ def extract_result_fields(
 # ── ActivityStep, RunMeta, ArchivedRun models ──────────────────────────────
 
 
+_MAX_ARGUMENTS_JSON = 65536
+# Not the JSON of any argument object, so it never matches a call.
+_ARGUMENTS_NOT_RECORDED = '"<arguments not recorded>"'
+
+# How long a signed one-time approval stays usable. Bounds replay after a restart, when the
+# in-memory record of used approvals is gone.
+ONE_TIME_APPROVAL_TTL_SECONDS = 900
+
+
+def canonical_arguments(arguments: Mapping[str, Any]) -> str:
+    """Stable JSON text of tool arguments, used to tie an approval to one exact call."""
+
+    def tag(value: Any) -> dict[str, str]:
+        return {"__type__": type(value).__qualname__, "value": repr(value)}
+
+    try:
+        text = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=tag)
+    except (TypeError, ValueError, RecursionError):
+        return _ARGUMENTS_NOT_RECORDED
+    return text if len(text) <= _MAX_ARGUMENTS_JSON else _ARGUMENTS_NOT_RECORDED
+
+
 class ActivityStep(BaseModel):
     """A single trusted execution step recorded in ``GRAPH <urn:agent-rac/run/{run_id}>``."""
 
@@ -721,6 +746,10 @@ class ActivityStep(BaseModel):
     parent_step_id: str | None = None
     timestamp: datetime = Field(default_factory=_utcnow)
     result_fields: dict[str, str] = Field(default_factory=dict)
+    # Canonical JSON of the call's arguments, set on steps that wait for approval.
+    arguments_json: str | None = None
+    approval_signature: str | None = None
+    approval_key_id: str | None = None
     approved_by: str | None = None
     approved_at: datetime | None = None
     approval_decision: Literal["approved", "denied"] | None = None
@@ -1107,6 +1136,56 @@ def evaluate_step_conditions_sparql(
 # ── RunActivityStore ───────────────────────────────────────────────────────
 
 
+class ApprovalTransaction:
+    """One-time approvals claimed while one call is being decided.
+
+    A call can need several approvals, and one resource can be checked several times. Claims
+    are held until the whole call is allowed, and released if any part of it is not.
+    """
+
+    def __init__(self) -> None:
+        self.claims: dict[tuple[str, ...], tuple[RunActivityStore, ActivityStep, datetime]] = {}
+        self._committed = False
+
+    def commit(self) -> None:
+        for store, step, at in self.claims.values():
+            store._mark_consumed(step, at)
+        self._committed = True
+
+    def close(self) -> None:
+        if not self._committed:
+            for store, step, _at in self.claims.values():
+                store._release_claim(step)
+
+
+_APPROVALS: contextvars.ContextVar[ApprovalTransaction | None] = contextvars.ContextVar("rac_approvals", default=None)
+
+
+@contextmanager
+def approval_transaction() -> Iterator[ApprovalTransaction]:
+    tx = ApprovalTransaction()
+    token = _APPROVALS.set(tx)
+    try:
+        yield tx
+    finally:
+        _APPROVALS.reset(token)
+        tx.close()
+
+
+def _request_digest(step: ActivityStep) -> str:
+    """Fingerprint of everything an approver sees about a request."""
+    parts = [step.run_id, step.step_id, step.agent_id, step.action, step.resource]
+    text = json.dumps([*parts, step.arguments_json, step.result_fields], sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _arguments_for_display(step: ActivityStep) -> dict[str, Any]:
+    if step.arguments_json is None:
+        return dict(step.result_fields)
+    parsed = json.loads(step.arguments_json)
+    return parsed if isinstance(parsed, dict) else {"(not shown)": str(parsed)}
+
+
 class RunActivityStore:
     """Manages ephemeral per-run Oxigraph named graphs, run index, archiving, and replay."""
 
@@ -1117,8 +1196,11 @@ class RunActivityStore:
         archive_path: str | Path | None = None,
         default_ttl_seconds: int = DEFAULT_RUN_TTL_SECONDS,
         default_max_steps: int = DEFAULT_MAX_STEPS_PER_RUN,
+        graph: Any = None,
     ) -> None:
         self._store = store
+        self._permission_graph = graph
+        self._used_approvals: set[tuple[str, str]] = set()
         self._archive_path = (
             Path(archive_path)
             if archive_path is not None
@@ -1319,6 +1401,7 @@ class RunActivityStore:
         result_fields: Mapping[str, str] | None = None,
         step_id: str | None = None,
         timestamp: datetime | None = None,
+        arguments: Mapping[str, Any] | None = None,
     ) -> ActivityStep:
         """Append a trusted ``ActivityStep`` into ``GRAPH <urn:agent-rac/run/{run_id}>``."""
         rid = validate_run_id(run_id)
@@ -1361,6 +1444,7 @@ class RunActivityStore:
             parent_step_id=parent_step_id,
             timestamp=ts,
             result_fields=clean_fields,
+            arguments_json=canonical_arguments(arguments) if arguments is not None else None,
         )
 
         rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
@@ -1402,6 +1486,15 @@ class RunActivityStore:
             quads.append(
                 pyoxigraph.Quad(
                     s_node, pyoxigraph.NamedNode(P_ACT_DECISION_ID), _lit(decision_id), rg_node
+                )
+            )
+        if step.arguments_json is not None:
+            quads.append(
+                pyoxigraph.Quad(
+                    s_node,
+                    pyoxigraph.NamedNode(P_ACT_ARGUMENTS),
+                    _lit(step.arguments_json),
+                    rg_node,
                 )
             )
         if parent_step_id:
@@ -1455,7 +1548,7 @@ class RunActivityStore:
         """Return all ``ActivityStep``s in ``GRAPH <urn:agent-rac/run/{run_id}>``, ordered by ``seq``."""
         rg_iri = run_graph_iri(run_id)
         q = f"""
-        SELECT ?step ?stepId ?seq ?agent ?action ?resource ?sens ?outcome ?decId ?parentId ?ts ?rk ?rv ?appBy ?appAt ?appDec ?appCons ?mGid
+        SELECT ?step ?stepId ?seq ?agent ?action ?resource ?sens ?outcome ?decId ?parentId ?ts ?rk ?rv ?appBy ?appAt ?appDec ?appCons ?mGid ?args ?appSig ?appKey
         WHERE {{
           GRAPH <{rg_iri}> {{
             ?step a <{_ACTIVITY_STEP_CLASS}> ;
@@ -1474,6 +1567,9 @@ class RunActivityStore:
             OPTIONAL {{ ?step <{P_ACT_APPROVAL_DECISION}> ?appDec }}
             OPTIONAL {{ ?step <{P_ACT_APPROVAL_CONSUMED_AT}> ?appCons }}
             OPTIONAL {{ ?step <{P_ACT_MATCHED_GRANT_ID}> ?mGid }}
+            OPTIONAL {{ ?step <{P_ACT_ARGUMENTS}> ?args }}
+            OPTIONAL {{ ?step <{P_ACT_APPROVAL_SIGNATURE}> ?appSig }}
+            OPTIONAL {{ ?step <{P_ACT_APPROVAL_KEY_ID}> ?appKey }}
             OPTIONAL {{
               ?step <{P_ACT_RESULT_FIELD}> ?rf .
               ?rf <{P_ACT_RES_KEY}> ?rk ;
@@ -1507,6 +1603,9 @@ class RunActivityStore:
                     "approval_decision": _term_val(row["appDec"]),
                     "approval_consumed_at": datetime.fromisoformat(app_cons_s) if app_cons_s else None,
                     "matched_grant_id": _term_val(row["mGid"]),
+                    "arguments_json": _term_val(row["args"]),
+                    "approval_signature": _term_val(row["appSig"]),
+                    "approval_key_id": _term_val(row["appKey"]),
                 }
                 by_step[sid] = entry
             rk = _term_val(row["rk"])
@@ -1537,7 +1636,8 @@ class RunActivityStore:
                             "decision_id": step.decision_id,
                             "matched_grant_id": step.matched_grant_id,
                             "timestamp": step.timestamp.isoformat(),
-                            "arguments": step.result_fields,
+                            "arguments": _arguments_for_display(step),
+                            "request_digest": _request_digest(step),
                         }
                     )
         pending.sort(key=lambda x: x["timestamp"], reverse=True)
@@ -1551,8 +1651,16 @@ class RunActivityStore:
         decision: Literal["approved", "denied"],
         approver_id: str,
         at: datetime | None = None,
+        signer: Any = None,
+        request_digest: str | None = None,
     ) -> ActivityStep:
-        """Record human approval or denial for a paused runtime step in the run activity graph."""
+        """Record human approval or denial for a paused runtime step in the run activity graph.
+
+        When the graph requires signed approvals, an approval needs *signer*. The signature
+        covers the run, step, agent, action, resource and exact arguments. It also needs
+        *request_digest*, from the request the person was shown (``list_pending_approvals``):
+        if the stored request has changed since, nothing is signed.
+        """
         from .invariants import _is_valid_human_approver
 
         if not approver_id or not _is_valid_human_approver(str(approver_id)):
@@ -1570,6 +1678,19 @@ class RunActivityStore:
                 raise ValueError(f"Step {sid!r} was already resolved as {target.approval_decision!r}")
 
             ts = _ensure_utc(at or _utcnow())
+            signature: str | None = None
+            if decision == "approved":
+                if request_digest is not None and request_digest != _request_digest(target):
+                    msg = "The request changed after it was shown. Review it again."
+                    raise ValueError(msg)
+                if self._signature_policy()[0] and signer is not None and request_digest is None:
+                    msg = "A signed approval needs the request_digest of the request that was shown"
+                    raise ValueError(msg)
+                if signer is not None:
+                    signature = signer.sign(self._approval_payload(target, approver_id, ts))
+                elif self._signature_policy()[0]:
+                    msg = "Signed approvals are required: approving a runtime request needs a signer"
+                    raise ValueError(msg)
             rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
             t_node = pyoxigraph.NamedNode(_step_iri(rid, sid))
             for q in (
@@ -1578,6 +1699,14 @@ class RunActivityStore:
                 pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(P_ACT_APPROVED_AT), _dt_lit(ts), rg_node),
             ):
                 self._store.add(q)
+            if signature is not None:
+                for pred, value in (
+                    (P_ACT_APPROVAL_SIGNATURE, signature),
+                    (P_ACT_APPROVAL_KEY_ID, signer.key_id),
+                ):
+                    self._store.add(
+                        pyoxigraph.Quad(t_node, pyoxigraph.NamedNode(pred), _lit(value), rg_node)
+                    )
 
             # Append an explicit chronological resolution step in the run activity graph
             res_step = self.record_step(
@@ -1612,6 +1741,63 @@ class RunActivityStore:
             res_step.approval_decision = decision
             return res_step
 
+    def _mark_consumed(self, step: ActivityStep, at: datetime) -> None:
+        self._store.add(
+            pyoxigraph.Quad(
+                pyoxigraph.NamedNode(_step_iri(step.run_id, step.step_id)),
+                pyoxigraph.NamedNode(P_ACT_APPROVAL_CONSUMED_AT),
+                _dt_lit(at),
+                pyoxigraph.NamedNode(run_graph_iri(step.run_id)),
+            )
+        )
+        step.approval_consumed_at = at
+
+    def _release_claim(self, step: ActivityStep) -> None:
+        with self._approval_lock:
+            self._used_approvals.discard((step.run_id, step.step_id))
+
+    def _signature_policy(self) -> tuple[bool, dict[str, Any]]:
+        if self._permission_graph is None:
+            return False, {}
+        require, keys, _ttl = self._permission_graph._resolve_signature_policy()
+        return require, keys
+
+    def _approval_payload(self, step: ActivityStep, approver_id: str, at: datetime) -> bytes:
+        from .signing import canonical_runtime_approval_payload
+
+        graph = self._permission_graph
+        return canonical_runtime_approval_payload(
+            store_id=graph.store_id if graph is not None else "",
+            run_id=step.run_id,
+            step_id=step.step_id,
+            agent_id=step.agent_id,
+            action=step.action,
+            resource=step.resource,
+            arguments_json=step.arguments_json or "",
+            approved_by=approver_id,
+            approved_at=at,
+        )
+
+    def _approval_is_authentic(self, step: ActivityStep) -> bool:
+        """Check the signature and age of an approval when signatures are required."""
+        require, keys = self._signature_policy()
+        if not require:
+            return True
+        if step.approved_by is None or step.approved_at is None or step.arguments_json is None:
+            return False
+        # The real clock, never a caller-supplied time.
+        age = (_utcnow() - _ensure_utc(step.approved_at)).total_seconds()
+        if not -60 <= age <= ONE_TIME_APPROVAL_TTL_SECONDS:
+            return False
+        from .signing import verify_approval_signature
+
+        return verify_approval_signature(
+            self._approval_payload(step, step.approved_by, step.approved_at),
+            step.approval_signature,
+            trusted_keys=keys,
+            key_id=step.approval_key_id,
+        )
+
     def consume_one_time_approval(
         self,
         run_id: str,
@@ -1631,6 +1817,11 @@ class RunActivityStore:
         norm_act = normalize_action(action).value
         norm_agent = agent_id.lower()
         req_args = {str(k): str(v) for k, v in (arguments or {}).items()}
+        tx = _APPROVALS.get()
+        args_text = "" if arguments is None else canonical_arguments(arguments)
+        claim = (str(id(self)), rid, norm_agent, norm_act, resource, args_text)
+        if tx is not None and claim in tx.claims:
+            return tx.claims[claim][1]
         with self._approval_lock:
             steps = self.get_run_steps(rid)
             for step in steps:
@@ -1642,21 +1833,28 @@ class RunActivityStore:
                     and step.action == norm_act
                     and step.resource == resource
                 ):
-                    approved_args = {str(k): str(v) for k, v in (step.result_fields or {}).items()}
-                    if approved_args != req_args:
+                    if step.arguments_json is not None:
+                        if arguments is None or step.arguments_json != canonical_arguments(arguments):
+                            continue
+                        if step.arguments_json == _ARGUMENTS_NOT_RECORDED:
+                            continue
+                    else:
+                        approved_args = {
+                            str(k): str(v) for k, v in (step.result_fields or {}).items()
+                        }
+                        if approved_args != req_args:
+                            continue
+                    # The store's own "consumed" mark can be deleted by whoever can write to it.
+                    if (rid, step.step_id) in self._used_approvals:
                         continue
+                    if not self._approval_is_authentic(step):
+                        continue
+                    self._used_approvals.add((rid, step.step_id))
                     ts = _ensure_utc(at or _utcnow())
-                    rg_node = pyoxigraph.NamedNode(run_graph_iri(rid))
-                    s_node = pyoxigraph.NamedNode(_step_iri(rid, step.step_id))
-                    self._store.add(
-                        pyoxigraph.Quad(
-                            s_node,
-                            pyoxigraph.NamedNode(P_ACT_APPROVAL_CONSUMED_AT),
-                            _dt_lit(ts),
-                            rg_node,
-                        )
-                    )
-                    step.approval_consumed_at = ts
+                    if tx is None:
+                        self._mark_consumed(step, ts)
+                    else:
+                        tx.claims[claim] = (self, step, ts)
                     return step
             return None
 
