@@ -697,6 +697,11 @@ class _SqlResourceWalker:
             return
         if kind == "FuncCall":
             self.check_function(body)
+        if kind == "A_Indirection" and any(
+            isinstance(i, dict) and "String" in i for i in body.get("indirection", [])
+        ):
+            # PostgreSQL runs ``(value).name`` as the function call ``name(value)``.
+            raise _sql_deny("Disallowed SQL construct: function called as a field", self.raw)
         for val in body.values():
             self.walk(val, scope)
 

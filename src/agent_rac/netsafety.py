@@ -544,6 +544,10 @@ def file_uri_to_path(uri: str) -> str:
         msg = f"Control characters in file URI not allowed: {uri!r}"
         raise UnsafeUrlError(msg)
     rest = cleaned[5:].replace("\\", "/")
+    if ".." in rest.split("/"):
+        # A tool that takes this as a plain path resolves ``..`` differently from a URI.
+        msg = f"'..' in file URI not allowed (fail-closed): {uri!r}"
+        raise UnsafeUrlError(msg)
     # Drop query / fragment
     for sep in "?#":
         idx = rest.find(sep)

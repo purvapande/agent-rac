@@ -1462,6 +1462,17 @@ def can_inherit_from_parent(
             else:
                 allowed_modes = {"read", "write", "read-write", "delete", "admin"}
 
+            # The operation is an argument the agent chose: ``delete_repo`` called with
+            # ``mode: read`` is still ``delete_repo``.
+            child_parts = [p for p in c_clean.split("/") if p]
+            if (
+                not tool_mode_declared
+                and len(child_parts) > 3
+                and len([p for p in p_clean.split("/") if p]) < 3
+                and mode in allowed_modes
+            ):
+                mode = (classify_mcp_tool_mode(child_parts[2]) or mode).strip().lower()
+
             if mode not in allowed_modes:
                 return (
                     False,

@@ -3,7 +3,8 @@ services:
     image: ghcr.io/oxigraph/oxigraph:latest
     command: ["serve", "--location", "/data", "--bind", "0.0.0.0:7878"]
     ports:
-      - "7878:7878"
+      # The store has no login: whoever can reach it can edit permissions. Keep it local.
+      - "127.0.0.1:7878:7878"
     volumes:
       - oxigraph_data:/data
     restart: unless-stopped

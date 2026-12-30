@@ -696,3 +696,37 @@ def test_framework_tools_put_review_calls_in_the_queue(graph: PermissionGraph) -
         assert not tool_runs(graph, "pay", {"amount": 10})
         assert tool_runs(graph, "pay", {"amount": 9})
         assert not tool_runs(graph, "pay", {"amount": 9})
+
+
+# ── Found by the Claude Security scan ──────────────────────────────────────
+
+
+def test_hidden_columns_and_functions_are_refused(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/query")
+    allow(graph, "read", "table/orders", data_scope={"columns": ["id", "name"]})
+    assert reaches(graph, "query", {"sql": "SELECT o.id FROM orders AS o"})
+    for sql in (
+        "SELECT id FROM orders AS r(a, b, c, id)",
+        "SELECT ('select * from payroll'::text).ts_stat FROM orders",
+        "SELECT (id).pg_sleep FROM orders",
+    ):
+        assert not reaches(graph, "query", {"sql": sql}), sql
+        assert not tool_runs(graph, "query", {"sql": sql}), sql
+
+
+def test_path_read_differently_by_the_tool_is_refused(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/read_file")
+    allow(graph, "read", "code/src/*")
+    assert reaches(graph, "read_file", {"path": f"file://{Path.cwd()}/src/a.py"})
+    for path in ("x\\..\\src/a.py", "a\\b/../src/a.py", "file:src/a?/../../../etc/passwd"):
+        assert not reaches(graph, "read_file", {"path": path}), path
+        assert not tool_runs(graph, "read_file", {"path": path}), path
+
+
+def test_read_argument_does_not_unlock_a_delete_tool(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/*")
+    assert reaches(graph, "db", {"operation": "read"})
+    for args in ({}, {"mode": "read"}, {"operation": "read"}):
+        assert not reaches(graph, "delete_repo", args), args
+    allow(graph, "execute", "mcp/srv/delete_repo")
+    assert reaches(graph, "delete_repo", {"mode": "read"})

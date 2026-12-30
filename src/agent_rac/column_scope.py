@@ -138,6 +138,9 @@ def sql_columns(raw: str) -> SqlColumns:
         alias = rv.get("alias")
         if isinstance(alias, dict) and alias.get("aliasname"):
             known.add(str(alias["aliasname"]).lower())
+            if alias.get("colnames"):
+                # ``FROM orders AS o(a, id)`` gives a hidden column an allowed name.
+                implicit.append("a table alias that renames columns is not permitted")
         return name
 
     def column_ref(node: dict[str, Any]) -> None:

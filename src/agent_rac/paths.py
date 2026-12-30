@@ -100,6 +100,12 @@ def requested_code_resource(path: str | os.PathLike[str]) -> str:
 
     A search pattern (``src/**/*.py``) asks for the folder it searches (``src/*``).
     """
+    raw = os.fspath(path)
+    if os.name == "posix" and "\\" in raw and ".." in re.split(r"[/\\]", raw):
+        # Here a backslash is part of a name for the tool but a separator for this check,
+        # so ``..`` would lead the two to different files.
+        msg = f"Backslash together with '..' in path: {raw!r}"
+        raise ValueError(msg)
     segments = canonical_code_path(path).split("/")
     for i, segment in enumerate(segments):
         if "*" in segment:
