@@ -8,7 +8,7 @@
 
 Agent RAC sits between an AI agent and its tools. It checks every call that goes through it, including the arguments, before the tool runs. The check is ordinary code, not another LLM, so a prompt cannot talk it into saying yes.
 
-![An agent refunds 15 and it runs, tries 5000 and is refused, then asks to cancel an order and waits until a person approves it](https://raw.githubusercontent.com/purvapande/agent-rac/main/docs/images/demo.gif)
+![The approval queue: support-bot asks to run create_refund for 180 on order A-1042, with Approve Once and Deny buttons](https://raw.githubusercontent.com/purvapande/agent-rac/main/docs/images/approval-queue.png)
 
 Works with **Claude Code, Claude Desktop, Cursor, Codex CLI** and other MCP clients through an MCP proxy, and with **LangChain, LangGraph, CrewAI, OpenAI Agents SDK, PydanticAI and Google ADK** through a Python library. It runs on your machine and is Apache 2.0 licensed.
 

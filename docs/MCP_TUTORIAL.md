@@ -80,8 +80,6 @@ Restart the client so it reads the new file. Keep the name after `--server` the 
 
 ## 5. Try it
 
-![Agent calls and the approval queue, step by step](images/demo.gif)
-
 Ask the agent to:
 
 - **refund 15 on order A-1042.** It runs.

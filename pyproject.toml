@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-rac"
-version = "0.6.2"
+version = "0.7.0"
 description = "Permissions and human approval for AI agent tool calls. An MCP proxy and Python library that denies by default and checks MCP tools, SQL tables, files and APIs"
 readme = "README.md"
 requires-python = ">=3.12"
