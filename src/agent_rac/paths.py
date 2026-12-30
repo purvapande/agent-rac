@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 from pathlib import Path
 
 ENV_WORKSPACE_ROOT = "AGENT_RAC_WORKSPACE_ROOT"
@@ -94,10 +95,45 @@ def canonical_code_path(path: str | os.PathLike[str], *, root: str | Path | None
     return OUTSIDE_PREFIX + out
 
 
+def requested_code_resource(path: str | os.PathLike[str]) -> str:
+    """The ``code/`` resource a tool call asks for.
+
+    A search pattern (``src/**/*.py``) asks for the folder it searches (``src/*``).
+    """
+    segments = canonical_code_path(path).split("/")
+    for i, segment in enumerate(segments):
+        if "*" in segment:
+            segments[i:] = ["*"]
+            break
+    return "code/" + "/".join(segments)
+
+
+def absolute_code_path(resource: str) -> str:
+    """Absolute path of a ``code/`` resource, inside or outside the workspace."""
+    rest = resource.removeprefix("code/")
+    if rest.startswith(OUTSIDE_PREFIX):
+        return "/" + rest.removeprefix(OUTSIDE_PREFIX)
+    return f"{workspace_root().rstrip('/')}/{rest}"
+
+
+def code_request_reaches(requested: str, target: str) -> bool:
+    """True if a request for a folder or a pattern also covers the file *target*."""
+    if not (requested.startswith("code/") and target.startswith("code/")) or requested == target:
+        return False
+    path = absolute_code_path(requested)
+    # Wildcards (``*``, ``?``, ``[a]``, ``{a,b}``, ``@(a|b)``): the fixed part before them.
+    fixed = re.split(r"[*?\[{]|[!+@]\(", path, maxsplit=1)[0]
+    reach = path.rstrip("/") + "/" if fixed == path else fixed.rsplit("/", 1)[0] + "/"
+    return absolute_code_path(target).casefold().startswith(reach.casefold())
+
+
 __all__ = [
     "ENV_WORKSPACE_ROOT",
     "OUTSIDE_PREFIX",
+    "absolute_code_path",
     "canonical_code_path",
+    "code_request_reaches",
+    "requested_code_resource",
     "reset_start_dir",
     "workspace_root",
 ]

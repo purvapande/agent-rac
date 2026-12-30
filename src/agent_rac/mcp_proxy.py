@@ -58,7 +58,7 @@ from .netsafety import (
     looks_like_network_uri,
     parse_http_url,
 )
-from .paths import OUTSIDE_PREFIX, canonical_code_path, workspace_root
+from .paths import requested_code_resource
 from .tokens import CapabilityTokenError, TokenReplayCache, verify_capability_token
 from .vocabulary import normalize_action
 
@@ -664,11 +664,11 @@ def map_resource_uri(uri: str) -> str:
     if scheme == "file":
         raw_path = file_uri_to_path(cleaned)
         try:
-            normalized = canonical_code_path(raw_path)
+            requested = requested_code_resource(raw_path)
         except ValueError:
             msg = f"Invalid file URI: {uri!r}"
             raise ValueError(msg) from None
-        return f"code/{normalized}"
+        return requested
 
     if scheme in ("http", "https"):
         _scheme, host, _port = parse_http_url(cleaned, allow_scheme_less=False)
@@ -840,6 +840,10 @@ def derive_argument_resources(
     return derived
 
 
+_SESSION_MAX_STEPS = 5000
+_SESSION_STEP_MARGIN = 200
+
+
 def _sql_arguments(tool_name: str, arguments: dict[str, Any]) -> list[str]:
     """The SQL strings among *arguments*, found the same way as derive_argument_resources."""
     from .argument_rules import classify_arguments
@@ -858,14 +862,6 @@ def _norm_action_str(action: str) -> str:
         return normalize_action(action).value
     except ValueError:
         return action.strip().lower()
-
-
-def _absolute_code_path(resource: str) -> str:
-    """Absolute path of a ``code/`` resource, inside or outside the workspace."""
-    rest = resource.removeprefix("code/")
-    if rest.startswith(OUTSIDE_PREFIX):
-        return "/" + rest.removeprefix(OUTSIDE_PREFIX)
-    return f"{workspace_root().rstrip('/')}/{rest}"
 
 
 def _normalize_subject(subject: str) -> str:
@@ -946,6 +942,7 @@ class McpPolicyProxy:
         self._passthrough_methods = _SAFE_PASSTHROUGH_METHODS | extra_pass
         self._token_replay_cache = token_replay_cache or TokenReplayCache()
         self._run_id = run_id
+        self._session_run = False
         from .tool_contracts import coerce_tool_contracts
 
         self._tool_contracts = coerce_tool_contracts(tool_contracts)
@@ -970,6 +967,40 @@ class McpPolicyProxy:
 
         return self._run_id if self._run_id is not None else current_run_id()
 
+    def start_session_run(self) -> str | None:
+        """Give this proxy session its own run, so Review calls reach the Approval Queue.
+
+        Ended by ``close()``. Returns None for a graph without a local run store (the
+        remote client: there the control plane keeps the queue).
+        """
+        activity = getattr(self._graph, "activity", None)
+        if activity is None:
+            return None
+        self._session_run = True
+        self._run_id = activity.start_run(
+            _normalize_subject(self.agent_id), max_steps=_SESSION_MAX_STEPS
+        ).run_id
+        return self._run_id
+
+    def _ensure_session_run(self) -> None:
+        """Replace the session's run if it was swept, or is about to reach its step limit."""
+        if not self._session_run or self._run_id is None:
+            return
+        meta = self._graph.activity.get_run(self._run_id)
+        if meta is not None and meta.step_count < meta.max_steps - _SESSION_STEP_MARGIN:
+            return
+        logger.warning("Run %s is over; pending approvals in it are dropped", self._run_id)
+        self._end_session_run()
+        self.start_session_run()
+
+    def _end_session_run(self) -> None:
+        if not self._session_run or self._run_id is None:
+            return
+        activity, run_id = self._graph.activity, self._run_id
+        self._session_run, self._run_id = False, None
+        if activity.get_run(run_id) is not None:
+            activity.end_run(run_id)
+
     def _record_run_step(
         self,
         *,
@@ -988,6 +1019,14 @@ class McpPolicyProxy:
             return
         from .activity import current_step_id
 
+        if outcome == "approval_required" and activity.has_pending_approval(
+            run_id,
+            agent_id=_normalize_subject(self.agent_id),
+            action=action,
+            resource=resource,
+            arguments=arguments,
+        ):
+            return  # the agent is retrying a call that already waits in the queue
         activity.record_step(
             run_id,
             agent_id=_normalize_subject(self.agent_id),
@@ -1321,47 +1360,6 @@ class McpPolicyProxy:
                 ):
                     return res
         return None
-
-    def _covers_reviewed_file(
-        self,
-        action: str,
-        resource: str,
-        arguments: dict[str, Any],
-        *,
-        on_behalf_of: str | None,
-    ) -> bool:
-        """True if a directory or glob argument reaches a file that is under Review."""
-        if not resource.startswith("code/"):
-            return False
-        review = self._review_grant_resources(on_behalf_of) or []
-        target = _absolute_code_path(resource)
-        # Wildcards (``*``, ``?``, ``[a]``, ``{a,b}``, ``@(a|b)``): the fixed part before them.
-        fixed = re.split(r"[*?\[{]|[!+@]\(", target, maxsplit=1)[0]
-        if fixed == target:
-            reach = target.rstrip("/") + "/"
-        else:
-            reach = fixed.rsplit("/", 1)[0] + "/"
-        if not any(
-            r != resource
-            and r.startswith("code/")
-            and _absolute_code_path(r).casefold().startswith(reach.casefold())
-            for r in review
-        ):
-            return False
-        run_id = self._active_run_id()
-        activity = getattr(self._graph, "activity", None)
-        if run_id is None or activity is None:
-            return True
-        return (
-            activity.consume_one_time_approval(
-                run_id,
-                agent_id=_normalize_subject(self.agent_id),
-                action=action,
-                resource=resource,
-                arguments=arguments,
-            )
-            is None
-        )
 
     def _derive_call_resources(
         self, tool_name: str, arguments: dict[str, Any]
@@ -1769,6 +1767,7 @@ class McpPolicyProxy:
         """Evaluate ``tools/call`` policy; use up one-time approvals only if the call goes ahead."""
         from .activity import approval_transaction
 
+        self._ensure_session_run()
         with approval_transaction() as approvals:
             blocked = self._evaluate_tools_call_inner(msg)
             if blocked is None:
@@ -1985,10 +1984,6 @@ class McpPolicyProxy:
                         dec = self._evaluate_access(
                             req_action, req_resource, on_behalf_of=obo, arguments=arguments
                         )
-                        if dec == "allow" and self._covers_reviewed_file(
-                            _norm_action_str(req_action), req_resource, arguments, on_behalf_of=obo
-                        ):
-                            dec = "approval_required"
                         if _consider((_norm_action_str(req_action), req_resource), dec):
                             break
         if denied_pair is None and approval_pair is not None:
@@ -2857,7 +2852,10 @@ class McpPolicyProxy:
             out_stream.flush()
 
     def close(self) -> None:
-        self._transport.close()
+        try:
+            self._end_session_run()
+        finally:
+            self._transport.close()
 
     def __enter__(self) -> Self:
         return self
@@ -2869,6 +2867,7 @@ class McpPolicyProxy:
         return self
 
     async def __aexit__(self, *args: object) -> None:
+        self._end_session_run()
         if hasattr(self._transport, "aclose"):
             await self._transport.aclose()  # type: ignore[attr-defined]
         else:

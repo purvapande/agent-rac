@@ -1741,6 +1741,29 @@ class RunActivityStore:
             res_step.approval_decision = decision
             return res_step
 
+    def has_pending_approval(
+        self,
+        run_id: str,
+        *,
+        agent_id: str,
+        action: str,
+        resource: str,
+        arguments: Mapping[str, Any] | None,
+    ) -> bool:
+        """True if this exact call already waits for a person."""
+        wanted = canonical_arguments(arguments) if arguments is not None else None
+        if wanted == _ARGUMENTS_NOT_RECORDED:
+            return False
+        return any(
+            s.outcome == "approval_required"
+            and s.approval_decision is None
+            and s.agent_id == agent_id
+            and s.action == normalize_action(action).value
+            and s.resource == resource
+            and s.arguments_json == wanted
+            for s in self.get_run_steps(run_id)
+        )
+
     def _mark_consumed(self, step: ActivityStep, at: datetime) -> None:
         self._store.add(
             pyoxigraph.Quad(

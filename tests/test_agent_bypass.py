@@ -574,3 +574,125 @@ def test_guard_approval_is_tied_to_its_arguments(graph: PermissionGraph) -> None
             wire(10)
         wire(9)
     assert sent == [9]
+
+
+# ── Folders, columns and the live approval queue ───────────────────────────
+
+
+def tool_runs(pg: PermissionGraph, tool: str, args: dict[str, Any]) -> bool:
+    from agent_rac.integrations.frameworks import _evaluate_tool_call
+
+    return _evaluate_tool_call(RacGuard(graph=pg, agent_id="bot", mode="enforce"), tool, (), args)[0]
+
+
+@pytest.mark.parametrize("grant", ["code/src", "code/src/*", "code/src/**"])
+def test_folder_permission_covers_everything_under_it_and_nothing_else(
+    graph: PermissionGraph, grant: str
+) -> None:
+    allow(graph, "execute", "mcp/srv/read_file")
+    allow(graph, "read", grant)
+    for path in ("src", "src/", "src/app.py", "src/a/b/deep.py", "src/*", "src/a/*", "src/**/*.py"):
+        assert reaches(graph, "read_file", {"path": path}), path
+        assert tool_runs(graph, "read_file", {"path": path}), path
+    for path in ("main.py", "srcx/a.py", "src/../main.py", "*", "s*", "**/app.py"):
+        assert not reaches(graph, "read_file", {"path": path}), path
+        assert not tool_runs(graph, "read_file", {"path": path}), path
+
+
+def test_single_file_permission_covers_only_that_file(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/read_file")
+    allow(graph, "read", "code/src/app.py")
+    assert reaches(graph, "read_file", {"path": "src/app.py"})
+    for path in ("src", "src/*", "src/other.py", "src/app.pyc", "src/a??.py"):
+        assert not reaches(graph, "read_file", {"path": path}), path
+        assert not tool_runs(graph, "read_file", {"path": path}), path
+
+
+def test_pattern_reaching_a_reviewed_file_asks_everywhere(graph: PermissionGraph) -> None:
+    allow(graph, "read", "code/src/*")
+    allow(graph, "read", "code/src/keys.py", REVIEW)
+    assert graph.evaluate_access("agent:bot", "read", "code/src/app.py") == "allow"
+    assert graph.evaluate_access("agent:bot", "read", "code/src/*") == "approval_required"
+    assert tool_runs(graph, "read_file", {"path": "src/app.py"})
+    assert not tool_runs(graph, "read_file", {"path": "src/*"})
+
+
+@pytest.mark.parametrize("columns", [None, ["id", "name"]])
+def test_column_permission_holds_in_every_enforcement_path(
+    graph: PermissionGraph, columns: list[str] | None
+) -> None:
+    from agent_rac.guard import extract_sql_resource
+
+    scope = {"all_columns": True} if columns is None else {"columns": columns}
+    allow(graph, "execute", "mcp/srv/query")
+    allow(graph, "read", "table/orders", data_scope=scope)
+
+    @guard(graph=graph, agent_id="bot", extractor=extract_sql_resource("sql"))
+    def run_sql(sql: str) -> bool:
+        return True
+
+    def decorated(sql: str) -> bool:
+        try:
+            return run_sql(sql)
+        except PermissionError:
+            return False
+
+    for sql, listed_only in (
+        ("SELECT id, name FROM orders", True),
+        ("SELECT count(*) FROM orders", True),
+        ("SELECT * FROM orders", False),
+        ("SELECT id, salary FROM orders", False),
+        ("SELECT id FROM orders WHERE salary > 5", False),
+        ("SELECT id FROM orders ORDER BY salary", False),
+        ("SELECT row_to_json(o) FROM orders o", False),
+    ):
+        want = listed_only or columns is None
+        assert reaches(graph, "query", {"sql": sql}) is want, sql
+        assert tool_runs(graph, "query", {"sql": sql}) is want, sql
+        assert decorated(sql) is want, sql
+
+
+def test_proxy_session_puts_review_calls_in_the_queue(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/pay", REVIEW)
+    ran: list[Any] = []
+
+    def upstream(msg: dict[str, Any]) -> dict[str, Any]:
+        ran.append(msg["params"]["arguments"])
+        return {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+
+    proxy = McpPolicyProxy(graph, upstream, agent_id="bot", server_name="srv")
+    run = proxy.start_session_run()
+
+    def call(amount: int) -> None:
+        params = {"name": "pay", "arguments": {"amount": amount}}
+        proxy.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+
+    for _ in range(3):
+        call(9)
+    (item,) = graph.activity.list_pending_approvals()  # retries do not pile up
+    assert item["arguments"] == {"amount": 9}
+    graph.approve_runtime_request(run, item["step_id"], approver_id="human:alice")
+    call(10)
+    assert ran == []
+    call(9)
+    call(9)
+    assert ran == [{"amount": 9}]
+
+    # A swept run is replaced, so later requests still reach the queue.
+    graph.end_run(run)
+    call(11)
+    assert [i["arguments"] for i in graph.activity.list_pending_approvals()] == [{"amount": 11}]
+    proxy.close()
+    assert graph.list_active_runs() == []
+
+
+def test_framework_tools_put_review_calls_in_the_queue(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/tools/pay", REVIEW)
+    with graph.run("agent:bot") as run:
+        assert not tool_runs(graph, "pay", {"amount": 9})
+        (item,) = graph.activity.list_pending_approvals()
+        assert item["arguments"] == {"amount": 9}
+        graph.approve_runtime_request(run.run_id, item["step_id"], approver_id="human:alice")
+        assert not tool_runs(graph, "pay", {"amount": 10})
+        assert tool_runs(graph, "pay", {"amount": 9})
+        assert not tool_runs(graph, "pay", {"amount": 9})

@@ -712,6 +712,8 @@ def _resource_matches(granted: str, requested: str) -> bool:
     if g == "http.*" and (r.startswith(("api/", "http/"))):
         return True
     if g.endswith("/*"):
+        if g.startswith("code/") and r == g[:-2]:
+            return True  # everything under a folder includes the folder itself
         prefix = g[:-1]  # keep trailing slash
         if r.startswith(prefix):
             return True
@@ -1240,6 +1242,8 @@ class GrantStore:
         norm_subject = _normalize_subject(subject)
         norm_action = normalize_action(action).value
         norm_resource = resource.strip()
+        if norm_resource.startswith("code/") and norm_resource.endswith("/**"):
+            norm_resource = norm_resource[:-1]  # ``src/**`` and ``src/*`` mean the same
         if not norm_resource:
             msg = "resource must not be empty"
             raise ValueError(msg)
@@ -2853,6 +2857,7 @@ class GrantStore:
                     rt_violation or "Runtime invariant violation",
                 )
         from .grant_filter import grant_refusal, resolve_grant_policy
+        from .paths import code_request_reaches
 
         policy = resolve_grant_policy(self._graph)
         if policy.stop is not None:
@@ -2863,6 +2868,7 @@ class GrantStore:
         child_tool_mode = declared_tool_mode or get_tool_mode(self._store, clean_res)
         saw_allow = False
         saw_approval_required = False
+        reaches_review = False
         candidates: list[CandidateOutcome] = []
         matched: list[str] = []
 
@@ -2893,6 +2899,15 @@ class GrantStore:
             g_res = g.resource.strip()
             direct_or_wild = _resource_matches(g_res, clean_res)
             inherited_parent = g_res in ancestors and g_res != clean_res
+
+            if (
+                g.execution_mode == ExecutionMode.REQUIRE_HUMAN_APPROVAL
+                and not direct_or_wild
+                and code_request_reaches(clean_res, g_res)
+                and action_satisfies(g.action, action)
+            ):
+                # ``src/*`` includes ``src/keys.py``, which a person put under Review.
+                reaches_review = True
 
             if not direct_or_wild and not inherited_parent:
                 refuse(g, dl.CAND_RESOURCE_NO_MATCH, f"{g_res} does not cover {clean_res}")
@@ -2985,6 +3000,7 @@ class GrantStore:
             candidates.append(
                 CandidateOutcome(code=dl.CAND_NO_GRANTS, detail="Subject holds no candidate grant")
             )
+        saw_approval_required = saw_approval_required or (saw_allow and reaches_review)
         decision = "approval_required" if saw_approval_required else ("allow" if saw_allow else "deny")
         if decision == "approval_required" and run_id is not None:
             approved_step = self._graph.activity.consume_one_time_approval(

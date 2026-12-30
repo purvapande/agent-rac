@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 
@@ -35,7 +35,7 @@ from .netsafety import (
     is_unc_or_device_path,
     parse_http_url,
 )
-from .paths import canonical_code_path
+from .paths import requested_code_resource
 from .vocabulary import normalize_action
 
 logger = logging.getLogger(__name__)
@@ -182,11 +182,11 @@ def extract_file_resource(
         # D6 / B18: one canonical name whether or not the file exists yet: ~ expanded,
         # symlinks resolved, relative to the workspace root when inside it.
         try:
-            normalized = canonical_code_path(path_str)
+            requested = requested_code_resource(path_str)
         except ValueError:
             msg = f"Invalid normalized path for {arg_name!r}: {raw!r}"
             raise ValueError(msg) from None
-        return norm_action, f"code/{normalized}"
+        return norm_action, requested
 
     return _extractor
 
@@ -932,6 +932,25 @@ class RacGuard:
             decision = "deny"
         return decision, did
 
+    def _column_refusal(
+        self, pairs: list[tuple[str, str]], arguments: Mapping[str, Any]
+    ) -> str | None:
+        """Why the SQL among *arguments* reads or writes columns outside the permission."""
+        if not any(res.startswith("table/") for _act, res in pairs):
+            return None
+        if not hasattr(self._graph, "explain_access"):
+            return None
+        from .argument_rules import classify_arguments
+        from .column_scope import check_scoped_request
+
+        for kind, sql in classify_arguments(arguments, sql_tool=True):
+            if kind != "sql":
+                continue
+            dec = check_scoped_request(self._graph, self.agent_id, sql, table_check=False)
+            if not dec.allowed:
+                return dec.message or "Refused by column scope"
+        return None
+
     def _record_run_step(
         self,
         run_id: str | None,
@@ -953,9 +972,14 @@ class RacGuard:
             return
         if activity.get_run(run_id) is None:
             return
+        subject = self.agent_id if ":" in self.agent_id else f"agent:{self.agent_id}"
+        if outcome == "approval_required" and activity.has_pending_approval(
+            run_id, agent_id=subject, action=action, resource=resource, arguments=arguments
+        ):
+            return  # the agent is retrying a call that already waits in the queue
         activity.record_step(
             run_id,
-            agent_id=self.agent_id if ":" in self.agent_id else f"agent:{self.agent_id}",
+            agent_id=subject,
             action=action,
             resource=resource,
             outcome=outcome,
@@ -1125,6 +1149,13 @@ class RacGuard:
                             approval_pair, approval_id = (req_act, req_res), did
                         elif allowed_did is None:
                             allowed_did = did
+                    column_reason = (
+                        self._column_refusal(derived_pairs, merged_kwargs)
+                        if denied_pair is None and extractor is not None
+                        else None
+                    )
+                    if column_reason is not None:
+                        denied_pair, denied_id = derived_pairs[0], None
                     if denied_pair is None and approval_pair is None:
                         approvals.commit()
                 needs_approval = denied_pair is None and approval_pair is not None
@@ -1158,6 +1189,8 @@ class RacGuard:
                     if needs_approval
                     else f"Agent {self.agent_id!r} denied {derived_action!r} on {derived_resource!r}"
                 ) + (f" (on_behalf_of={resolved_obo!r})" if resolved_obo else "")
+                if column_reason is not None:
+                    reason = f"{reason}: {column_reason}"
                 if effective_mode == "shadow":
                     event = GuardEvent(
                         agent_id=self.agent_id,

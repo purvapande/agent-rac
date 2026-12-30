@@ -185,6 +185,16 @@ rows = session.run("SELECT id, status FROM orders WHERE id = %s", (42,))
 > export PERMISSION_STORE_URL=http://localhost:7878
 > ```
 
+**Approving Review calls live.** `rac mcp-proxy` opens a run for its session. When the agent makes a call that is under Review:
+
+1. The proxy blocks it and adds the exact call to the Approval Queue. Retries of the same call are not added again.
+2. You approve or deny it in `rac ui`.
+3. The agent sends the same call again and it goes through once. A different amount, or a second use, needs a new approval.
+
+When the proxy stops, its run ends and requests still waiting are dropped. With an embedded store the call is blocked too, but `rac ui` cannot open the store until the proxy stops. For `@rac.guard` and `guard_tools`, wrap the agent's work in `with graph.run("agent:<id>"):` to get the same queue.
+
+**Folders and columns.** Permission on `code/src`, `code/src/*` or `code/src/**` covers the folder and everything below it, except files that look like secrets and files you put under Review. A search pattern such as `src/**/*.py` counts as a request for the folder it searches. If a table permission lists columns, a query that uses any other column, or `*`, is refused in the proxy, `@rac.guard(extractor=...)` and `guard_tools`.
+
 ---
 
 ## 4. CLI & Python Workflow (Headless / CI)

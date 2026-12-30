@@ -1786,6 +1786,11 @@ class PermissionGraph:
     def evaluate_access(self, *args: Any, **kwargs: Any) -> str:
         return self.grant_store.evaluate_access(*args, **kwargs)
 
+    @property
+    def is_shared_store(self) -> bool:
+        """True for a SPARQL server; an embedded store is locked by the process using it."""
+        return self._store_cache_key()[1] is not None
+
     def explain_access(self, *args: Any, **kwargs: Any) -> Any:
         """Evaluate access and return the full ``DecisionRecord`` (also written to the log)."""
         return self.grant_store.explain_access(*args, **kwargs)

@@ -352,25 +352,44 @@ def _evaluate_tool_call(
                 f"Failed to deterministically parse tool arguments (fail-closed): {exc}"
             )
 
+    from ..activity import approval_transaction, current_run_id
+
     denied_pair: tuple[str, str] | None = None
+    review_pair: tuple[str, str] | None = None
     if parse_error_reason is not None:
         denied_pair = derived_pairs[0]
     else:
-        for req_act, req_res in derived_pairs:
-            decision, _ = guard._decide(
-                req_act, req_res, on_behalf_of=resolved_obo, arguments=merged_kwargs
-            )
-            if decision != "allow":
-                denied_pair = (req_act, req_res)
-                break
         # A Review grant on the tool itself holds even when its arguments name resources.
         tool_pair = ("execute", _tool_resource(tool_name, server_name))
-        if denied_pair is None and resource is None and tool_pair not in derived_pairs:
-            decision, _ = guard._decide(
-                *tool_pair, on_behalf_of=resolved_obo, arguments=merged_kwargs
-            )
-            if decision == "approval_required":
-                denied_pair = tool_pair
+        tool_only_review = resource is None and tool_pair not in derived_pairs
+        with approval_transaction() as approvals:
+            for pair in [*derived_pairs, *([tool_pair] if tool_only_review else [])]:
+                decision, _ = guard._decide(
+                    *pair, on_behalf_of=resolved_obo, arguments=merged_kwargs
+                )
+                if decision == "approval_required":
+                    review_pair = review_pair or pair
+                elif decision != "allow" and pair in derived_pairs:
+                    denied_pair = pair
+                    break
+            if denied_pair is None:
+                parse_error_reason = guard._column_refusal(derived_pairs, merged_kwargs)
+                if parse_error_reason is not None:
+                    denied_pair = derived_pairs[0]
+            if denied_pair is None and review_pair is None:
+                approvals.commit()
+        if denied_pair is not None:
+            review_pair = None
+        elif review_pair is not None:
+            denied_pair = review_pair
+            if guard.mode == "enforce":
+                guard._record_run_step(
+                    current_run_id(),
+                    action=review_pair[0],
+                    resource=review_pair[1],
+                    outcome="approval_required",
+                    arguments=merged_kwargs,
+                )
 
     if denied_pair is None:
         derived_action, derived_resource = derived_pairs[0]
@@ -390,6 +409,7 @@ def _evaluate_tool_call(
     derived_action, derived_resource = denied_pair
     reason = parse_error_reason or (
         f"Agent {guard.agent_id!r} denied {derived_action!r} on {derived_resource!r}"
+        + (": human approval required" if review_pair is not None else "")
         + (f" (on_behalf_of={resolved_obo!r})" if resolved_obo else "")
     )
     if guard.mode == "shadow":

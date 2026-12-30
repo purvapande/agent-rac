@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
+import threading
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -295,7 +297,17 @@ def _cmd_mcp_proxy(args: argparse.Namespace) -> int:
         tool_contracts=contracts,
         require_tool_contracts=bool(getattr(args, "require_tool_contracts", False)),
     )
+    # MCP clients stop a server with SIGTERM: exit normally so the session's run is ended.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
+        if args.mode == "enforce" and proxy.start_session_run() and not graph.is_shared_store:
+            print(
+                "Agent RAC: this store is locked while the proxy runs, so `rac ui` cannot open it. "
+                "To approve Review calls live, set PERMISSION_STORE_URL to a shared store "
+                "(docs/GETTING_STARTED.md, section 3D).",
+                file=sys.stderr,
+            )
         proxy.run_stdio()
     finally:
         proxy.close()
