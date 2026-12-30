@@ -162,14 +162,17 @@ def test_e1_plain_standing_grants_still_allow(pg: PermissionGraph) -> None:
     assert _proxy(pg, EchoServer())._evaluate_tool_access("short_only") == "allow"
 
 
-def test_e1_tools_list_hides_approval_tool_despite_mcp_star(pg: PermissionGraph) -> None:
+def test_e1_tools_list_shows_approval_tool(pg: PermissionGraph) -> None:
     _grant(pg, "bot", "execute", "mcp/github/merge_pull_request", mode="require_human_approval")
     _grant(pg, "bot", "execute", "mcp/*")
     resp = _proxy(pg, EchoServer()).handle_message(
         {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
     )
     assert resp is not None
-    assert [t["name"] for t in resp["result"]["tools"]] == ["list_issues"]
+    # Shown, or the agent could never ask for it. Every call still needs approval.
+    assert [t["name"] for t in resp["result"]["tools"]] == ["merge_pull_request", "list_issues"]
+    blocked = _proxy(pg, EchoServer()).handle_message(_call("merge_pull_request"))
+    assert blocked is not None and blocked["error"]["code"] == APPROVAL_REQUIRED_ERROR_CODE
 
 
 @pytest.mark.parametrize("standing_res", ["mcp/prompt/triage", "mcp/*"])

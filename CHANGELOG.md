@@ -7,10 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+This release closes ways an agent could get around its permissions. Please upgrade.
+
+### Before you upgrade
+- **Grant the tool as well as the resource.** With `guard_tools`, permission for a table, file or host no longer covers the tool that uses it.
+- **Approve signed permissions with parameter limits again.** The signature now covers the limit, so older signatures on such permissions are refused.
+- **`mcp/*` and `mcp/<server>/*` no longer cover delete and admin tools.** Name those tools.
+- **`rac exec`, `shell_guard` and `rac compile --target git-hooks` are gone.** Command lines can't be checked reliably; use a sandbox.
+
 ### Added
+- **MCP tutorial** (`docs/MCP_TUTORIAL.md`) with a sample server, a one-minute example, and a reference page.
+- **Tool contracts**: `--tool-contracts` declares what each argument is and refuses the rest; `--require-tool-contracts` refuses tools without one.
+- **Fixed user for a session**: `--on-behalf-of` and `--require-on-behalf-of` in `rac mcp-proxy`.
+- **Remote permission client**, tenant isolation for shared stores, and ML-DSA approval signatures.
 - **Tool parameters linked to tables and files in the graph**: onboarding records what each parameter names (`perm:hasParameter`, `perm:namesResourceIn`, `perm:needsAction`), and every decision about the tool also checks that table or file. See `PermissionGraph.set_tool_parameters` and the **Tables & Files** tab in `rac ui`.
 
 ### Changed & Fixed
+- **Live approvals work through the proxy**: `rac mcp-proxy` opens a run, so calls under Review reach the Approval Queue. An approval covers one exact call and is used once.
+- **Parameter limits now apply in `guard_tools`** and the framework adapters. Before, they were ignored there.
+- **Folder permissions cover everything below the folder**, however the folder is written. A folder that contains a file under Review asks for approval.
+- **Column permissions are enforced in every path**, and table aliases can't get around them.
+- **Files, URLs and SQL are found in arguments by name and by shape**, including nested and packed values.
+- **Injection and containment fixes** in the UI, SPARQL queries, MCP discovery and the graph inspector.
+- **Tools under Review are now listed**: `tools/list` hid them, so an MCP client never called them and nothing reached the Approval Queue. Each call still waits for a person.
 - **SQL may only call listed calculations**: `count`, `lower`, `date_trunc` and similar still work; every other function and custom operators are refused. This replaces the list of forbidden functions.
 - **Tool permission is always checked**: `guard_tools` and the framework adapters now require permission for the tool as well as for the files, tables and hosts its arguments name. Setups that granted only the resource must also grant the tool.
 - **A broken parameter limit is final**: a broader permission without a limit no longer allows the call.
