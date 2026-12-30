@@ -215,6 +215,8 @@ This is stored in the permission graph as links from the tool to its parameters 
 
 Every decision about the tool follows these links, for every agent and however broad its tool permission is. `dataset: payroll` then also needs `read` on `table/payroll`. A table under Review makes the call ask. A table with only some columns granted is refused, because the call does not say which columns it reads. A parameter that is not listed is refused. Links are not part of `rac.yaml`; set them again on another store.
 
+**Functions in SQL.** A query may use columns and a fixed list of calculations such as `count`, `sum`, `max`, `lower` and `date_trunc`. Any other function is refused, because it is a program stored in the database: `SELECT refund_all() FROM orders` looks like a read but can change data. The same holds for custom operators. If an agent needs such a function, offer it as a tool with its own permission. Agent RAC cannot see a function that a database view calls, so also remove `EXECUTE` on such functions from the agent's database user (in PostgreSQL, from `PUBLIC` too).
+
 **Folders and columns.** Permission on `code/src`, `code/src/*` or `code/src/**` covers the folder and everything below it, except files that look like secrets and files you put under Review. A search pattern such as `src/**/*.py` counts as a request for the folder it searches. If a table permission lists columns, a query that uses any other column, or `*`, is refused in the proxy, `@rac.guard(extractor=...)` and `guard_tools`.
 
 ---

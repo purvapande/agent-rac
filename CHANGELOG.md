@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tool parameters linked to tables and files in the graph**: onboarding records what each parameter names (`perm:hasParameter`, `perm:namesResourceIn`, `perm:needsAction`), and every decision about the tool also checks that table or file. See `PermissionGraph.set_tool_parameters` and the **Tables & Files** tab in `rac ui`.
 
 ### Changed & Fixed
+- **SQL may only call listed calculations**: `count`, `lower`, `date_trunc` and similar still work; every other function and custom operators are refused. This replaces the list of forbidden functions.
 - **Tool permission is always checked**: `guard_tools` and the framework adapters now require permission for the tool as well as for the files, tables and hosts its arguments name. Setups that granted only the resource must also grant the tool.
 - **A broken parameter limit is final**: a broader permission without a limit no longer allows the call.
 - **`mcp/*` no longer covers delete and admin tools**, matching `mcp/<server>/*`.

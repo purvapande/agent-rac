@@ -865,3 +865,50 @@ def test_linked_table_is_recorded_for_later_rules(graph: PermissionGraph) -> Non
         assert reaches(graph, "lookup", {"dataset": "customers"}, run_id=run.run_id)
         steps = [s.resource for s in graph.activity.get_run_steps(run.run_id)]
     assert steps == ["mcp/srv/lookup", "table/customers"]
+
+
+# ── SQL may calculate, not run stored programs ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT refund_all() FROM orders",
+        "SELECT id FROM orders WHERE refund_all()",
+        "SELECT count(refund_all()) FROM orders",
+        "SELECT * FROM refund_all()",
+        "UPDATE orders SET id = refund_all()",
+        "WITH x AS (SELECT refund_all()) SELECT * FROM x",
+        "SELECT public.count(id) FROM orders",
+        'SELECT "COUNT"(id) FROM orders',
+        "SELECT id @@@ 1 FROM orders",
+        "SELECT id OPERATOR(public.+) 1 FROM orders",
+        "SELECT id FROM orders ORDER BY id USING OPERATOR(public.<)",
+        "SELECT id FROM orders WHERE id OPERATOR(public.=) ANY(SELECT id FROM orders)",
+    ],
+)
+def test_sql_cannot_run_stored_functions(graph: PermissionGraph, sql: str) -> None:
+    allow(graph, "execute", "mcp/srv/query")
+    allow(graph, "admin", "table/orders")
+    assert not reaches(graph, "query", {"sql": sql})
+    assert not tool_runs(graph, "query", {"sql": sql})
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT(*), max(id), COALESCE(name, 'x') FROM orders",
+        "SELECT LOWER(name), trim(name), NULLIF(id, 1), a || b FROM orders",
+        "SELECT EXTRACT(year FROM ts), CAST(id AS text), id::numeric, current_date FROM orders",
+        "SELECT id FROM orders WHERE name ILIKE 'a%' AND id NOT BETWEEN 1 AND 5 AND id IN (1, 2)",
+        "SELECT id FROM orders WHERE data->>'k' = 'v' AND tags @> ARRAY['x'] AND id = ANY(ARRAY[1])",
+        "SELECT id FROM orders WHERE id IN (SELECT id FROM orders) AND name IS DISTINCT FROM 'x'",
+        "SELECT row_number() OVER (PARTITION BY name ORDER BY id DESC) FROM orders",
+        "UPDATE orders SET ts = now(), total = total * 1.1 WHERE id = 1",
+    ],
+)
+def test_sql_may_still_calculate(graph: PermissionGraph, sql: str) -> None:
+    allow(graph, "execute", "mcp/srv/query")
+    allow(graph, "write", "table/orders")
+    assert reaches(graph, "query", {"sql": sql})
+    assert tool_runs(graph, "query", {"sql": sql})
