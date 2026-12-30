@@ -361,11 +361,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_ui(args: argparse.Namespace) -> int:
     """Launch the zero-dependency embedded local Open Source UI."""
-    import getpass
     from pathlib import Path
 
     from .onboarding import get_scan_root
-    from .signing import Ed25519Signer, is_encrypted_pem
+    from .signing import LocalKeySigner, LockedKey, is_encrypted_pem
     from .ui_server import serve_ui
 
     graph = _open_graph(args.store)
@@ -383,10 +382,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     signer = None
     if args.signing_key:
         key_path = Path(args.signing_key)
-        passphrase: str | None = None
-        if is_encrypted_pem(key_path):
-            passphrase = getpass.getpass("Passphrase for Ed25519 signing key: ")
-        signer = Ed25519Signer(key_path, passphrase=passphrase)
+        signer = LockedKey(key_path) if is_encrypted_pem(key_path) else LocalKeySigner(key_path)
 
     try:
         serve_ui(
@@ -778,7 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument(
         "--signing-key",
         default=None,
-        help="Optional Ed25519 private key PEM path to cryptographically sign approvals.",
+        help="Private key PEM that signs approvals. If it has a passphrase, the page asks for it on every approval.",
     )
     p_ui.add_argument(
         "--no-open",

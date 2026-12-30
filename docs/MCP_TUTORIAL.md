@@ -98,6 +98,7 @@ Repeat steps 3 and 4 with your server's name and command. Add `--mode shadow` be
 
 Check these before you rely on it:
 
+- **Follow the [safe setup](SAFE_SETUP.md).** So far, a bot running under your account could approve its own requests.
 - **Remove the direct entry for the server.** If the client can still start it without the proxy, the agent can too.
 - **Mind the agent's other tools.** A shell or a built-in file editor doesn't go through the proxy.
 - **If a parameter names a table or file,** set that in the tool's rules under **Tables & Files**, so the agent also needs permission for that table or file.

@@ -48,6 +48,7 @@ from .onboarding import (
     load_sample_billing_agent,
     scan_mapped_directories,
 )
+from .signing import LockedKey, PassphraseError
 
 logger = logging.getLogger(__name__)
 
@@ -372,6 +373,11 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     return False, HTTPStatus.FORBIDDEN, "Missing or invalid X-RAC-CSRF token"
 
             return True, HTTPStatus.OK, ""
+
+        def _signer(self, body: dict[str, Any]) -> Any:
+            """The approval key. A protected key is unlocked for this one request only."""
+            key = state.approval_signer
+            return key.unlock(str(body.get("passphrase") or "")) if isinstance(key, LockedKey) else key
 
         def _refuse_flagged(self, pending: Any, acknowledged: bool) -> bool:
             """Send 409 for a proposal screening blocked, or flagged and not acknowledged."""
@@ -975,7 +981,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             step_id,
                             approver_id=state.approver_id,
                             switch_to_auto=bool(body.get("switch_to_auto")),
-                            signer=state.approval_signer,
+                            signer=self._signer(body),
                             request_digest=(
                                 str(body["request_digest"]) if body.get("request_digest") else None
                             ),
@@ -1068,6 +1074,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     if bool(body.get("enabled")):
                         state.graph.enable_runtime_invariant(inv_name)
                     else:
+                        self._signer(body)
                         state.graph.disable_runtime_invariant(inv_name)
                     self._send_json({"name": inv_name, "enabled": bool(body.get("enabled"))})
                     return
@@ -1090,6 +1097,9 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             if v is True or str(v or "").strip().lower() == "true"
                             else "false"
                         )
+                        before = state.graph.get_agent_profile(slug).get("data_leak_protection")
+                        if before == "true" and fields["data_leak_protection"] == "false":
+                            self._signer(body)
                     fields["runtime"] = runtime
                     sr = self._effective_scan_root()
                     if sr is not None:
@@ -1144,6 +1154,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/onboarding/mcp/parameters":
+                    self._signer(body)
                     for item in body.get("tools") or []:
                         state.graph.set_tool_parameters(
                             str(item["tool"]), item["parameters"], approver_id=state.approver_id
@@ -1902,7 +1913,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             ttl_seconds=int(ttl) if ttl is not None else None,
                             effective_from=_parse_iso_dt(body.get("effective_from")),
                             effective_until=_parse_iso_dt(body.get("effective_until")),
-                            signer=state.approval_signer,
+                            signer=self._signer(body),
                             acknowledge_recommendation=acknowledged,
                             data_scope=_scope_from_body(body),
                         )
@@ -1921,7 +1932,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             grant_id,
                             approver,
                             reason=str(body.get("reason") or "Revoked via local UI"),
-                            signer=state.approval_signer,
+                            signer=self._signer(body),
                         )
                         self._send_json(_serialize_grant(node))
                         return
@@ -1940,7 +1951,7 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             risk_level=body.get("risk_level"),
                             reasoning=body.get("reasoning"),
                             execution_mode=_require_execution_mode(body),
-                            signer=state.approval_signer,
+                            signer=self._signer(body),
                             acknowledge_recommendation=acknowledged,
                             data_scope=_scope_from_body(body),
                             param_constraints=body.get("param_constraints"),
@@ -1994,6 +2005,10 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                 )
                 self._send_json(
                     {"detail": str(exc), "code": "invariant_violation"}, HTTPStatus.CONFLICT
+                )
+            except PassphraseError as exc:
+                self._send_json(
+                    {"detail": str(exc), "code": "passphrase_required"}, HTTPStatus.FORBIDDEN
                 )
             except PermissionError as exc:
                 self._send_json({"detail": str(exc)}, HTTPStatus.FORBIDDEN)
@@ -2090,8 +2105,11 @@ def serve_ui(
     print(f"  Session unlock token: {server.auth_token}")
     print(f"  Approver identity: {approver_id}")
     print("  Requests: only onboarding runs (Onboard Agent button, rac onboard-agent) may file them")
-    if approval_signer is not None:
+    if isinstance(approval_signer, LockedKey):
+        print("  Approval signing key: locked; the page asks for its passphrase on every approval")
+    elif approval_signer is not None:
         print(f"  Approval signing key: {approval_signer.key_id}")
+        print("  WARNING: this key has no passphrase, so whoever has the token above can approve.")
     effective_scan_root = None if disable_scan_root else (scan_root or get_scan_root())
     if effective_scan_root is not None:
         print(f"  Workspace root (file access & codebase scan): {effective_scan_root}")

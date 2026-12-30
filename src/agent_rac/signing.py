@@ -26,6 +26,8 @@ import base64
 import hashlib
 import json
 import os
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -580,6 +582,30 @@ class LocalKeySigner:
         return _b64u_encode(sig)
 
 
+class PassphraseError(PermissionError):
+    """The passphrase is missing or wrong, so nothing was signed."""
+
+
+class LockedKey:
+    """A passphrase-protected key that stays locked. ``rac ui`` unlocks it for one request."""
+
+    def __init__(self, path: str | Path) -> None:
+        self._pem = Path(path).read_bytes()
+        self._lock = threading.Lock()
+
+    def unlock(self, passphrase: str) -> LocalKeySigner:
+        if not passphrase:
+            msg = "Enter your approval key passphrase."
+            raise PassphraseError(msg)
+        with self._lock:  # one guess at a time, each wrong one costs a second
+            try:
+                return LocalKeySigner(self._pem, passphrase=passphrase)
+            except ValueError:
+                time.sleep(1)
+                msg = "Wrong passphrase. Nothing was approved."
+                raise PassphraseError(msg) from None
+
+
 class MLDSASigner(LocalKeySigner):
     """FIPS 204 Post-Quantum ML-DSA signer (ML-DSA-44 / ML-DSA-65 / ML-DSA-87)."""
 
@@ -746,7 +772,9 @@ __all__ = [
     "CallbackApprovalSigner",
     "Ed25519Signer",
     "LocalKeySigner",
+    "LockedKey",
     "MLDSASigner",
+    "PassphraseError",
     "SignedPolicySnapshot",
     "SignedRevocationList",
     "canonical_approval_payload",

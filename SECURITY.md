@@ -33,7 +33,7 @@ Agent RAC is designed around the three properties of a **reference monitor**:
 3. **Tamperproof (identity separation + Ed25519 cryptography):**
    - Code running under the same OS user as an untrusted agent cannot rely on filesystem permissions alone to stop same-user tampering. Production deployments should separate **three identities**:
      - **The agent:** runs in its own OS user, container, VM, or sandbox without write access to the permission store, signing key, or enforcer configuration.
-     - **The human approver:** authenticates approvals with a key the agent cannot read or forge (passphrase-encrypted Ed25519 key, OS keychain/Touch ID, YubiKey, or WebAuthn/KMS via `CallbackApprovalSigner`). Signatures and revocation lists are bound to a persistent `store_id` to prevent cross-environment replay.
+     - **The human approver:** authenticates approvals with a key the agent cannot read or forge (a passphrase-encrypted key, which `rac ui` unlocks for one request at a time, or from Python any key service that returns plain Ed25519 or ML-DSA signatures via `CallbackApprovalSigner`; passkeys/WebAuthn are not supported). Signatures and revocation lists are bound to a persistent `store_id` to prevent cross-environment replay.
      - **The enforcer & store:** runs in a separate trust domain (remote Oxigraph HTTP via `PERMISSION_STORE_URL` or dedicated service) with hash-chained JSONL decision logs and `--revocation-watermark`.
 
 ---
@@ -43,7 +43,7 @@ Agent RAC is designed around the three properties of a **reference monitor**:
 - Binds to `127.0.0.1` by default and serves a strict per-response nonce `Content-Security-Policy` with zero inline event handlers.
 - Requires a 256-bit CSPRNG per-session unlock token exchanged via `POST /api/auth/unlock` or `X-RAC-Token`, issues `HttpOnly; SameSite=Strict` cookies (8h TTL, bounded session table), requires `X-RAC-CSRF` on browser `POST` mutations, derives `approver_id` strictly from server startup configuration, and validates loopback `Host` and same-origin `Origin` headers.
 - **Permission-system isolation:** The host serving `rac ui` (including any loopback/unspecified address spelling) and `.agent_rac` directories are permanently protected (`PERMISSION_SYSTEM_PROTECTED`); no agent grant can target them.
-- **Boundary:** Protects local approvals against malicious browser tabs, CSRF, and DNS rebinding. Pair with Ed25519 signed approvals (below) to defend against local processes sharing the same OS user.
+- **Boundary:** Protects local approvals against malicious browser tabs, CSRF, and DNS rebinding. With a passphrase-protected `--signing-key`, the token alone can't approve, change or revoke a permission, or loosen a rule: each request needs the passphrase. An unencrypted key gives no such protection. The [safe setup](docs/SAFE_SETUP.md) keeps bots under another OS account.
 
 ### 2. Local Agent with Shell / Filesystem Access (Ed25519 Signed Approvals)
 

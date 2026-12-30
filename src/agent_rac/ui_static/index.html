@@ -956,6 +956,25 @@
     </div>
   </div>
 
+  <!-- Passphrase for signing one approval (or one batch the person submitted) -->
+  <div id="sign-modal" class="modal-backdrop hidden" style="z-index:1100;">
+    <form id="sign-form" class="modal" style="max-width:460px;">
+      <div class="modal-header"><strong>Sign with your passphrase</strong></div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <p id="sign-what" style="font-size:13px;word-break:break-word;"></p>
+        <div id="sign-error" class="banner error hidden"></div>
+        <div class="field">
+          <label for="sign-pass">Approval key passphrase</label>
+          <input id="sign-pass" type="password" autocomplete="off" required />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="sign-cancel">Cancel</button>
+        <button type="submit" class="primary">Sign</button>
+      </div>
+    </form>
+  </div>
+
   <!-- Session Unlock Modal -->
   <div id="lock-modal" class="modal-backdrop hidden">
     <div class="modal" style="max-width:460px;">
@@ -1047,7 +1066,59 @@
       el.classList.remove('hidden');
     }
 
+    // While set, one passphrase covers every change in the batch the person just submitted.
+    let signBatch = null;
+
+    function askPassphrase(what, error) {
+      const $ = id => document.getElementById(id);
+      $('sign-what').textContent = what;
+      $('sign-error').textContent = error || '';
+      $('sign-error').classList.toggle('hidden', !error);
+      $('sign-pass').value = '';
+      $('sign-modal').classList.remove('hidden');
+      $('sign-pass').focus();
+      return new Promise((resolve, reject) => {
+        const close = () => { $('sign-modal').classList.add('hidden'); $('sign-pass').value = ''; };
+        $('sign-form').onsubmit = e => { e.preventDefault(); const v = $('sign-pass').value; close(); resolve(v); };
+        $('sign-cancel').onclick = () => {
+          close();
+          reject(Object.assign(new Error('Cancelled. This change was not signed.'), { code: 'cancelled' }));
+        };
+      });
+    }
+
+    function describeSigning(path, body) {
+      if (path === '/api/onboarding/agent') return 'Turn off data-leak protection';
+      const id = decodeURIComponent(path.split('/').slice(-2)[0]);
+      const req = pendingRuntimeApprovals.find(r => r.step_id === id);
+      if (req) {
+        const auto = JSON.parse(body).switch_to_auto;
+        const what = `${req.agent_id} ${req.action} ${req.resource}`;
+        return auto ? `Allow without asking from now on: ${what}` : `Allow once: ${what} ${JSON.stringify(req.arguments || {})}`;
+      }
+      const g = allGrants.find(x => x.grant_id === id);
+      return `${_friendlyOperation(path)}${g ? `: ${g.subject} ${g.action} ${g.resource}` : ''}`;
+    }
+
     async function api(path, opts = {}) {
+      let pass = '';
+      let error = '';
+      for (;;) {
+        try {
+          const res = await sendApi(path, opts, pass);
+          if (pass && signBatch) signBatch.passphrase = pass;
+          return res;
+        } catch (err) {
+          if (err.code !== 'passphrase_required') throw err;
+          if (pass) error = err.message;
+          pass = (!pass && signBatch && signBatch.passphrase)
+            || await askPassphrase(signBatch ? signBatch.what : describeSigning(path, opts.body), error);
+        }
+      }
+    }
+
+    async function sendApi(path, opts, passphrase) {
+      if (passphrase && opts.body) opts = { ...opts, body: JSON.stringify({ ...JSON.parse(opts.body), passphrase }) };
       const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
       if ((opts.method || 'GET').toUpperCase() !== 'GET' && csrfToken) {
         headers['X-RAC-CSRF'] = csrfToken;
@@ -4382,6 +4453,8 @@
         showBanner('Choose at least one new permission, update, or grant to revoke.', 'warn');
         return;
       }
+      const count = allCombined.length + supersedeIds.length + revokeIds.length + changedLinks.length;
+      signBatch = { what: `Set the ${count} permission change(s) listed in Review & Apply for agent:${slug}`, passphrase: '' };
       try {
         // 0. Link tool parameters to tables and files before any tool permission becomes active
         if (changedLinks.length) {
@@ -4434,6 +4507,7 @@
             });
             approvedCount += 1;
           } catch (err) {
+            if (err.code === 'cancelled') throw err;
             heldForReview.push({ action: g.action, resource: g.resource, detail: err.message });
           }
         }
@@ -4542,6 +4616,8 @@
         await refreshAll();
       } catch (err) {
         showBanner(err.message, 'error');
+      } finally {
+        signBatch = null;
       }
     }
 
@@ -4952,6 +5028,7 @@
         '/api/onboarding/approve': 'Approve permission',
         '/api/onboarding/stage': 'Save draft',
         '/api/onboarding/agent': 'Save agent',
+        '/api/onboarding/mcp/parameters': 'Link tool parameters to tables and files',
       };
       if (map[s]) return map[s];
       if (s.includes('/supersede')) return 'Update permission';
