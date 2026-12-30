@@ -8,9 +8,11 @@
 
 Agent RAC sits between an AI agent and its tools. It checks every call that goes through it, including the arguments, before the tool runs. The check is ordinary code, not another LLM, so a prompt cannot talk it into saying yes.
 
-![The approval queue: support-bot asks to run create_refund for 180 on order A-1042, with Approve Once and Deny buttons](https://raw.githubusercontent.com/purvapande/agent-rac/main/docs/images/approval-queue.png)
+![An agent refunds 15 and it runs, tries 5000 and is refused, then asks to cancel an order and waits until a person approves it](https://raw.githubusercontent.com/purvapande/agent-rac/main/docs/images/demo.gif)
 
 Works with **Claude Code, Claude Desktop, Cursor, Codex CLI** and other MCP clients through an MCP proxy, and with **LangChain, LangGraph, CrewAI, OpenAI Agents SDK, PydanticAI and Google ADK** through a Python library. It runs on your machine and is Apache 2.0 licensed.
+
+**Start here:** [using MCP servers](docs/MCP_TUTORIAL.md) (no code to change) or [writing Python tools](#try-it-in-one-minute).
 
 ## The problem
 
@@ -25,7 +27,7 @@ Agent RAC lets routine calls through, refuses what you never allowed, and asks o
 | `DROP TABLE orders` | read `orders` | refused |
 | `refund(amount=15)` | refunds up to 20 | runs |
 | `refund(amount=5000)` | refunds up to 20 | refused |
-| `create_refund(amount=180)` | refunds, with review | waits for you |
+| `cancel_order(A-1042)` | cancelling, with review | waits for you |
 
 ## Try it in one minute
 
@@ -64,7 +66,7 @@ run_sql, refund = guard_tools([run_sql, refund], graph,
 
 ## Add permissions to an MCP server
 
-You don't change the MCP server. You put `rac mcp-proxy` in front of it.
+You don't change the MCP server. You put `rac mcp-proxy` in front of it. The [MCP tutorial](docs/MCP_TUTORIAL.md) does this step by step with a sample server.
 
 **1. Start a shared permission store.** It lets the approval screen and the proxy run at the same time.
 
@@ -97,7 +99,7 @@ PERMISSION_STORE_URL=http://127.0.0.1:7878 rac ui --approver human:alice
 }
 ```
 
-The agent now sees only the tools you allowed. A tool set to **Review** returns "approval required", and the call appears on your screen. After you approve, the agent makes the same call again and it goes through once.
+The agent now sees only the tools you allowed. A tool set to **Review** makes the call wait and puts it on your screen. After you approve, the agent makes the same call again and it goes through once.
 
 Not ready to block anything? Add `--mode shadow` to log what would have been refused. Add `--auto-propose` to turn those refusals into permission requests you can approve.
 
@@ -170,6 +172,7 @@ A person approves each permission; an agent can only ask for one. Permissions li
 
 ## More
 
+- [MCP tutorial](docs/MCP_TUTORIAL.md): add permissions and approval to an MCP server, step by step
 - [Setup guide](docs/GETTING_STARTED.md): every client and framework, production setup, policy as code
 - [Reference](docs/REFERENCE.md): all commands and settings, compile targets, GitHub Action, agent skill
 - [Billing agent demo](examples/billing-agent-poc/README.md): a five-minute walkthrough
@@ -178,6 +181,6 @@ A person approves each permission; an agent can only ask for one. Permissions li
 
 ## Contributing
 
-Bug reports and questions are welcome in [issues](https://github.com/purvapande/agent-rac/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) to run the tests.
+Tried it? [Tell us where you got stuck](https://github.com/purvapande/agent-rac/issues/new?template=tried_it.md). Bug reports and questions are welcome in [issues](https://github.com/purvapande/agent-rac/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) to run the tests.
 
 Licensed under [Apache 2.0](LICENSE).

@@ -1252,7 +1252,7 @@ class McpPolicyProxy:
         *,
         on_behalf_of: str | None = None,
     ) -> bool:
-        """Check whether the agent holds an active approved grant for an MCP tool.
+        """Check whether the agent may see an MCP tool: some call to it can be allowed or approved.
 
         Matches ``mcp/{server_name}/{tool_name}`` (including ``mcp/{server_name}/*``
         and ``mcp/*`` via ``GrantStore`` wildcard matching), ``mcp/{tool_name}``, or
@@ -1260,12 +1260,8 @@ class McpPolicyProxy:
         so operation-scoped tools remain visible in ``tools/list``.
         """
         decision = self._evaluate_tool_access(tool_name, on_behalf_of=on_behalf_of)
-        if decision == "allow":
-            return True
-        if decision == "approval_required":
-            # E1: a tool-level Review grant hides the tool. The per-operation lookup below
-            # must not let a broader standing grant (``mcp/*``) make it visible again.
-            return False
+        if decision != "deny":
+            return True  # a tool under Review is shown, or the agent could never ask for it
         from .mcp_operations import ALL_OPERATIONS
 
         if not isinstance(tool_name, str) or not tool_name.strip() or _has_unsafe_chars(tool_name):
@@ -2073,7 +2069,8 @@ class McpPolicyProxy:
             msg.get("id"),
             code=APPROVAL_REQUIRED_ERROR_CODE if is_approval_required else ACCESS_DENIED_ERROR_CODE,
             message=(
-                "Human approval required by Agent RAC"
+                "Human approval required by Agent RAC. "
+                "Ask the user to approve this call, then send the same call again."
                 if is_approval_required
                 else "Access denied by Agent RAC"
             ),

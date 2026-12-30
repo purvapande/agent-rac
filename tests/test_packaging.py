@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -90,3 +91,14 @@ class TestDocumentation:
         assert run.returncode == 0, run.stderr
         assert run.stdout.count("ALLOWED") == 2 and run.stdout.count("REFUSED") == 3
         assert run.stdout in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+    def test_tutorial_server_offers_the_tools_it_describes(self) -> None:
+        script = REPO_ROOT / "examples" / "shop_mcp_server.py"
+        ask = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        run = subprocess.run(
+            [sys.executable, str(script)], input=ask, capture_output=True, text=True, timeout=30, check=True
+        )
+        names = [t["name"] for t in json.loads(run.stdout)["result"]["tools"]]
+        tutorial = (REPO_ROOT / "docs" / "MCP_TUTORIAL.md").read_text(encoding="utf-8")
+        assert names == ["refund", "cancel_order", "delete_customer"]
+        assert all(f"`{name}`" in tutorial for name in names)
