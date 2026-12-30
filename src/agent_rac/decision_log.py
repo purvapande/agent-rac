@@ -63,6 +63,7 @@ RULE_REVOCATION_LIST_UNVERIFIED = "REVOCATION_LIST_UNVERIFIED"  # R6
 RULE_GRANT_TAMPERED = "GRANT_TAMPERED"  # R7
 RULE_INPUT_REJECTED = "INPUT_REJECTED"  # malformed input raised inside evaluation
 RULE_RUNTIME_INVARIANT_VIOLATION = "RUNTIME_INVARIANT_VIOLATION"  # R8
+RULE_LINKED_RESOURCE = "LINKED_RESOURCE"  # a tool argument names a resource that is not granted
 
 RULE_CODES = (
     RULE_INVALID_RESOURCE,
@@ -75,6 +76,7 @@ RULE_CODES = (
     RULE_GRANT_TAMPERED,
     RULE_INPUT_REJECTED,
     RULE_RUNTIME_INVARIANT_VIOLATION,
+    RULE_LINKED_RESOURCE,
 )
 
 # Per-grant refusals (``candidates[].code``).
@@ -513,6 +515,7 @@ CODE_DESCRIPTIONS: dict[str, str] = {
     RULE_NO_TRUSTED_KEYS: "Signed approvals are required, but no trusted keys are set up.",
     RULE_REVOCATION_LIST_UNVERIFIED: "The list of revoked grants could not be verified.",
     RULE_GRANT_TAMPERED: "One of this agent's grants failed its integrity check.",
+    RULE_LINKED_RESOURCE: "The tool call names a table or file this agent may not use.",
     RULE_INPUT_REJECTED: "The request itself was malformed.",
     CAND_SUBJECT_MISMATCH: "This grant belongs to someone else.",
     CAND_REVOKED: "This grant was revoked.",

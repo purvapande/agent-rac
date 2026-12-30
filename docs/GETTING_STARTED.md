@@ -195,6 +195,26 @@ When the proxy stops, its run ends and requests still waiting are dropped. With 
 
 **Tool and resource are both checked.** A call needs permission for the tool (`mcp/<server>/<tool>`) and for every file, table or host its arguments name. This holds in the proxy and in `guard_tools`, where `<server>` is the framework name by default (`mcp/langchain/sql_query`). If a tool's permission has a limit such as `amount <= 100`, a call that breaks it is refused, even if a broader permission without a limit also covers the tool. Two limits on one tool work as tiers: Auto up to 100 and Review up to 1000. A wildcard such as `mcp/*` or `mcp/<server>/*` with `execute` does not cover delete and admin tools; name those tools.
 
+**Parameters that name a table or file.** A plain word such as `payroll` does not look like a table. In the wizard, open a tool's rules, choose **Tables & Files**, and say what each parameter names. In Python:
+
+```python
+graph.set_tool_parameters(
+    "mcp/crm/crm_lookup",
+    {"dataset": "read table", "doc": "read code", "note": "ignore"},
+    approver_id="human:alice",
+)
+```
+
+This is stored in the permission graph as links from the tool to its parameters and from each parameter to the kind of resource it names:
+
+```turtle
+<urn:agent-rac/resource/mcp/crm/crm_lookup> perm:hasParameter <urn:agent-rac/resource/mcp/crm/crm_lookup#dataset> .
+<urn:agent-rac/resource/mcp/crm/crm_lookup#dataset>
+    perm:parameterName "dataset" ; perm:needsAction "read" ; perm:namesResourceIn <urn:agent-rac/resource/table> .
+```
+
+Every decision about the tool follows these links, for every agent and however broad its tool permission is. `dataset: payroll` then also needs `read` on `table/payroll`. A table under Review makes the call ask. A table with only some columns granted is refused, because the call does not say which columns it reads. A parameter that is not listed is refused. Links are not part of `rac.yaml`; set them again on another store.
+
 **Folders and columns.** Permission on `code/src`, `code/src/*` or `code/src/**` covers the folder and everything below it, except files that look like secrets and files you put under Review. A search pattern such as `src/**/*.py` counts as a request for the folder it searches. If a table permission lists columns, a query that uses any other column, or `*`, is refused in the proxy, `@rac.guard(extractor=...)` and `guard_tools`.
 
 ---

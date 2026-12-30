@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import unicodedata
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -1820,6 +1821,18 @@ class PermissionGraph:
 
     def get_grant(self, grant_id: str) -> Any:
         return self.grant_store.get_grant(grant_id)
+
+    def set_tool_parameters(
+        self, tool: str, parameters: Mapping[str, str], *, approver_id: str
+    ) -> None:
+        """Declare what each argument of ``mcp/<server>/<tool>`` names.
+
+        ``{"dataset": "read table", "note": "ignore"}`` makes every call also need ``read``
+        on ``table/<dataset>``. A call with an argument that is not listed is refused.
+        """
+        from .tool_contracts import write_tool_parameters
+
+        write_tool_parameters(self, tool, parameters, approver_id=approver_id)
 
     def list_grants(self, *args: Any, **kwargs: Any) -> list[Any]:
         return self.grant_store.list_grants(*args, **kwargs)

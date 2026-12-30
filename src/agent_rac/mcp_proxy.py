@@ -60,6 +60,7 @@ from .netsafety import (
 )
 from .paths import requested_code_resource
 from .tokens import CapabilityTokenError, TokenReplayCache, verify_capability_token
+from .tool_contracts import linked_resources
 from .vocabulary import normalize_action
 
 logger = logging.getLogger(__name__)
@@ -1111,7 +1112,9 @@ class McpPolicyProxy:
         )
         if self._check_derived_resources and self._tool_resource_mapper is None:
             try:
-                derived_pairs = derive_argument_resources(tool_name, arguments)
+                derived_pairs = self._derive_call_resources(tool_name, arguments)
+                if store := getattr(self._graph, "store", None):
+                    derived_pairs += linked_resources(store, primary_resource, arguments)
             except (ValueError, TypeError, RecursionError):
                 derived_pairs = []
             for req_action, req_resource in derived_pairs:
@@ -1372,42 +1375,6 @@ class McpPolicyProxy:
             msg = f"Tool {tool_name!r} has no declared contract"
             raise ValueError(msg)
         return derive_argument_resources(tool_name, arguments)
-
-    def _check_param_constraints(
-        self, checked_resource: str, arguments: dict[str, Any]
-    ) -> tuple[bool, str]:
-        """Enforce parameter constraints stored on matching approved Grant Nodes."""
-        from .param_constraints import coerce_param_constraints, evaluate_param_constraints
-
-        try:
-            grants = self._graph.list_grants(subject=self.agent_id, status="approved")
-        except Exception:  # noqa: BLE001 - fail closed if store read fails
-            return False, "Could not load grants to verify parameter constraints (fail-closed)"
-
-        matching = []
-        for g in grants:
-            res = g.resource or ""
-            if res == checked_resource or (
-                res.endswith("/*") and checked_resource.startswith(res[:-1])
-            ):
-                matching.append(g)
-
-        constrained = [g for g in matching if getattr(g, "param_constraints", None)]
-        if not constrained:
-            return True, ""
-        # If an unconstrained matching grant also exists, it allows without extra param limits.
-        if len(constrained) < len(matching):
-            return True, ""
-
-        last_reason = "Parameter constraint failed"
-        for g in constrained:
-            pcs = coerce_param_constraints(g.param_constraints)
-            ok, reason = evaluate_param_constraints(pcs, arguments)
-            if ok:
-                return True, ""
-            if reason:
-                last_reason = reason
-        return False, last_reason
 
     def _evaluate_tool_access(
         self,

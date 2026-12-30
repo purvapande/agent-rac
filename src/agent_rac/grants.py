@@ -3009,6 +3009,21 @@ class GrantStore:
         if limit_broken and not limit_met:
             # Breaking the tool's own limit is final: a permission without one does not excuse it.
             saw_allow = saw_approval_required = False
+        if (saw_allow or saw_approval_required) and arguments is not None and short:
+            from .data_scope import merge_columns
+            from .tool_contracts import linked_resources
+
+            # The graph links this tool's parameters to the tables and files they name.
+            for act, res in linked_resources(self._store, tool_res, arguments):
+                named = self._subject_decision_detail(
+                    norm_subject, normalize_action(act), res, t, run_id=run_id, arguments=arguments
+                )
+                scopes = [g.data_scope for g in map(self.get_grant, named.matched_grants) if g]
+                scope = merge_columns(scopes) if scopes else None
+                if named.decision == "deny" or (scope is not None and scope.columns):
+                    # The call names no columns, so it opens the whole table.
+                    return stop(dl.RULE_LINKED_RESOURCE, f"No permission to {act} all of {res}")
+                saw_approval_required = saw_approval_required or named.decision != "allow"
         if not candidates:
             candidates.append(
                 CandidateOutcome(code=dl.CAND_NO_GRANTS, detail="Subject holds no candidate grant")

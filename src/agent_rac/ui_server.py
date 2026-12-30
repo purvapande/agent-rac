@@ -1131,7 +1131,24 @@ def create_ui_handler(state: _LocalUiState) -> type[BaseHTTPRequestHandler]:
                             HTTPStatus.BAD_GATEWAY,
                         )
                         return
-                    self._send_json(listing.model_dump(mode="json"))
+                    from .tool_contracts import read_tool_parameters, suggest_parameter
+
+                    data = listing.model_dump(mode="json")
+                    for tool in data["tools"]:
+                        tool["links"] = read_tool_parameters(state.graph.store, tool["resource"])
+                        for param in tool["parameters"]:
+                            param["suggested"] = suggest_parameter(
+                                tool["name"], param["name"], read_only=bool(tool["read_only_hint"])
+                            )
+                    self._send_json(data)
+                    return
+
+                if path == "/api/onboarding/mcp/parameters":
+                    for item in body.get("tools") or []:
+                        state.graph.set_tool_parameters(
+                            str(item["tool"]), item["parameters"], approver_id=state.approver_id
+                        )
+                    self._send_json({"ok": True})
                     return
 
                 if path == "/api/onboarding/pick-folder":

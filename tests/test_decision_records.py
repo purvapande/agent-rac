@@ -300,6 +300,7 @@ def test_every_code_is_covered_by_a_test() -> None:
         dl.RULE_GRANT_TAMPERED,
         dl.RULE_INPUT_REJECTED,
         dl.RULE_RUNTIME_INVARIANT_VIOLATION,
+        dl.RULE_LINKED_RESOURCE,  # tests/test_agent_bypass.py
     }
     covered_candidates = {
         dl.CAND_SUBJECT_MISMATCH,

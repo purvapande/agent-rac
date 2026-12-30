@@ -759,3 +759,109 @@ def test_read_argument_does_not_unlock_a_delete_tool(graph: PermissionGraph) -> 
         assert not reaches(graph, "delete_repo", args), args
     allow(graph, "execute", "mcp/srv/delete_repo")
     assert reaches(graph, "delete_repo", {"mode": "read"})
+
+
+# ── Tool parameters linked to tables and files in the graph ────────────────
+
+
+def link(pg: PermissionGraph, tool: str = "mcp/srv/lookup", **parameters: str) -> None:
+    pg.set_tool_parameters(tool, parameters, approver_id="human:alice")
+
+
+def test_linked_parameter_needs_permission_on_what_it_names(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/*")  # a broad permission cannot get around the link
+    allow(graph, "read", "table/customers")
+    allow(graph, "read", "table/orders", REVIEW)
+    allow(graph, "read", "table/staff", data_scope={"columns": ["id"]})
+    allow(graph, "read", "code/src/*")
+    assert reaches(graph, "lookup", {"dataset": "payroll"})  # the gap: only a plain word
+    link(graph, dataset="read table", note="ignore", doc="read code")
+
+    for args, ok in (
+        ({"dataset": "customers", "note": "payroll"}, True),
+        ({"dataset": "CUSTOMERS"}, True),
+        ({"dataset": ["customers"]}, True),
+        ({"dataset": "customers", "doc": "src/a.py"}, True),
+        ({"dataset": "customers", "doc": "secrets"}, False),
+        ({"dataset": "payroll"}, False),
+        ({"dataset": ["customers", "payroll"]}, False),
+        ({"dataset": {"name": "payroll"}}, False),
+        ({"dataset": "customers", "table2": "payroll"}, False),
+        ({"DataSet": "payroll"}, False),
+        ({"dataset": "*"}, False),
+        ({"dataset": "staff"}, False),  # only some columns granted, and the call names none
+        ({"dataset": "payroll", "operation": "read"}, False),
+    ):
+        assert reaches(graph, "lookup", args) is ok, args
+        assert tool_runs(graph, "lookup", args) is ok, args
+    assert not reaches(graph, "LOOKUP", {"dataset": "payroll"})
+    access = graph.evaluate_access(
+        "agent:bot", "execute", "mcp/srv/lookup", arguments={"dataset": "orders"}
+    )
+    assert access == "approval_required"
+
+    record = graph.explain_access(
+        "agent:bot", "execute", "mcp/srv/lookup", arguments={"dataset": "payroll"}
+    )
+    assert record.rule == "LINKED_RESOURCE" and "table/payroll" in str(record.rule_detail)
+
+
+def test_revoking_the_table_stops_every_linked_tool(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/*")
+    allow(graph, "read", "table/customers")
+    link(graph, dataset="read table")
+    link(graph, "mcp/srv/export", source_table="read table")
+    assert reaches(graph, "export", {"source_table": "customers"})
+    (grant,) = [g for g in graph.list_grants(status="approved") if g.resource == "table/customers"]
+    graph.revoke_grant(grant.grant_id, "human:alice")
+    assert not reaches(graph, "lookup", {"dataset": "customers"})
+    assert not reaches(graph, "export", {"source_table": "customers"})
+
+
+def test_linked_parameters_inside_objects(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/lookup")
+    allow(graph, "read", "table/customers")
+    link(graph, **{"query_spec": "ignore", "query_spec.table": "read table"})
+    assert reaches(graph, "lookup", {"query_spec": {"table": "customers"}})
+    for spec in ({"table": "payroll"}, [{"table": "payroll"}], '{"table": "payroll"}', {"x": 1}):
+        assert not reaches(graph, "lookup", {"query_spec": spec}), spec
+
+
+def test_delegated_user_also_needs_the_linked_table(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/lookup")
+    allow(graph, "read", "table/customers")
+    link(graph, dataset="read table")
+    node = graph.propose_grant("user:bob", "execute", "mcp/srv/lookup", proposed_by="agent:scanner")
+    graph.approve_grant(node.grant_id, "human:alice", execution_mode=AUTO)
+    decision = graph.evaluate_access(
+        "agent:bot", "execute", "mcp/srv/lookup",
+        on_behalf_of="user:bob", arguments={"dataset": "customers"},
+    )  # fmt: skip
+    assert decision == "deny"
+
+
+def test_only_a_person_can_change_links(graph: PermissionGraph) -> None:
+    from agent_rac.tool_contracts import read_tool_parameters
+
+    link(graph, dataset="read table", note="ignore")
+    assert read_tool_parameters(graph.store, "mcp/srv/lookup") == {
+        "dataset": "read table",
+        "note": "ignore",
+    }
+    with pytest.raises(ValueError):
+        graph.set_tool_parameters("mcp/srv/lookup", {}, approver_id="agent:bot")
+    for tool, text in (("mcp/srv", "ignore"), ("table/x", "ignore"), ("mcp/srv/lookup", "table"), ("mcp/srv/lookup", "fly table")):
+        with pytest.raises(ValueError):
+            link(graph, tool, dataset=text)
+    link(graph)
+    assert read_tool_parameters(graph.store, "mcp/srv/lookup") == {}
+
+
+def test_linked_table_is_recorded_for_later_rules(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/*")
+    allow(graph, "read", "table/customers")
+    link(graph, dataset="read table")
+    with graph.run("agent:bot") as run:
+        assert reaches(graph, "lookup", {"dataset": "customers"}, run_id=run.run_id)
+        steps = [s.resource for s in graph.activity.get_run_steps(run.run_id)]
+    assert steps == ["mcp/srv/lookup", "table/customers"]

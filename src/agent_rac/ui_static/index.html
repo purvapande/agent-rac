@@ -2144,6 +2144,7 @@
         listings: {},           // server_id -> tool listing
         toolSel: {},            // "sid::tool" -> action (single-purpose tools)
         toolOpSel: {},          // "sid::tool" -> Set(['read','create','update','delete'])
+        toolLinks: {},          // "sid::tool" -> {param: 'ignore'|'read table'|...}
         toolConstraints: {},    // "sid::tool" -> [{param, op, value}]
         toolCondOpen: {},       // "sid::tool" -> bool
         toolRuleTab: {},        // "sid::tool" -> 'params'|'deps'
@@ -2830,7 +2831,8 @@
               const opLabel = { read: 'Read', create: 'Create', update: 'Update', delete: 'Delete' };
               const conds = wiz.toolConstraints[key] || [];
               const stepConds = getStepCondsForKey(`mcp::${key}`);
-              const totalRules = conds.length + stepConds.length;
+              const named = wizNamedParams(key);
+              const totalRules = conds.length + stepConds.length + named.length;
               const condOpen = !!wiz.toolCondOpen[key];
               const params = t.parameters || [];
               const safeId = key.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -2841,8 +2843,9 @@
                     return `<button type="button" class="perm-pill ${active ? opCls[op] : ''}" ${whole ? 'disabled' : ''} data-action="wizToolOpPill" data-op="${esc(op)}" data-arg="${esc(key)}" title="Allow ${esc(opLabel[op] || op)} on ${esc(t.name)}">${esc(opLabel[op] || op)}</button>`;
                   }).join('')}</div>`
                 : '';
-              const allRuleChips = (conds.length || stepConds.length)
+              const allRuleChips = (conds.length || stepConds.length || (sel && named.length))
                 ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:5px;">
+                    ${named.map(([p, v]) => `<span class="badge low" style="font-size:11px;"><code>${esc(p)}</code> needs permission to ${esc(v.replace('code', 'file'))}</span>`).join('')}
                     ${conds.map((c, idx) => `<span class="badge medium" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;">if <code>${esc(c.param)}</code> ${esc(c.op)} <code>${esc(c.value)}</code> <button type="button" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;" data-action="wizRemoveToolCond" data-idx="${idx}" data-arg="${esc(key)}" title="Remove rule">&times;</button></span>`).join('')}
                     ${stepConds.map((c, idx) => `<span class="badge low" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;">${esc(formatStepCondChip(c))} <button type="button" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;" data-action="wizRemoveStepCond" data-target="mcp" data-idx="${idx}" data-arg="${esc(`mcp::${key}`)}" title="Remove dependency">&times;</button></span>`).join('')}
                   </div>`
@@ -2884,16 +2887,24 @@
                   <button type="button" class="sm primary" data-action="wizAddToolCond" data-arg="${esc(key)}">+ Add limit</button>
                 </div>
               </div>`;
+              const linkTabBody = `<div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">
+                <div style="color:var(--muted);">If a parameter names a table or file, each call also needs permission for that table or file.</div>
+                ${params.map(p => `<label style="display:flex;gap:8px;align-items:center;"><code style="min-width:120px;">${esc(p.name)}</code>
+                  <select data-change-action="wizSetLink" data-arg="${esc(key)}" data-param="${esc(p.name)}" style="font-size:12px;padding:4px 6px;">
+                    ${Object.entries({ [wizLinks(key)[p.name]]: wizLinks(key)[p.name], ...LINK_LABELS }).map(([v, l]) => `<option value="${esc(v)}" ${v === wizLinks(key)[p.name] ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+                  </select></label>`).join('') || 'This tool lists no parameters.'}
+              </div>`;
               const unifiedRuleDrawer = condOpen
                 ? `<div style="margin-top:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,0.55);">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">
                       <div style="display:flex;gap:6px;">
                         <button type="button" class="sm ${activeRuleTab === 'params' ? 'primary' : ''}" data-action="wizToolRuleTab" data-tab="params" data-arg="${esc(key)}">Parameter Limits${conds.length ? ` (${conds.length})` : ''}</button>
+                        <button type="button" class="sm ${activeRuleTab === 'links' ? 'primary' : ''}" data-action="wizToolRuleTab" data-tab="links" data-arg="${esc(key)}">Tables &amp; Files${named.length ? ` (${named.length})` : ''}</button>
                         <button type="button" class="sm ${activeRuleTab === 'deps' ? 'primary' : ''}" data-action="wizToolRuleTab" data-tab="deps" data-arg="${esc(key)}">Workflow &amp; Agent Dependencies${stepConds.length ? ` (${stepConds.length})` : ''}</button>
                       </div>
                       <button type="button" class="sm" data-action="wizToggleToolCond" data-arg="${esc(key)}">Done</button>
                     </div>
-                    ${activeRuleTab === 'params' ? paramTabBody : renderStepCondFormBody(`mcp::${key}`, 'mcp', false)}
+                    ${activeRuleTab === 'params' ? paramTabBody : activeRuleTab === 'links' ? linkTabBody : renderStepCondFormBody(`mcp::${key}`, 'mcp', false)}
                   </div>`
                 : '';
               const showRulesBtn = sel && !whole;
@@ -2970,6 +2981,38 @@
       const [sid, name] = key.split('::');
       const t = ((wiz.listings[sid] || {}).tools || []).find(x => x.name === name);
       return [sid, t];
+    }
+
+    const LINK_LABELS = {
+      'ignore': 'Plain value', 'read table': 'Name of a table it reads', 'write table': 'Name of a table it changes',
+      'read code': 'Name of a file it reads', 'write code': 'Name of a file it changes',
+    };
+    // What each parameter of a tool names: chosen here, else saved earlier, else suggested.
+    function wizLinks(key) {
+      const [, t] = wizToolDef(key);
+      if (!t) return {};
+      const shown = (t.parameters || []).map(p => [p.name, p.suggested || 'ignore']);
+      return { ...Object.fromEntries(shown), ...t.links, ...wiz.toolLinks[key] };
+    }
+    function wizNamedParams(key) { return Object.entries(wizLinks(key)).filter(([, v]) => v !== 'ignore'); }
+    function wizSetLink(key, param, value) {
+      (wiz.toolLinks[key] = wiz.toolLinks[key] || {})[param] = value;
+      renderServers();
+    }
+    // Links of the selected tools that differ from what the graph holds.
+    function wizChangedLinks() {
+      const out = [];
+      for (const [sid, listing] of Object.entries(wiz.listings || {})) {
+        for (const t of (listing.tools || [])) {
+          const key = `${sid}::${t.name}`;
+          if (!wiz.wholeServer[sid] && !wiz.toolSel[key] && !(wiz.toolOpSel[key] || new Set()).size) continue;
+          const parameters = wizNamedParams(key).length ? wizLinks(key) : {};
+          const saved = t.links || {};
+          const names = new Set([...Object.keys(parameters), ...Object.keys(saved)]);
+          if ([...names].some(n => parameters[n] !== saved[n])) out.push({ tool: t.resource, parameters });
+        }
+      }
+      return out;
     }
 
     function wizToolToggle(key, checked) {
@@ -3871,7 +3914,7 @@
           execution_mode: getExecMode(`grant::execute ${t.resource}`, getExecMode(`mcp::${key}`, mcpDef)),
           param_constraints: conds.length ? conds : undefined,
           step_conditions: stepConds.length ? stepConds : undefined,
-          _scope_note: _fmtConds(conds),
+          _scope_note: [_fmtConds(conds), ...wizNamedParams(key).map(([p, v]) => `${p} needs ${v.replace('code', 'file')}`)].filter(Boolean).join('; '),
           _step_cond_key: `mcp::${key}`,
         });
       }
@@ -4334,11 +4377,16 @@
         ...Object.keys(wiz.modeChanges || {}),
         ...Object.keys(wiz.stepCondChanges || {}),
       ])).filter(gid => !wiz.revokeIds.has(gid));
-      if (!allCombined.length && !revokeIds.length && !supersedeIds.length) {
+      const changedLinks = wizChangedLinks();
+      if (!allCombined.length && !revokeIds.length && !supersedeIds.length && !changedLinks.length) {
         showBanner('Choose at least one new permission, update, or grant to revoke.', 'warn');
         return;
       }
       try {
+        // 0. Link tool parameters to tables and files before any tool permission becomes active
+        if (changedLinks.length) {
+          await api('/api/onboarding/mcp/parameters', { method: 'POST', body: JSON.stringify({ tools: changedLinks }) });
+        }
         // 1. Stage any selections not yet saved as drafts in RDF
         const toStage = allCombined.filter(g => !g._resumed_grant_id && !wiz.stagedByKey[`${g.action}::${g.resource}`]);
         let stagedRes = null;
@@ -4791,6 +4839,7 @@
       else if (act === 'wizPickExistingAgent') renderSelectedAgentCard();
       else if (act === 'wizToggleRevokeExisting') wizToggleRevokeExisting(el.dataset.arg, el.checked);
       else if (act === 'wizCondParamChange') wizCondParamChange(el.dataset.arg, el.value);
+      else if (act === 'wizSetLink') wizSetLink(el.dataset.arg, el.dataset.param, el.value);
       else if (act === 'wizStepCondKindChange') wizStepCondKindChange(el.dataset.arg, el.value);
       else if (act === 'wizStepCondAgentChange') wizStepCondAgentChange(el.dataset.arg, el.value);
       else if (act === 'wizSetGrantDuration') wizSetGrantDuration(el.dataset.arg, el.value);
