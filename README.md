@@ -1,106 +1,86 @@
-# Agent RAC
+# Agent RAC: permissions and human approval for AI agents
 
-**Default-deny, auditable access control for AI agents.**
+**Control which MCP tools, database tables, files and APIs your AI agent can use. Everything is denied until you allow it, and risky calls wait for a person.**
 
-Agent RAC gives AI developers and platform engineers a deterministic permission layer for autonomous agents — backed by a temporal RDF/SPARQL graph ([Oxigraph](https://github.com/oxigraph/oxigraph)), SPARQL safety invariants, declarative `rac.yaml` Policy-as-Code, an embedded Local UI (`rac ui`), a Python `@rac.guard` SDK, Ed25519 cryptographically signed approvals, and a drop-in MCP Policy Proxy (`rac mcp-proxy`).
+[![CI](https://github.com/purvapande/agent-rac/actions/workflows/ci.yml/badge.svg)](https://github.com/purvapande/agent-rac/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/agent-rac)](https://pypi.org/project/agent-rac/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-> **Core rule:** Everything is **deny-by-default**. Agents can *propose* permissions (or have them discovered via `rac scan` or `rac ui`), but **only humans can approve** them — with optional expiration TTLs, `Auto` vs. `Review` execution modes, immutable history, and automatic safety invariant checks.
+Agent RAC sits between an AI agent and its tools. It checks every call that goes through it, including the arguments, before the tool runs. The check is ordinary code, not another LLM, so a prompt cannot talk it into saying yes.
 
-- **License:** [Apache 2.0](LICENSE)
-- **Getting Started & Integration Guide:** [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)
-- **Architecture & Internals:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- **Security & Threat Model:** [`SECURITY.md`](SECURITY.md)
+![The approval queue: support-bot asks to run create_refund for 180 on order A-1042, with Approve Once and Deny buttons](https://raw.githubusercontent.com/purvapande/agent-rac/main/docs/images/approval-queue.png)
 
----
+Works with **Claude Code, Claude Desktop, Cursor, Codex CLI** and other MCP clients through an MCP proxy, and with **LangChain, LangGraph, CrewAI, OpenAI Agents SDK, PydanticAI and Google ADK** through a Python library. It runs on your machine and is Apache 2.0 licensed.
 
-## Why Agent RAC?
+## The problem
 
-| Problem | How Agent RAC Solves It |
-| --- | --- |
-| **Lock down MCP servers without changing server code** | Wrap any stdio or HTTP/SSE MCP server with `rac mcp-proxy`. Unauthorized tools are hidden from `tools/list`, and `tools/call` is enforced down to per-operation modes (`Read` · `Create` · `Update` · `Delete`) and parameter limits (e.g. `amount <= 20`, `code contains my-worker`). |
-| **Gate local files and codebases** | Grant directory/file `Read` · `Edit` · `Delete` (automatically excluding `.env` and keys), control local/GitHub codebase capabilities, and compile read-only / read-write container bind mounts via `rac compile --target docker-mounts`. |
-| **Enforce workflow & cross-agent dependencies (not self-reported)** | Require that a prior step succeeded in the current run (optionally binding returned fields like `order_id`), or gate an action on another agent's recorded activity or status (`active`, `inactive`, `has_active_run`). Outcomes are recorded by the trusted enforcement layer, never self-reported by the agent. |
-| **Control `Auto` vs. `Review` with a live Approval Queue** | Set each permission to **`Auto`** (standing grant) or **`Review`** (`require_human_approval`). Paused runtime calls appear in the live **Approval Queue** (`Approve Once`, `Approve & Switch to Auto`, or `Deny`) and log immutably to both the run activity graph and the decision log. |
-| **Scope SQL databases & compile native executor controls** | Discover SQL/Prisma/ORM schemas from your codebase, enforce column allowlists at query time with `ScopedSession` (`pglast`), or compile verified grants directly into native PostgreSQL roles, egress allowlists, and Docker bind mounts. |
-| **Block unsafe combinations & prevent malformed graph state** | Per-agent **Data-Leak Protection** and built-in SPARQL invariants block self-escalation, audit tampering, and sensitive-read + egress combinations. Pre-commit **SHACL-aligned shape validation** (`rac doctor`) and an immutable **Errors** log catch structural issues before they land, alongside a read-only **Graph Inspector** (`rac inspect`). |
-| **Audit every decision, time-travel, & verify OTel coverage** | Every allow, deny, and human approval is written to a hash-chained JSONL Decision Log (`rac decisions`, `rac decision <id>`). Grants are append-only (`can_act(..., at=timestamp)`), and **Telemetry Scan** compares OpenTelemetry traces against decisions to catch unguarded calls that bypassed Agent RAC. |
+Most agents get all or nothing. Give one a database connection and it can read every table. Give it a payments tool and it can refund any amount. The usual alternative is a permission prompt for every step, until you click yes without reading.
 
----
+Agent RAC lets routine calls through, refuses what you never allowed, and asks only where you said to ask:
 
-## How It Works
+| The agent tries to | You allowed | Result |
+| --- | --- | --- |
+| `SELECT id FROM orders` | read `orders` | runs |
+| `SELECT * FROM payroll` | read `orders` | refused |
+| `DROP TABLE orders` | read `orders` | refused |
+| `refund(amount=15)` | refunds up to 20 | runs |
+| `refund(amount=5000)` | refunds up to 20 | refused |
+| `create_refund(amount=180)` | refunds, with review | waits for you |
 
-```mermaid
-flowchart LR
-    A["1. Discover & Configure<br/>rac ui (6-step) / rac scan / rac.yaml"] -->|Set Permissions| B["2. Validate & Commit<br/>SHACL Shapes + SPARQL Invariants + Ed25519"]
-    B --> C["3. Temporal Grant Graph<br/>Oxigraph RDF Store"]
-    C -->|@rac.guard / rac mcp-proxy / rac compile| D["4. Deterministic Enforcement<br/>Allow / Review / Deny / Shadow"]
-    D -->|Review mode| E["5. Live Approval Queue<br/>Approve Once / Switch to Auto / Deny"]
-    D -->|Trusted Activity + Hash-Chained Log| F["6. Audit & Debug<br/>Decisions / Time-Travel / OTel Scan / rac inspect"]
-```
+## Try it in one minute
 
-1. **10-Category Resource Vocabulary:** Every resource maps to a canonical key under `<category>/<id>`: `code`, `table`, `doc`, `mcp`, `api`, `queue`, `secret`, `infra`, `user`, `agent` (plus custom categories).
-2. **6-Tier Action Lattice:** `read < propose < execute < write < delete < admin` with automatic verb normalization (`select` → `read`, `call` → `execute`, `insert`/`update` → `write`, `drop` → `delete`).
-3. **Immutable Temporal Grants:** Grants are stored as RDF nodes (`urn:agent-rac/grant/{uuid}`) with `effectiveFrom` and optional `effectiveUntil`. Revoking or editing a grant closes the old window and appends a new node linked via `supersedes` — history is never overwritten.
-
----
-
-## Installation
-
-Requires **Python 3.12+**.
+Needs Python 3.12 or newer. No API key, no server.
 
 ```bash
-# Core library, CLI, embedded Oxigraph store, Local UI, and MCP proxy
 pip install agent-rac
-
-# Optional: add Tree-sitter polyglot scanner support (TS/JS, Go, Java, Rust, C#, HCL, Bash)
-pip install "agent-rac[polyglot]"
 ```
-
-Verify installation:
 
 ```bash
-rac --help
+curl -O https://raw.githubusercontent.com/purvapande/agent-rac/main/examples/quickstart.py
 ```
-
-To install from source for local development:
 
 ```bash
-git clone https://github.com/purvapande/agent-rac.git
-cd agent-rac
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev,polyglot]"
+python quickstart.py
 ```
 
----
+```text
+ALLOWED  read orders: ran it
+REFUSED  read payroll: Agent 'support-bot' denied 'read' on 'table/payroll'
+REFUSED  drop orders: Agent 'support-bot' denied 'delete' on 'table/orders'
+ALLOWED  refund 15: refunded 15
+REFUSED  refund 5000: Agent 'support-bot' denied 'execute' on 'mcp/shop/refund'
+```
 
-## 2-Minute Quickstart: Embedded Local UI (`rac ui`)
+The [script](examples/quickstart.py) is about 60 lines. The part that matters:
 
-Launch the zero-dependency local console (no Node.js or Docker required):
+```python
+allow("read", "table/orders")
+allow("execute", "mcp/shop/refund",
+      param_constraints=[{"param": "amount", "op": "lte", "value": "20"}])
+
+run_sql, refund = guard_tools([run_sql, refund], graph,
+                              agent_id="support-bot", server_name="shop")
+```
+
+## Add permissions to an MCP server
+
+You don't change the MCP server. You put `rac mcp-proxy` in front of it.
+
+**1. Start a shared permission store.** It lets the approval screen and the proxy run at the same time.
 
 ```bash
-rac ui --store ./perm-store --approver human:alice
+docker run -d --name rac-store -p 127.0.0.1:7878:7878 -v rac-data:/data ghcr.io/oxigraph/oxigraph:latest serve --location /data --bind 0.0.0.0:7878
 ```
 
-Open **`http://127.0.0.1:8787`** and paste the session unlock token printed in your terminal. From the UI you can:
+From a clone of this repository, `docker compose up -d` does the same.
 
-1. **Onboard or Edit an Agent (`+ Onboard Agent`):** Unified 6-step flow (**Agent** → **MCP Connectors** → **Files & Folders** → **Codebases** → **Grant Duration** → **Review & Apply**):
-   - **Agent:** Configure profile details and per-agent **Data-Leak Protection**.
-   - **MCP Connectors:** Auto-detects installed agent platforms (Antigravity, Claude Desktop/Code, Cursor, OpenClaw, Grokbot, Codex CLI, Windsurf, VS Code, Gemini CLI, OpenCode, Cline, Roo Code, Goose, Continue.dev, Zed), loads tool schemas, and lets you configure per-operation `Read` · `Create` · `Update` · `Delete` modes, `Auto` / `Review` execution mode, and a unified **Rules** drawer (`Parameter Limits` + `Workflow & Agent Dependencies`).
-   - **Files & Folders:** Pick folders with the native OS picker (`+ Add Folder`), expand the tree, and toggle `Read` · `Edit` · `Delete` and `Auto` / `Review` per folder or file (sensitive files like `.env` and keys are excluded from folder grants).
-   - **Codebases:** Connect a **Local Codebase** or **Cloud (GitHub)** repository, toggle granular codebase capabilities, and discover SQL/Prisma/ORM tables and column scopes.
-   - **Grant Duration & Review:** Set expiry windows per permission (or bulk-apply), review the grouped summary, click **Set Permissions**, and copy ready-to-use connection snippets (MCP Proxy, Python Frameworks, Custom Python, SQL/Database, CLI/Polyglot).
-2. **Manage & Monitor:** Use the **Approval Queue** (live paused `Review` runtime requests with **Approve Once**, **Approve & Switch to Auto**, and **Deny**), **Agents**, **Permissions** (`By Agent` | `By Resource` with inline `+ Add Agent`), **Activity & History** (`Agent Activity` + Telemetry Scan, `Decisions`, `History & Time-Travel`, `Live Runs`), and **Errors** (append-only SHACL shape, SPARQL invariant, and health-check log).
+**2. Open the approval screen** and choose what the agent may do. It finds the MCP servers already set up on your machine and lists their tools.
 
----
+```bash
+PERMISSION_STORE_URL=http://127.0.0.1:7878 rac ui --approver human:alice
+```
 
-## Enforcing Permissions at Runtime
-
-Choose the enforcement surface that matches your agent stack (see [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) for complete examples):
-
-### 1. Drop-In MCP Policy Proxy (`rac mcp-proxy`)
-
-Gate any MCP client (**Antigravity, Claude Desktop/Code, Cursor, OpenClaw, Grokbot, Codex CLI, LangGraph, CrewAI, ADK**) with zero changes to the upstream MCP server by wrapping its command in your MCP config:
+**3. Wrap the server** in your MCP client's config:
 
 ```json
 {
@@ -108,197 +88,96 @@ Gate any MCP client (**Antigravity, Claude Desktop/Code, Cursor, OpenClaw, Grokb
     "github": {
       "command": "rac",
       "args": [
-        "mcp-proxy",
-        "--agent", "dev-assistant",
-        "--server", "github",
-        "--store", "./perm-store",
-        "--mode", "enforce",
-        "--",
+        "mcp-proxy", "--agent", "dev-assistant", "--server", "github", "--",
         "npx", "-y", "@modelcontextprotocol/server-github"
-      ]
+      ],
+      "env": { "PERMISSION_STORE_URL": "http://127.0.0.1:7878" }
     }
   }
 }
 ```
 
-- Use `--mode shadow` first to observe live traffic and log would-be denials without blocking. Add `--auto-propose` to stage `proposed` grants for the denied calls.
-- Enforces `tools/list` filtering, `tools/call` per-operation scopes, parameter ABAC constraints, derived file/HTTP/SQL arguments, and `Review` (`require_human_approval`, JSON-RPC `-32004`).
+The agent now sees only the tools you allowed. A tool set to **Review** returns "approval required", and the call appears on your screen. After you approve, the agent makes the same call again and it goes through once.
 
-### 2. Python Framework Adapters (`agent_rac.integrations`)
+Not ready to block anything? Add `--mode shadow` to log what would have been refused. Add `--auto-propose` to turn those refusals into permission requests you can approve.
 
-Wrap tool lists for **LangChain / LangGraph**, **CrewAI**, **OpenAI Agents SDK**, **PydanticAI**, or **Google ADK** in a few lines:
+No Docker? Use `--store ./perm-store` for both commands instead. Only one of them can then run at a time, so set permissions first, close the screen, and start the agent.
 
-```python
-from pathlib import Path
-from agent_rac import PermissionGraph, RacGuard
-from agent_rac.integrations import (
-    guard_tools,
-    make_adk_before_tool_callback,
-    make_openai_tool_guardrail,
-)
-
-graph = PermissionGraph(store_path=Path("./perm-store"))
-rac = RacGuard(graph, agent_id="support-agent", mode="enforce")
-
-# Wrap LangChain, CrewAI, OpenAI, or PydanticAI tools
-safe_tools = guard_tools(my_tools, graph, agent_id="support-agent")
-
-# Google ADK before_tool_callback
-adk_callback = make_adk_before_tool_callback(rac)
-
-# OpenAI Agents SDK tool guardrail
-openai_guardrail = make_openai_tool_guardrail(rac)
-```
-
-### 3. Custom Python Tools (`@rac.guard`) & SQL Column Scope (`ScopedSession`)
-
-Decorate sync or async functions with deterministic argument extractors (`extract_file_resource`, `extract_http_resource`, `extract_sql_resource`):
+## Protect Python tools
 
 ```python
-from pathlib import Path
 from agent_rac import PermissionGraph, RacGuard, extract_sql_resource
+from agent_rac.integrations import guard_tools
 
-graph = PermissionGraph(store_path=Path("./perm-store"))
-rac = RacGuard(graph, agent_id="billing-bot", mode="enforce")
+graph = PermissionGraph(store_path="./perm-store")
+
+# A list of LangChain, CrewAI, OpenAI Agents or PydanticAI tools
+safe_tools = guard_tools(my_tools, graph, agent_id="support-bot")
+
+# Or a single function
+rac = RacGuard(graph, agent_id="support-bot", mode="enforce")
 
 @rac.guard(extractor=extract_sql_resource())
 def run_query(query: str) -> list[dict]:
     return execute_sql(query)
 ```
 
-To hand one approved call to another process, mint a short-lived, single-use HMAC token with `issue_capability_token` and check it with `verify_capability_token`.
+The [setup guide](docs/GETTING_STARTED.md) covers each framework, Google ADK and SQL connections.
 
-For SQL column-level enforcement, wrap your Postgres/DB-API connection with `ScopedSession` from `agent_rac.column_scope` (parses queries with PostgreSQL's own `pglast` parser and refuses unlisted columns and admin logins).
+## What you can control
 
-### 4. Compile Grants to Native Executor Controls (`rac compile`)
+- **MCP tools:** which tools an agent sees and calls, split into read, create, update and delete.
+- **Arguments:** limits such as `amount <= 20`, and which parameter names a table or file.
+- **Databases:** tables and single columns. `SELECT *` is refused when only some columns are allowed. SQL may use common calculations but not stored functions.
+- **Files:** folders or single files, for read, edit or delete. `.env` files and keys are left out of folder permissions.
+- **Order of steps:** for example, a refund only after a successful order lookup in the same run.
+- **Data leaks:** stop an agent that has read sensitive data from sending it out.
+- **Time:** permissions can expire after 15 minutes, a day or any period you choose.
 
-Compile verified grants directly into native infrastructure controls with zero argument-parser mismatch:
+Every decision is logged with its reason. `rac decision <id>` explains one, and you can look up what an agent was allowed to do at any past moment.
 
-```bash
-# Least-privilege PostgreSQL role & column DDL (run with psql)
-rac compile --agent billing-bot --target postgres --store ./perm-store --out billing.sql
+## Why not just...
 
-# Outbound HTTP proxy allowlist JSON (Envoy, Squid, Cilium, egress proxies)
-rac compile --agent billing-bot --target egress --store ./perm-store
+**...use a read-only database user?** Do that too. It is the stronger wall, and `rac compile --target postgres` writes the role for you. Agent RAC adds what a role can't: limits on arguments, approval of single calls, and the same rules for tools that aren't databases.
 
-# Read-only / read-write Docker bind mounts from approved code/* grants
-rac compile --agent billing-bot --target docker-mounts --workspace-root . --store ./perm-store
+**...run the agent in a container?** A container limits what the agent can touch on the machine. It doesn't know that a refund of 5000 is wrong. Use both.
+
+**...rely on the client's own permission prompts?** They differ per client and usually ask about a whole tool. Agent RAC checks the arguments and keeps one set of rules for all your agents.
+
+## What it does not do
+
+- **It only sees calls that go through it.** An agent with a shell, built-in file tools or its own network access can go around it. Turn those off or put the agent in a sandbox.
+- **It does not control terminal commands.** Command lines have too many ways to hide what they do.
+- **It does not detect prompt injection.** It limits what a tricked agent can do.
+- **It can't tell what a tool does inside.** It judges the tool's name and arguments. It can't see a stored function hidden behind a database view, for example.
+- **The agent must not be able to write to the permission store.** Run it as a different user or in a container. [Signed approvals](docs/REFERENCE.md#cryptographically-signed-approvals-ed25519) add protection if it shares your machine.
+
+This is beta software. [SECURITY.md](SECURITY.md) has the threat model and how to report a problem.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[AI agent] -->|tool call| B{Agent RAC}
+    B -->|allowed| C[MCP server, database, file, API]
+    B -->|needs review| D[You approve or deny]
+    D -->|approved once| C
+    B -->|not allowed| E[Refused]
+    B --> F[(Decision log)]
 ```
 
-### Out of Scope: Raw Terminal & Shell Execution
+A person approves each permission; an agent can only ask for one. Permissions live in a graph (RDF, stored in [Oxigraph](https://github.com/oxigraph/oxigraph)), which is how one check can follow a tool to the table its argument names. You don't need to know RDF to use it. [ARCHITECTURE.md](docs/ARCHITECTURE.md) has the details.
 
-Agent RAC intentionally treats **free-form terminal / shell execution** as **out of scope**. Arbitrary CLI binaries (`sh`, `git`, `find`, `pytest`, `npm`, etc.) have complex flag parsers, environment hooks, and workspace config files that cannot be safely constrained by command-line string parsing alone.
+## More
 
-- For sensitive or external actions (databases, APIs, GitHub, cloud, files), expose **structured MCP tools** or **`@rac.guard`-wrapped functions** so Agent RAC enforces deterministic grants and parameter limits.
-- When an agent needs a local shell to run builds or tests, isolate it in an **OS/container sandbox** (e.g., `rac compile --target docker-mounts`, `--network=none`, and zero credentials in the container environment).
+- [Setup guide](docs/GETTING_STARTED.md): every client and framework, production setup, policy as code
+- [Reference](docs/REFERENCE.md): all commands and settings, compile targets, GitHub Action, agent skill
+- [Billing agent demo](examples/billing-agent-poc/README.md): a five-minute walkthrough
+- `rac scan ./src --agent my-bot`: find the tools, tables and secrets your agent code already touches
+- `rac export` and `rac import`: keep permissions in a `rac.yaml` file
 
----
+## Contributing
 
-## Cryptographically Signed Approvals (Ed25519)
+Bug reports and questions are welcome in [issues](https://github.com/purvapande/agent-rac/issues). See [CONTRIBUTING.md](CONTRIBUTING.md) to run the tests.
 
-When an agent runs on the same machine as the permission store, enable **Ed25519 signed approvals** so enforcement verifies every approval and revocation against trusted **public keys** only:
-
-```bash
-# 1. Generate a passphrase-encrypted Ed25519 keypair (private key mode 0600)
-rac keygen --encrypt \
-  --out-private ~/.rac/approver.priv.pem \
-  --out-public ~/.rac/approver.pub.pem
-
-# 2. Enforce fail-closed (enforcement holds ONLY the public key)
-export AGENT_RAC_TRUSTED_APPROVER_PUBKEYS=~/.rac/approver.pub.pem
-export AGENT_RAC_REQUIRE_SIGNED_APPROVALS=true
-export AGENT_RAC_MAX_APPROVAL_TTL_SECONDS=3600
-
-# 3. Sign approvals & revocations in the local UI
-rac ui --store ./perm-store --signing-key ~/.rac/approver.priv.pem
-```
-
-Any unsigned grant, forged approval, stripped expiry date, duplicate injected triple, or deleted/rolled-back revocation is automatically denied. See [`SECURITY.md`](SECURITY.md) for the full threat model.
-
----
-
-## CLI Reference (`rac`)
-
-| Command | Purpose |
-| --- | --- |
-| `rac ui [--port 8787] [--store <dir>] [--scan-root <dir> \| --no-scan-root] [--signing-key <pem>]` | Launch the embedded Local UI (workspace access is enabled on the current directory by default; pass `--no-scan-root` to disable). |
-| `rac scan <scope> --agent <id> [--yaml-out rac.yaml] [--report-out report.md]` | Scan Python/polyglot code, SQL, MCP configs, and secrets; score risk and stage `proposed` grants. |
-| `rac init [scope] [--agent <id>]` | Zero-to-policy initialization: scans a directory, stages proposals, exports `rac.yaml`, and prints shadow proxy commands. |
-| `rac check --agent <id> --action <act> --resource <res>` | Evaluate access (`0` = allow, `1` = deny). Supports `--on-behalf-of`, `--at`, `--require-signed`, `--trusted-pubkeys`, and `--max-ttl`. |
-| `rac mcp-proxy --agent <id> --server <name> -- <cmd...>` | Run the drop-in stdio MCP Policy Proxy (`--mode enforce\|shadow`, `--require-signed`, `--max-ttl`, `--audit-jsonl`). |
-| `rac compile --agent <id> --target <postgres\|egress\|docker-mounts>` | Compile verified grants into native PostgreSQL DDL, egress allowlist JSON, or safe Docker bind mounts. |
-| `rac doctor [--store <dir>] [--json]` | Run SHACL-aligned structural & referential health checks on the permission graph and show recent validation errors. |
-| `rac inspect [--store <dir>] [--port 8799]` | Launch the read-only local RDF Graph Inspector (`Store.read_only`) to visually debug nodes, edges, and quads alongside live processes. |
-| `rac history [--subject <id>] [--as-of <ISO-8601>] [--grant-id <id>]` | Inspect point-in-time grant state or trace a grant's `supersedes` lineage. |
-| `rac decisions [--agent <id>]` / `rac decision <id>` | List recent access decisions or inspect the exact reason codes and integrity of a decision ID. |
-| `rac export --out rac.yaml [--include-history]` | Export grants from Oxigraph to declarative `rac.yaml`. |
-| `rac import rac.yaml [--proposed-by <id>]` | Import `rac.yaml` declarations as `status="proposed"` grants (never auto-approves). |
-| `rac keygen [--encrypt] [--out-private <pem>] [--out-public <pem>]` | Generate an Ed25519 approver keypair for cryptographically signed approvals and revocation lists. |
-
----
-
-## Configuration
-
-| Environment Variable | Description | Default |
-| --- | --- | --- |
-| `PERMISSION_STORE_URL` | Remote Oxigraph HTTP SPARQL endpoint (use `docker compose up -d` to share one store across `rac ui` and live agents). | *(unset)* |
-| `OXIGRAPH_STORE_PATH` | Local directory for the embedded Oxigraph store. | `/data/oxigraph` |
-| `IRI_BASE_URL` | Base IRI namespace for RDF permission graph nodes. | `urn:agent-rac` |
-| `AGENT_RAC_SCAN_ROOT` | Workspace root directory for `rac ui` file & codebase browsing. | Current working directory |
-| `AGENT_RAC_WORKSPACE_ROOT` | Workspace root used to normalize relative vs. external `code/@abs/...` file paths. | Process startup directory |
-| `AGENT_RAC_TRUSTED_APPROVER_PUBKEYS` | Comma-separated paths/PEMs of trusted Ed25519 approver public keys. | *(unset)* |
-| `AGENT_RAC_REQUIRE_SIGNED_APPROVALS` | Fail closed (`true`) unless all active approvals and revocations are signed by a trusted key. | `false` (auto `true` if keys set) |
-| `AGENT_RAC_MAX_APPROVAL_TTL_SECONDS` | Maximum allowed TTL in seconds for signed approvals. | *(unset)* |
-| `AGENT_RAC_DECISION_LOG_PATH` | Path to the hash-chained JSONL decision log. | `~/.agent_rac/decisions.jsonl` |
-| `AGENT_RAC_AUDIT_JSONL_PATH` | Optional JSONL sink path for `rac mcp-proxy` audit telemetry. | *(unset)* |
-
----
-
-## Try the 5-Minute Billing Agent Demo
-
-Run the self-contained, zero-API-key demo in [`examples/billing-agent-poc/`](examples/billing-agent-poc/README.md):
-
-```bash
-python examples/billing-agent-poc/run_demo.py
-```
-
----
-
-## Bundled Agent Skill (`rac-scope-discovery`)
-
-Install [`skills/rac-scope-discovery`](skills/rac-scope-discovery/SKILL.md) into your coding agent (**Antigravity**, **Claude Code**, **Cursor**, or **GitHub Copilot**) to scan repositories, flag unsafe findings, stage `proposed` grants, and wire `@rac.guard` / `rac mcp-proxy`:
-
-```bash
-# Example for Antigravity
-mkdir -p ~/.gemini/antigravity/skills/rac-scope-discovery
-cp -r skills/rac-scope-discovery/* ~/.gemini/antigravity/skills/rac-scope-discovery/
-```
-
----
-
-## GitHub Action (`rac-scan`)
-
-Run automated permission discovery and PR risk reports on every pull request:
-
-```yaml
-- uses: purvapande/agent-rac/.github/actions/rac-scan@main
-  with:
-    scope: ./src
-    agent-id: billing-bot
-    fail-on-critical: "true"
-    post-pr-comment: "true"
-```
-
----
-
-## Development & Testing
-
-```bash
-pip install -e ".[dev,polyglot]"
-ruff check src tests
-pytest -v
-```
-
-## License
-
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under [Apache 2.0](LICENSE).

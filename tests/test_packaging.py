@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -56,10 +58,11 @@ class TestDocumentation:
         for term in required_terms:
             assert term.lower() in content.lower(), f"docs/ARCHITECTURE.md missing '{term}'"
 
-    def test_readme_covers_v02_quickstart_and_guides(self) -> None:
+    def test_readme_and_reference_cover_quickstart_and_guides(self) -> None:
         readme_path = REPO_ROOT / "README.md"
         assert readme_path.is_file(), "README.md must exist"
         content = readme_path.read_text(encoding="utf-8")
+        content += (REPO_ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
         required_terms = [
             "docker compose up",
             "rac scan",
@@ -79,4 +82,11 @@ class TestDocumentation:
             "docs/ARCHITECTURE.md",
         ]
         for term in required_terms:
-            assert term.lower() in content.lower(), f"README.md missing '{term}'"
+            assert term.lower() in content.lower(), f"README.md and REFERENCE.md miss '{term}'"
+
+    def test_readme_shows_what_the_quickstart_prints(self) -> None:
+        script = REPO_ROOT / "examples" / "quickstart.py"
+        run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=False)
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.count("ALLOWED") == 2 and run.stdout.count("REFUSED") == 3
+        assert run.stdout in (REPO_ROOT / "README.md").read_text(encoding="utf-8")

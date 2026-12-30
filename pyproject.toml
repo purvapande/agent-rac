@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-rac"
 version = "0.6.2"
-description = "Default-deny access control for AI agents — fine-grained Auto/Review permissions for MCP tools, files, codebases, SQL columns, and terminal commands, with a local UI and full audit trail"
+description = "Permissions and human approval for AI agent tool calls. An MCP proxy and Python library that denies by default and checks MCP tools, SQL tables, files and APIs"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -13,7 +13,7 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [
     {name = "Agent RAC Contributors"},
 ]
-keywords = ["ai-agents", "permissions", "access-control", "rdf", "oxigraph", "sparql", "zanzibar", "rac"]
+keywords = ["ai-agents", "agent-permissions", "mcp", "mcp-proxy", "mcp-security", "model-context-protocol", "human-in-the-loop", "access-control", "authorization", "least-privilege", "agent-security", "langchain", "claude-code"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
