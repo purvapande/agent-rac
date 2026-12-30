@@ -28,7 +28,7 @@ export AGENT_RAC_REVOCATION_WATERMARK_PATH=~/.rac/watermark
 rac ui --approver human:alice --signing-key ~/.rac/approver.priv.pem
 ```
 
-The page now asks for your passphrase each time you approve, change or revoke a permission. The key is unlocked for that request only. (This needs a version newer than 0.7.0, which asks once at startup and keeps the key unlocked.) When you onboard a bot, you enter it once for the whole list you reviewed. Denying a request doesn't need it.
+The page now asks for your passphrase each time you approve, change or revoke a permission. The key is unlocked for that request only. (This needs 0.7.1 or newer. Older versions ask once at startup and keep the key unlocked.) When you onboard a bot, you enter it once for the whole list you reviewed. Denying a request doesn't need it.
 
 Every program that checks permissions needs the same four settings, including `rac mcp-proxy`. It then refuses any permission you didn't sign. Permissions you approved before turning this on must be approved again.
 

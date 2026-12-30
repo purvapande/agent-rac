@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-30
+
 ### Changed & Fixed
 - **`rac ui` asks for your passphrase on every approval.** With an encrypted `--signing-key`, the key used to stay unlocked while the page ran, so a bot that got the session token could approve its own requests. It is now unlocked for one request at a time, and once for the list you submit when onboarding. Scripts that call the UI's HTTP API must send `passphrase`.
 - **Removing tool links, runtime rules or leak protection in `rac ui`** needs the passphrase too.
