@@ -193,6 +193,8 @@ rows = session.run("SELECT id, status FROM orders WHERE id = %s", (42,))
 
 When the proxy stops, its run ends and requests still waiting are dropped. With an embedded store the call is blocked too, but `rac ui` cannot open the store until the proxy stops. For `@rac.guard` and `guard_tools`, wrap the agent's work in `with graph.run("agent:<id>"):` to get the same queue.
 
+**Tool and resource are both checked.** A call needs permission for the tool (`mcp/<server>/<tool>`) and for every file, table or host its arguments name. This holds in the proxy and in `guard_tools`, where `<server>` is the framework name by default (`mcp/langchain/sql_query`). If a tool's permission has a limit such as `amount <= 100`, a call that breaks it is refused, even if a broader permission without a limit also covers the tool. Two limits on one tool work as tiers: Auto up to 100 and Review up to 1000. A wildcard such as `mcp/*` or `mcp/<server>/*` with `execute` does not cover delete and admin tools; name those tools.
+
 **Folders and columns.** Permission on `code/src`, `code/src/*` or `code/src/**` covers the folder and everything below it, except files that look like secrets and files you put under Review. A search pattern such as `src/**/*.py` counts as a request for the folder it searches. If a table permission lists columns, a query that uses any other column, or `*`, is refused in the proxy, `@rac.guard(extractor=...)` and `guard_tools`.
 
 ---

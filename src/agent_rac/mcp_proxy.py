@@ -1419,32 +1419,26 @@ class McpPolicyProxy:
         """Return ``'allow'``, ``'approval_required'``, or ``'deny'`` for an MCP tool."""
         if not isinstance(tool_name, str) or not tool_name.strip() or _has_unsafe_chars(tool_name):
             return "deny"
-        server_res = f"mcp/{self.server_name}/{tool_name}"
-        short_res = f"mcp/{tool_name}"
-        # E1: evaluate EVERY candidate resource and combine (most restrictive wins), so a
-        # standing grant on one alias (e.g. ``mcp/*``) can never override an
-        # ``approval_required`` grant on another (e.g. ``mcp/github/merge_pull_request``).
-        d1 = self._evaluate_access(
-            "execute", server_res, on_behalf_of=on_behalf_of, arguments=arguments
+        decision = self._evaluate_access(
+            "execute",
+            f"mcp/{self.server_name}/{tool_name}",
+            on_behalf_of=on_behalf_of,
+            arguments=arguments,
         )
-        d2 = self._evaluate_access(
-            "execute", short_res, on_behalf_of=on_behalf_of, arguments=arguments
-        )
-        decision = _combine_alternative_decisions([d1, d2])
         if decision == "deny":
             return decision
         # Case / compatibility-normalised spellings of the tool name may only make the
         # decision MORE restrictive: an approval grant on ``merge_pull_request`` also covers a
         # call to ``MERGE_PULL_REQUEST`` but a standing grant on one spelling never allows another.
         for alias in self._restrictive_tool_aliases(tool_name):
-            for res in (f"mcp/{self.server_name}/{alias}", f"mcp/{alias}"):
-                if (
-                    self._evaluate_access(
-                        "execute", res, on_behalf_of=on_behalf_of, arguments=arguments
-                    )
-                    == "approval_required"
-                ):
-                    return "approval_required"
+            res = f"mcp/{self.server_name}/{alias}"
+            if (
+                self._evaluate_access(
+                    "execute", res, on_behalf_of=on_behalf_of, arguments=arguments
+                )
+                == "approval_required"
+            ):
+                return "approval_required"
         return decision
 
     @staticmethod

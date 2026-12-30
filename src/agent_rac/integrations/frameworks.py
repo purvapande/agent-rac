@@ -155,7 +155,7 @@ def _derive_all_tool_action_resources(
     extractor: ResourceExtractor | None = None,
 ) -> list[tuple[str, str]]:
     """Deterministically derive ALL ``(action, resource)`` pairs for a framework tool call (A7, B4, B5)."""
-    from ..argument_rules import RESOURCE_KEYS, classify_items
+    from ..argument_rules import classify_items
     from ..mcp_proxy import map_resource_uri
 
     kw = _merge_call_kwargs(args, kwargs)
@@ -214,11 +214,7 @@ def _derive_all_tool_action_resources(
         elif low_s.startswith("file:"):
             _push(file_action, map_resource_uri(cleaned))
 
-    # Resources named by the tool's own parameters (``path``, ``url``, ``query``) stand in for
-    # the tool. Anything merely recognised in a value is checked in addition to the tool:
-    # otherwise a URL in a memo field would replace the check on ``transfer_funds``.
-    if derived and any(str(k).strip().lower() in RESOURCE_KEYS for k, _ in kv_items):
-        return derived
+    # The tool is always checked too, so no argument can replace its permission or limits.
     return [*derived, (norm_default, _tool_resource(tool_name, server_name))]
 
 

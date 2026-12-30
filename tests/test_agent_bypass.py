@@ -243,13 +243,13 @@ def test_framework_guard_uses_the_same_rules() -> None:
     def derive(tool: str, args: dict[str, Any]) -> list[tuple[str, str]]:
         return _derive_all_tool_action_resources(tool, (), args)
 
-    assert derive("move_file", {"path": "src/a"}) == [("write", "code/src/a")]
-    # A resource recognised under another name is checked together with the tool.
-    assert derive("move_file", {"outputPath": "src/a"}) == [
-        ("write", "code/src/a"),
-        ("execute", "mcp/tools/move_file"),
-    ]
-    assert derive("read_file", {"path": "src/a"}) == [("read", "code/src/a")]
+    # The tool is always checked together with the resources its arguments name.
+    for key in ("path", "outputPath"):
+        assert derive("move_file", {key: "src/a"}) == [
+            ("write", "code/src/a"),
+            ("execute", "mcp/tools/move_file"),
+        ]
+    assert derive("read_file", {"path": "src/a"})[0] == ("read", "code/src/a")
     assert derive("call", {"targetUrl": "https://api.example.com"})[0][1] == "api/api.example.com"
 
 
@@ -260,16 +260,17 @@ def test_framework_tools_keep_their_own_check(graph: PermissionGraph) -> None:
     rac = RacGuard(graph=graph, agent_id="bot", mode="enforce")
 
     def runs(tool: str, **args: Any) -> bool:
-        return _evaluate_tool_call(rac, tool, (), args)[0]
+        return _evaluate_tool_call(rac, tool, (), args, server_name="srv")[0]
 
     allow(graph, "execute", "api/api.example.com")
     allow(graph, "read", "api/api.example.com")
-    allow(graph, "execute", "mcp/tools/transfer_funds", REVIEW)
-    allow(graph, "execute", "mcp/tools/fetch", REVIEW)
+    allow(graph, "execute", "mcp/srv/transfer_funds", REVIEW)
+    allow(graph, "execute", "mcp/srv/fetch", REVIEW)
+    allow(graph, "execute", "mcp/srv/get_page")
     allow(
         graph,
         "execute",
-        "mcp/tools/pay",
+        "mcp/srv/pay",
         param_constraints=[{"param": "amount", "op": "lte", "value": "100"}],
     )
     site = "https://api.example.com/x"
@@ -279,7 +280,34 @@ def test_framework_tools_keep_their_own_check(graph: PermissionGraph) -> None:
         assert not runs("ungranted_tool", amount=1, **args), args
     assert not runs("fetch", url=site)
     assert runs("pay", amount=5)
+    assert runs("pay", amount=5, url=site)
     assert not runs("pay", amount=5000)
+    for key in ("url", "path", "query", "memo"):
+        assert not runs("pay", amount=5000, **{key: site}), key
+
+
+def test_broken_limit_is_not_excused_by_another_permission(graph: PermissionGraph) -> None:
+    def limit(value: int) -> dict[str, Any]:
+        return {"param_constraints": [{"param": "amount", "op": "lte", "value": str(value)}]}
+
+    allow(graph, "execute", "mcp/*")
+    allow(graph, "execute", "mcp/srv/*")
+    allow(graph, "execute", "mcp/pay")
+    allow(graph, "execute", "mcp/srv/pay", **limit(100))
+    assert reaches(graph, "pay", {"amount": 50})
+    assert reaches(graph, "list", {})
+    for extra in ({}, {"url": "https://x.com"}, {"operation": "create"}, {"mode": "read"}):
+        assert not reaches(graph, "pay", {"amount": 5000, **extra}), extra
+        assert not tool_runs(graph, "pay", {"amount": 5000, **extra}), extra
+
+    # Two limits on one tool are tiers: up to 100 runs, up to 1000 asks, more is refused.
+    allow(graph, "execute", "mcp/srv/refund", **limit(100))
+    allow(graph, "execute", "mcp/srv/refund", REVIEW, **limit(1000))
+    access = [
+        graph.evaluate_access("agent:bot", "execute", "mcp/srv/refund", arguments={"amount": a})
+        for a in (500, 5000)
+    ]
+    assert access == ["approval_required", "deny"]
 
 
 # ── Declared contracts ─────────────────────────────────────────────────────
@@ -582,7 +610,7 @@ def test_guard_approval_is_tied_to_its_arguments(graph: PermissionGraph) -> None
 def tool_runs(pg: PermissionGraph, tool: str, args: dict[str, Any]) -> bool:
     from agent_rac.integrations.frameworks import _evaluate_tool_call
 
-    return _evaluate_tool_call(RacGuard(graph=pg, agent_id="bot", mode="enforce"), tool, (), args)[0]
+    return _evaluate_tool_call(RacGuard(graph=pg, agent_id="bot", mode="enforce"), tool, (), args, server_name="srv")[0]
 
 
 @pytest.mark.parametrize("grant", ["code/src", "code/src/*", "code/src/**"])
@@ -609,6 +637,7 @@ def test_single_file_permission_covers_only_that_file(graph: PermissionGraph) ->
 
 
 def test_pattern_reaching_a_reviewed_file_asks_everywhere(graph: PermissionGraph) -> None:
+    allow(graph, "execute", "mcp/srv/read_file")
     allow(graph, "read", "code/src/*")
     allow(graph, "read", "code/src/keys.py", REVIEW)
     assert graph.evaluate_access("agent:bot", "read", "code/src/app.py") == "allow"
@@ -687,7 +716,7 @@ def test_proxy_session_puts_review_calls_in_the_queue(graph: PermissionGraph) ->
 
 
 def test_framework_tools_put_review_calls_in_the_queue(graph: PermissionGraph) -> None:
-    allow(graph, "execute", "mcp/tools/pay", REVIEW)
+    allow(graph, "execute", "mcp/srv/pay", REVIEW)
     with graph.run("agent:bot") as run:
         assert not tool_runs(graph, "pay", {"amount": 9})
         (item,) = graph.activity.list_pending_approvals()

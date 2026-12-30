@@ -2857,6 +2857,7 @@ class GrantStore:
                     rt_violation or "Runtime invariant violation",
                 )
         from .grant_filter import grant_refusal, resolve_grant_policy
+        from .param_constraints import coerce_param_constraints, evaluate_param_constraints
         from .paths import code_request_reaches
 
         policy = resolve_grant_policy(self._graph)
@@ -2869,6 +2870,13 @@ class GrantStore:
         saw_allow = False
         saw_approval_required = False
         reaches_review = False
+        limit_broken = limit_met = False
+        tool_res, short = clean_res, None
+        if clean_res.startswith("mcp/") and clean_res.count("/") > 1:
+            # A call to ``mcp/srv/pay/create`` is still bound by the limits on ``mcp/srv/pay``,
+            # and ``mcp/pay`` is the short name of ``mcp/<any server>/pay``.
+            tool_res = "/".join(clean_res.split("/")[:3])
+            short = f"mcp/{tool_res.split('/')[2]}"
         candidates: list[CandidateOutcome] = []
         matched: list[str] = []
 
@@ -2897,6 +2905,16 @@ class GrantStore:
                 continue
 
             g_res = g.resource.strip()
+            if g_res == short:
+                g_res = tool_res
+            limit_ok, limit_reason = True, ""
+            if g.param_constraints and arguments is not None:
+                limit_ok, limit_reason = evaluate_param_constraints(
+                    coerce_param_constraints(g.param_constraints), arguments
+                )
+                if g_res in (clean_res, tool_res) and action_satisfies(g.action, action):
+                    limit_met = limit_met or limit_ok
+                    limit_broken = limit_broken or not limit_ok
             direct_or_wild = _resource_matches(g_res, clean_res)
             inherited_parent = g_res in ancestors and g_res != clean_res
 
@@ -2964,21 +2982,13 @@ class GrantStore:
                     )
                     continue
 
-            # H-7: Enforce ABAC parameter constraints inside the core grant-filter path
-            # whenever runtime tool arguments are supplied (covering mcp_proxy, @rac.guard,
-            # short-form aliases, multi-op calls, and custom mappers).
-            if g.param_constraints and arguments is not None:
-                from .param_constraints import coerce_param_constraints, evaluate_param_constraints
-
-                pcs = coerce_param_constraints(g.param_constraints)
-                ok_pc, pc_reason = evaluate_param_constraints(pcs, arguments)
-                if not ok_pc:
-                    refuse(
-                        g,
-                        dl.CAND_STEP_PREREQUISITE_MISSING,
-                        pc_reason or "Parameter constraint not satisfied",
-                    )
-                    continue
+            if not limit_ok:
+                refuse(
+                    g,
+                    dl.CAND_STEP_PREREQUISITE_MISSING,
+                    limit_reason or "Parameter constraint not satisfied",
+                )
+                continue
 
             # C4: Never short-circuit on standing allow — scan all grants so a narrower
             # `require_human_approval` (Stop List) grant ALWAYS overrides a broader standing grant.
@@ -2996,6 +3006,9 @@ class GrantStore:
             else:
                 saw_allow = True
 
+        if limit_broken and not limit_met:
+            # Breaking the tool's own limit is final: a permission without one does not excuse it.
+            saw_allow = saw_approval_required = False
         if not candidates:
             candidates.append(
                 CandidateOutcome(code=dl.CAND_NO_GRANTS, detail="Subject holds no candidate grant")

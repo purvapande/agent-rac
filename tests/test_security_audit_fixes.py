@@ -211,6 +211,7 @@ def test_a7_sql_fail_closed_and_multi_table_guard_proxy_and_frameworks(
     pg = PermissionGraph()
     _grant_approved(pg, "agent:sqlbot", "read", "table/orders")
     _grant_approved(pg, "agent:sqlbot", "execute", "mcp/db/run_sql")
+    _grant_approved(pg, "agent:sqlbot", "execute", "mcp/openai/query_db")
 
     rac = RacGuard(pg, agent_id="agent:sqlbot")
 

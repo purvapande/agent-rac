@@ -139,12 +139,12 @@ def test_tools_list_supports_server_and_global_wildcards(oxigraph_tmp_path: Path
 
     r1 = p1.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     r2 = p2.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    # A server-wide execute grant does not cover delete tools, so calls to them are refused.
+    # A wildcard execute grant does not cover delete tools, so calls to them are refused.
     assert r1 is not None
     assert {t["name"] for t in server.tools} - {t["name"] for t in r1["result"]["tools"]} == {
         "delete_repo"
     }
-    assert r2 is not None and len(r2["result"]["tools"]) == len(server.tools)
+    assert r2 is not None and r2["result"]["tools"] == r1["result"]["tools"]
 
 
 # ── tools/call allow & deny ────────────────────────────────────────────────

@@ -229,6 +229,7 @@ class TestResourceDerivation:
 class TestLangChainAndLangGraph:
     def test_langchain_sync_invoke_run_and_metadata(self, graph: PermissionGraph) -> None:
         _grant_approved(graph, "agent:lc", "read", "table/orders")
+        _grant_approved(graph, "agent:lc", "execute", "mcp/langchain/sql_query")
         rac = RacGuard(graph, agent_id="agent:lc")
         raw = FakeLangChainTool("sql_query", description="Run SQL", args_schema={"type": "sql"})
         wrapped = guard_langchain_tool(raw, rac)
@@ -258,6 +259,7 @@ class TestLangChainAndLangGraph:
 
     async def test_langchain_async_ainvoke_and_arun(self, graph: PermissionGraph) -> None:
         _grant_approved(graph, "agent:lc-async", "execute", "api/api.github.com")
+        _grant_approved(graph, "agent:lc-async", "execute", "mcp/langchain/http_get")
         rac = RacGuard(graph, agent_id="agent:lc-async")
         raw = FakeLangChainTool("http_get")
         wrapped = guard_langchain_tool(raw, rac)
@@ -296,6 +298,8 @@ class TestLangChainAndLangGraph:
 
     def test_langgraph_middleware_sync(self, graph: PermissionGraph) -> None:
         _grant_approved(graph, "agent:lg", "read", "table/orders")
+        _grant_approved(graph, "agent:lg", "execute", "mcp/langgraph/sql_query")
+        _grant_approved(graph, "user:alice", "execute", "mcp/langgraph/sql_query")
         _grant_approved(graph, "user:alice", "read", "table/orders")
         rac = RacGuard(graph, agent_id="agent:lg")
         middleware = LangGraphToolGuard(rac)
@@ -355,6 +359,7 @@ class TestLangChainAndLangGraph:
 class TestGoogleADK:
     def test_adk_before_tool_callback_allow_and_deny(self, graph: PermissionGraph) -> None:
         _grant_approved(graph, "agent:adk", "read", "table/orders")
+        _grant_approved(graph, "agent:adk", "execute", "mcp/adk/run_sql")
         rac = RacGuard(graph, agent_id="agent:adk")
         cb = make_adk_before_tool_callback(rac)
 
@@ -416,6 +421,7 @@ class TestGoogleADK:
 class TestOpenAIAgentsSDK:
     async def test_guard_openai_function_tool(self, graph: PermissionGraph) -> None:
         _grant_approved(graph, "agent:oai", "read", "table/orders")
+        _grant_approved(graph, "agent:oai", "execute", "mcp/openai/query_orders")
         rac = RacGuard(graph, agent_id="agent:oai")
         raw = FakeOpenAIFunctionTool("query_orders")
         wrapped = guard_openai_tool(raw, rac)
@@ -440,6 +446,7 @@ class TestOpenAIAgentsSDK:
         self, graph: PermissionGraph
     ) -> None:
         _grant_approved(graph, "agent:oai-fn", "read", "code/src/*")
+        _grant_approved(graph, "agent:oai-fn", "execute", "mcp/openai/*")
         rac = RacGuard(graph, agent_id="agent:oai-fn")
 
         def read_file(path: str) -> str:
@@ -464,6 +471,7 @@ class TestOpenAIAgentsSDK:
 
     def test_openai_tool_guardrail_tripwire(self, graph: PermissionGraph) -> None:
         _grant_approved(graph, "agent:oai-gr", "execute", "api/api.stripe.com")
+        _grant_approved(graph, "agent:oai-gr", "execute", "mcp/openai/call_api")
         rac = RacGuard(graph, agent_id="agent:oai-gr")
         guardrail = make_openai_tool_guardrail(rac)
 
@@ -518,6 +526,8 @@ class TestCrewAIPydanticAIAndUniversal:
         self, graph: PermissionGraph
     ) -> None:
         _grant_approved(graph, "agent:pai", "read", "table/invoices")
+        _grant_approved(graph, "agent:pai", "execute", "mcp/pydantic_ai/*")
+        _grant_approved(graph, "user:alice", "execute", "mcp/pydantic_ai/*")
         _grant_approved(graph, "user:alice", "read", "table/invoices")
         rac = RacGuard(graph, agent_id="agent:pai")
 
@@ -553,6 +563,8 @@ class TestCrewAIPydanticAIAndUniversal:
 
     async def test_universal_guard_tools_auto_detection(self, graph: PermissionGraph) -> None:
         _grant_approved(graph, "agent:uni", "read", "table/orders")
+        _grant_approved(graph, "agent:uni", "execute", "mcp/*")
+        _grant_approved(graph, "user:alice", "execute", "mcp/*")
         _grant_approved(graph, "agent:uni", "execute", "mcp/crewai/summarize")
         _grant_approved(graph, "agent:uni", "execute", "mcp/openai/ping")
         _grant_approved(graph, "user:alice", "read", "table/orders")

@@ -759,6 +759,7 @@ BAD_VARIANTS = [
 @pytest.fixture
 def lc(pg: PermissionGraph) -> tuple[FakeStructuredTool, Any, RacGuard]:
     _grant(pg, "agent:lc", "read", "table/orders")
+    _grant(pg, "agent:lc", "execute", "mcp/langchain/sql_query")
     rac = RacGuard(pg, agent_id="agent:lc")
     raw = FakeStructuredTool("sql_query")
     return raw, guard_langchain_tool(raw, rac), rac
@@ -862,6 +863,7 @@ async def test_b20_atransform_guarded(lc: Any) -> None:
 
 def test_b20_wrapping_twice_does_not_double_wrap(pg: PermissionGraph) -> None:
     _grant(pg, "agent:lc", "read", "table/orders")
+    _grant(pg, "agent:lc", "execute", "mcp/langchain/sql_query")
     rac = RacGuard(pg, agent_id="agent:lc")
     raw = FakeStructuredTool("sql_query")
     guard_langchain_tool(raw, rac)
@@ -874,6 +876,7 @@ def test_b20_wrapping_twice_does_not_double_wrap(pg: PermissionGraph) -> None:
 
 def test_b20_other_tool_inside_authorized_call_still_checked(pg: PermissionGraph) -> None:
     _grant(pg, "agent:lc", "read", "table/orders")
+    _grant(pg, "agent:lc", "execute", "mcp/langchain/sql_query")
     rac = RacGuard(pg, agent_id="agent:lc")
     inner_raw = FakeStructuredTool("inner_sql")
     inner = guard_langchain_tool(inner_raw, rac)

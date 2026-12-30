@@ -5,6 +5,13 @@ All notable changes to **Agent RAC** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed & Fixed
+- **Tool permission is always checked**: `guard_tools` and the framework adapters now require permission for the tool as well as for the files, tables and hosts its arguments name. Setups that granted only the resource must also grant the tool.
+- **A broken parameter limit is final**: a broader permission without a limit no longer allows the call.
+- **`mcp/*` no longer covers delete and admin tools**, matching `mcp/<server>/*`.
+
 ## [0.6.2] - 2026-12-20
 
 ### Added
