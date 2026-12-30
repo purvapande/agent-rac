@@ -279,7 +279,7 @@ export AGENT_RAC_TRUSTED_APPROVER_PUBKEYS=~/.rac/approver.pub.pem
 export AGENT_RAC_REQUIRE_SIGNED_APPROVALS=true
 export AGENT_RAC_MAX_APPROVAL_TTL_SECONDS=3600
 
-# 3. Sign approvals & revocations in the local UI (prompts for passphrase on TTY)
+# 3. Sign approvals & revocations in the local UI (the page asks for the passphrase on every approval)
 rac ui --store ./perm-store --signing-key ~/.rac/approver.priv.pem
 
 # 4. Enforce fail-closed on CLI or MCP proxy
@@ -287,7 +287,9 @@ rac check --agent billing-bot --action read --resource table/orders \
   --store ./perm-store --require-signed --max-ttl 3600
 ```
 
-For OS keychains, YubiKeys, or remote KMS signers, implement `ApprovalSigner` or wrap a callback with `CallbackApprovalSigner(key_id=..., sign_fn=...)`.
+The [safe setup](SAFE_SETUP.md) covers this step by step, including how to keep a bot on the same machine away from the key.
+
+From Python, a key held elsewhere works through `CallbackApprovalSigner(key_id=..., sign_fn=...)`, if it returns a plain Ed25519 or ML-DSA signature. Passkeys (WebAuthn) use another format and don't work. `rac ui` only accepts a key file.
 
 ### B. Compile Grants to Native Executor Controls (`rac compile`)
 

@@ -103,6 +103,8 @@ The agent now sees only the tools you allowed. A tool set to **Review** makes th
 
 Not ready to block anything? Add `--mode shadow` to log what would have been refused. Add `--auto-propose` to turn those refusals into permission requests you can approve.
 
+Before you rely on it, follow the [safe setup](docs/SAFE_SETUP.md). It makes every approval need your passphrase and keeps your bots away from the permission store.
+
 No Docker? Use `--store ./perm-store` for both commands instead. Only one of them can then run at a time, so set permissions first, close the screen, and start the agent.
 
 ## Protect Python tools
@@ -152,7 +154,7 @@ Every decision is logged with its reason. `rac decision <id>` explains one, and 
 - **It does not control terminal commands.** Command lines have too many ways to hide what they do.
 - **It does not detect prompt injection.** It limits what a tricked agent can do.
 - **It can't tell what a tool does inside.** It judges the tool's name and arguments. It can't see a stored function hidden behind a database view, for example.
-- **The agent must not be able to write to the permission store.** Run it as a different user or in a container. [Signed approvals](docs/REFERENCE.md#cryptographically-signed-approvals-ed25519) add protection if it shares your machine.
+- **The agent must not be able to write to the permission store.** The [safe setup](docs/SAFE_SETUP.md) shows how to run it as a different user and sign your approvals.
 
 This is beta software. [SECURITY.md](SECURITY.md) has the threat model and how to report a problem.
 
@@ -172,6 +174,7 @@ A person approves each permission; an agent can only ask for one. Permissions li
 
 ## More
 
+- [Safe setup](docs/SAFE_SETUP.md): make sure it is you who approves, and approve from Python
 - [MCP tutorial](docs/MCP_TUTORIAL.md): add permissions and approval to an MCP server, step by step
 - [Setup guide](docs/GETTING_STARTED.md): every client and framework, production setup, policy as code
 - [Reference](docs/REFERENCE.md): all commands and settings, compile targets, GitHub Action, agent skill

@@ -50,11 +50,11 @@ export AGENT_RAC_TRUSTED_APPROVER_PUBKEYS=~/.rac/approver.pub.pem
 export AGENT_RAC_REQUIRE_SIGNED_APPROVALS=true
 export AGENT_RAC_MAX_APPROVAL_TTL_SECONDS=3600
 
-# 3. Sign approvals & revocations in the local UI
+# 3. Sign approvals & revocations in the local UI (it asks for the passphrase every time)
 rac ui --store ./perm-store --signing-key ~/.rac/approver.priv.pem
 ```
 
-Any unsigned grant, forged approval, stripped expiry date, duplicate injected triple, or deleted/rolled-back revocation is automatically denied. See [`SECURITY.md`](../SECURITY.md) for the full threat model.
+Any unsigned grant, forged approval, stripped expiry date, duplicate injected triple, or deleted/rolled-back revocation is automatically denied. The [safe setup](SAFE_SETUP.md) is the recommended way to use this; [`SECURITY.md`](../SECURITY.md) has the full threat model.
 
 ## Compile Grants to Native Executor Controls (`rac compile`)
 
