@@ -29,8 +29,6 @@ from typing import Any, Literal, TypeVar
 from pydantic import BaseModel, Field
 
 from .netsafety import (
-    UnsafeHostError,
-    check_host,
     file_uri_to_path,
     is_unc_or_device_path,
     parse_http_url,
@@ -189,20 +187,6 @@ def extract_file_resource(
         return norm_action, requested
 
     return _extractor
-
-
-def _validate_extracted_host(host: str, raw: str, *, allow_internal: bool = False) -> str:
-    """Canonicalise *host* or raise ``ValueError`` (D5, E9/F2).
-
-    Rejects non-ASCII homoglyphs, every alternative IPv4/IPv6 encoding (inet_aton short
-    forms, octal, hex, integer, mapped/translated IPv6), wildcard DNS services and, unless
-    *allow_internal* is set, non-global IPs and internal-only DNS suffixes.
-    """
-    try:
-        return check_host(host, allow_internal=allow_internal)
-    except UnsafeHostError as exc:
-        msg = f"Unsafe or obfuscated host in URL (fail-closed): {raw!r}: {exc}"
-        raise ValueError(msg) from None
 
 
 def extract_http_resource(

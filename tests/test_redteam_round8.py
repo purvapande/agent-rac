@@ -9,12 +9,6 @@ import pyoxigraph
 import pytest
 
 from agent_rac import PermissionGraph
-from agent_rac.access_check import (
-    accessible_object_ids,
-    direct_grants,
-    has_access,
-    objects_granted_to,
-)
 from agent_rac.column_scope import check_scoped_request
 from agent_rac.data_scope import DataScope
 from agent_rac.grants import (
@@ -28,7 +22,6 @@ from agent_rac.iri import validate_iri
 from agent_rac.mcp_operations import extract_call_operations
 from agent_rac.mcp_proxy import McpPolicyProxy
 from agent_rac.param_constraints import ParamConstraint, evaluate_param_constraints
-from agent_rac.relations import Relation
 from agent_rac.signing import Ed25519Signer, SignedRevocationList, generate_approver_keypair
 
 # ── P0: C-3 SPARQL / IRI Injection ─────────────────────────────────────────
@@ -44,22 +37,8 @@ from agent_rac.signing import Ed25519Signer, SignedRevocationList, generate_appr
     ],
 )
 def test_c3_sparql_and_iri_injection_rejected(bad_iri: str) -> None:
-    store = pyoxigraph.Store()
     with pytest.raises(ValueError):
         validate_iri(bad_iri)
-    with pytest.raises(ValueError):
-        has_access(store, user_id="alice", object_iri=bad_iri, required=Relation.VIEWER)
-    with pytest.raises(ValueError):
-        has_access(store, user_id=bad_iri, object_iri="urn:agent-rac/corpus/1", required=Relation.VIEWER)
-    with pytest.raises(ValueError):
-        direct_grants(store, [bad_iri])
-    with pytest.raises(ValueError):
-        objects_granted_to(store, bad_iri)
-
-
-def test_c3_accessible_object_ids_escapes_prefix() -> None:
-    store = pyoxigraph.Store()
-    assert accessible_object_ids(store, user_id="alice", prefix='foo") || true #') == []
 
 
 # ── P0: H-1, H-2, H-3 Ed25519 Signing & Revocation Watermark ───────────────

@@ -405,19 +405,6 @@ def forbids_prior_step(
     )
 
 
-def agent_status_condition(
-    *,
-    source_agent: str,
-    expected_status: AgentExpectedStatus = "active",
-) -> StepCondition:
-    """Helper to construct an ``agent_status`` condition on another agent."""
-    return StepCondition(
-        kind="agent_status",
-        source_agent=source_agent,
-        expected_status=expected_status,
-    )
-
-
 def result_binding(
     *,
     from_action: str | None = None,

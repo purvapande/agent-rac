@@ -15,7 +15,6 @@ column check, admin-login check, query, commit.
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -483,10 +482,6 @@ class ScopedSession:
             raise
         finally:
             cur.close()
-
-
-def decision_summary(dec: ScopeDecision) -> str:
-    return json.dumps(dec.model_dump(mode="json"), sort_keys=True)
 
 
 __all__ = [
